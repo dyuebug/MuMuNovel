@@ -1,0 +1,48 @@
+{
+  "owner": "chapter_narrative_cleaner_service",
+  "scope": "shared_generated_narrative_meta_line_cleanup_template_polish_and_sentence_boundary_trim",
+  "python_source_map": [],
+  "rust_owner_map": [
+    "backend-rs/src/services/chapter_narrative_cleaner_service.rs",
+    "backend-rs/src/services/chapter_candidate_output_service.rs",
+    "backend-rs/src/services/chapter_candidate_record_service.rs",
+    "backend-rs/src/services/chapter_generation_runtime_service.rs",
+    "backend-rs/src/services/chapter_regeneration_stream_workflow_service.rs"
+  ],
+  "behavior_contract": {
+    "meta_line_detector": "is_likely_chapter_meta_line",
+    "template_phrase_polisher": "lightly_polish_template_phrases",
+    "sentence_boundary_trim_owner": "trim_text_to_sentence_boundary_with_lookback",
+    "default_lookback_chars": 220,
+    "shared_consumers": [
+      "chapter_candidate_output_service",
+      "chapter_candidate_record_service",
+      "chapter_generation_runtime_service",
+      "chapter_regeneration_stream_workflow_service",
+      "chapter_draft_routes"
+    ]
+  },
+  "service_runtime_closeout_status": {
+    "owner_profiles": [
+      "phase5-single-generation-owner",
+      "phase5-batch-generation-owner",
+      "phase5-chapter-regeneration-owner",
+      "phase5-chapter-draft-owner"
+    ],
+    "single_generation_manifest_probe_count": 6,
+    "batch_generation_manifest_probe_count": 11,
+    "regeneration_manifest_probe_count": 13,
+    "chapter_draft_manifest_probe_count": 8,
+    "rust_manifest_probe_count": 38,
+    "python_fallback_probe_count": 0,
+    "narrative_cleanup_owner": "chapter_narrative_cleaner_service",
+    "source_map_closeout_ready": true,
+    "physical_python_closeout_completed": true,
+    "remaining_cutover_gate": "generated text production python source-map deleted; this owner is now Rust-only on the active path",
+    "status": "rust_chapter_narrative_cleaner_owner_source_map_deleted"
+  },
+  "rollback_boundary": {
+    "python_source_map_retained": false,
+    "approval_required_before_python_edit": true
+  }
+}

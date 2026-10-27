@@ -1,0 +1,473 @@
+{
+  "method": "git ls-files tracked and nonignored untracked source; physical/nonempty include comments and string data; cfg(test) lexical estimates only",
+  "groups": {
+    "backend-rs/crates/generation-contract": {
+      "files": 6,
+      "lines": 1663,
+      "nonempty": 1517,
+      "test_nonempty_estimate": 412,
+      "runtime_nonempty_estimate": 1105,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src": {
+      "files": 3,
+      "lines": 1364,
+      "nonempty": 1233,
+      "test_nonempty_estimate": 677,
+      "runtime_nonempty_estimate": 556,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/ai": {
+      "files": 9,
+      "lines": 4605,
+      "nonempty": 4235,
+      "test_nonempty_estimate": 1109,
+      "runtime_nonempty_estimate": 3126,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/api": {
+      "files": 43,
+      "lines": 61149,
+      "nonempty": 56752,
+      "test_nonempty_estimate": 24856,
+      "runtime_nonempty_estimate": 31896,
+      "owner_contract_functions": 68,
+      "owner_contract_runtime_nonempty_estimate": 361
+    },
+    "backend-rs/src/db": {
+      "files": 2,
+      "lines": 58,
+      "nonempty": 50,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 50,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/mcp": {
+      "files": 2,
+      "lines": 599,
+      "nonempty": 549,
+      "test_nonempty_estimate": 53,
+      "runtime_nonempty_estimate": 496,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/middleware": {
+      "files": 2,
+      "lines": 193,
+      "nonempty": 172,
+      "test_nonempty_estimate": 34,
+      "runtime_nonempty_estimate": 138,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/models": {
+      "files": 34,
+      "lines": 1140,
+      "nonempty": 1041,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 1041,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/services": {
+      "files": 242,
+      "lines": 161579,
+      "nonempty": 150811,
+      "test_nonempty_estimate": 60608,
+      "runtime_nonempty_estimate": 90203,
+      "owner_contract_functions": 197,
+      "owner_contract_runtime_nonempty_estimate": 6998
+    },
+    "backend-rs/src/tasks": {
+      "files": 7,
+      "lines": 2193,
+      "nonempty": 1976,
+      "test_nonempty_estimate": 930,
+      "runtime_nonempty_estimate": 1046,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/src/utils": {
+      "files": 3,
+      "lines": 462,
+      "nonempty": 401,
+      "test_nonempty_estimate": 56,
+      "runtime_nonempty_estimate": 345,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend-rs/tools": {
+      "files": 1,
+      "lines": 93,
+      "nonempty": 85,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend/alembic": {
+      "files": 29,
+      "lines": 2733,
+      "nonempty": 2265,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend/migrator_app": {
+      "files": 25,
+      "lines": 1613,
+      "nonempty": 1279,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend/scripts": {
+      "files": 1,
+      "lines": 452,
+      "nonempty": 383,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend/tests": {
+      "files": 209,
+      "lines": 101587,
+      "nonempty": 88265,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "backend/tools": {
+      "files": 12,
+      "lines": 5956,
+      "nonempty": 4985,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "frontend/e2e": {
+      "files": 88,
+      "lines": 16437,
+      "nonempty": 14721,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "frontend/eslint.config.js": {
+      "files": 1,
+      "lines": 53,
+      "nonempty": 52,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "frontend/playwright.config.ts": {
+      "files": 1,
+      "lines": 38,
+      "nonempty": 36,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "frontend/scripts": {
+      "files": 4,
+      "lines": 340,
+      "nonempty": 295,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "frontend/src": {
+      "files": 398,
+      "lines": 100626,
+      "nonempty": 91135,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    "frontend/vite.config.ts": {
+      "files": 1,
+      "lines": 298,
+      "nonempty": 261,
+      "test_nonempty_estimate": 0,
+      "runtime_nonempty_estimate": 0,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    }
+  },
+  "rust_total": {
+    "files": 353,
+    "lines": 235005,
+    "nonempty": 218737,
+    "test_nonempty_estimate": 88735,
+    "runtime_nonempty_estimate": 130002,
+    "owner_contract_functions": 265,
+    "owner_contract_runtime_nonempty_estimate": 7359
+  },
+  "frontend_total": {
+    "files": 493,
+    "lines": 117792,
+    "nonempty": 106500,
+    "test_nonempty_estimate": 0,
+    "runtime_nonempty_estimate": 0,
+    "owner_contract_functions": 0,
+    "owner_contract_runtime_nonempty_estimate": 0
+  },
+  "python_total": {
+    "files": 277,
+    "lines": 112434,
+    "nonempty": 97262,
+    "test_nonempty_estimate": 0,
+    "runtime_nonempty_estimate": 0,
+    "owner_contract_functions": 0,
+    "owner_contract_runtime_nonempty_estimate": 0
+  },
+  "largest_rust_runtime_estimate": [
+    {
+      "path": "backend-rs/src/services/schema_migration_metadata_service.rs",
+      "lines": 4757,
+      "nonempty": 4456,
+      "test_nonempty_estimate": 1076,
+      "runtime_nonempty_estimate": 3380,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/services/chapter_generation_runtime_service/story_repair_quality_context_owner.rs",
+      "lines": 3328,
+      "nonempty": 3110,
+      "test_nonempty_estimate": 480,
+      "runtime_nonempty_estimate": 2630,
+      "owner_contract_functions": 1,
+      "owner_contract_runtime_nonempty_estimate": 103
+    },
+    {
+      "path": "backend-rs/src/services/novel_autopilot/repository.rs",
+      "lines": 2904,
+      "nonempty": 2777,
+      "test_nonempty_estimate": 180,
+      "runtime_nonempty_estimate": 2597,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/background_tasks.rs",
+      "lines": 3988,
+      "nonempty": 3714,
+      "test_nonempty_estimate": 1362,
+      "runtime_nonempty_estimate": 2352,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/services/wizard_service.rs",
+      "lines": 2703,
+      "nonempty": 2515,
+      "test_nonempty_estimate": 197,
+      "runtime_nonempty_estimate": 2318,
+      "owner_contract_functions": 1,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/services/chapter_candidate_rerank_service.rs",
+      "lines": 2622,
+      "nonempty": 2486,
+      "test_nonempty_estimate": 364,
+      "runtime_nonempty_estimate": 2122,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 105
+    },
+    {
+      "path": "backend-rs/src/services/book_import_service.rs",
+      "lines": 2522,
+      "nonempty": 2304,
+      "test_nonempty_estimate": 248,
+      "runtime_nonempty_estimate": 2056,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/projects.rs",
+      "lines": 3652,
+      "nonempty": 3403,
+      "test_nonempty_estimate": 1364,
+      "runtime_nonempty_estimate": 2039,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/settings.rs",
+      "lines": 4190,
+      "nonempty": 3872,
+      "test_nonempty_estimate": 1977,
+      "runtime_nonempty_estimate": 1895,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/outlines.rs",
+      "lines": 2427,
+      "nonempty": 2290,
+      "test_nonempty_estimate": 467,
+      "runtime_nonempty_estimate": 1823,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/services/wizard_service/outline_requirement_owner.rs",
+      "lines": 2150,
+      "nonempty": 2002,
+      "test_nonempty_estimate": 181,
+      "runtime_nonempty_estimate": 1821,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/characters.rs",
+      "lines": 2409,
+      "nonempty": 2259,
+      "test_nonempty_estimate": 457,
+      "runtime_nonempty_estimate": 1802,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/services/chapter_generation_runtime_service/single_generation_candidate_quality_owner.rs",
+      "lines": 2193,
+      "nonempty": 2093,
+      "test_nonempty_estimate": 381,
+      "runtime_nonempty_estimate": 1712,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 77
+    },
+    {
+      "path": "backend-rs/src/services/chapter_generation_prompt_service/story_card_owner.rs",
+      "lines": 1833,
+      "nonempty": 1701,
+      "test_nonempty_estimate": 23,
+      "runtime_nonempty_estimate": 1678,
+      "owner_contract_functions": 1,
+      "owner_contract_runtime_nonempty_estimate": 59
+    },
+    {
+      "path": "backend-rs/src/services/chapter_single_generation_prepare_service/research_payload_owner.rs",
+      "lines": 2223,
+      "nonempty": 2026,
+      "test_nonempty_estimate": 363,
+      "runtime_nonempty_estimate": 1663,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 54
+    },
+    {
+      "path": "backend-rs/src/services/chapter_generation_prompt_service/quality_profile_owner.rs",
+      "lines": 1845,
+      "nonempty": 1737,
+      "test_nonempty_estimate": 140,
+      "runtime_nonempty_estimate": 1597,
+      "owner_contract_functions": 1,
+      "owner_contract_runtime_nonempty_estimate": 48
+    },
+    {
+      "path": "backend-rs/src/api/prompt_workshop.rs",
+      "lines": 2159,
+      "nonempty": 1997,
+      "test_nonempty_estimate": 465,
+      "runtime_nonempty_estimate": 1532,
+      "owner_contract_functions": 2,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/health.rs",
+      "lines": 4200,
+      "nonempty": 4099,
+      "test_nonempty_estimate": 2570,
+      "runtime_nonempty_estimate": 1529,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/services/foreshadow_service.rs",
+      "lines": 1707,
+      "nonempty": 1529,
+      "test_nonempty_estimate": 40,
+      "runtime_nonempty_estimate": 1489,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    },
+    {
+      "path": "backend-rs/src/api/outlines/continue_context_owner.rs",
+      "lines": 2081,
+      "nonempty": 1935,
+      "test_nonempty_estimate": 473,
+      "runtime_nonempty_estimate": 1462,
+      "owner_contract_functions": 0,
+      "owner_contract_runtime_nonempty_estimate": 0
+    }
+  ],
+  "largest_frontend": [
+    {
+      "path": "frontend/src/pages/Outline.tsx",
+      "lines": 4675,
+      "nonempty": 2746
+    },
+    {
+      "path": "frontend/src/pages/Inspiration.tsx",
+      "lines": 2511,
+      "nonempty": 2333
+    },
+    {
+      "path": "frontend/src/pages/Chapters.tsx",
+      "lines": 2353,
+      "nonempty": 2054
+    },
+    {
+      "path": "frontend/src/pages/PromptWorkshop.tsx",
+      "lines": 2094,
+      "nonempty": 1989
+    },
+    {
+      "path": "frontend/src/components/AIProjectGenerator.tsx",
+      "lines": 2071,
+      "nonempty": 1913
+    },
+    {
+      "path": "frontend/src/types/index.ts",
+      "lines": 1938,
+      "nonempty": 1767
+    },
+    {
+      "path": "frontend/src/pages/ChapterAnalysis.tsx",
+      "lines": 1868,
+      "nonempty": 1762
+    },
+    {
+      "path": "frontend/src/components/ChapterAnalysis.tsx",
+      "lines": 1806,
+      "nonempty": 1701
+    },
+    {
+      "path": "frontend/src/pages/MCPPlugins.tsx",
+      "lines": 1764,
+      "nonempty": 1663
+    },
+    {
+      "path": "frontend/src/pages/Characters.tsx",
+      "lines": 1761,
+      "nonempty": 1510
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+use crate::services::project_story_goal_service::build_project_long_term_goal;
 use axum::{
     extract::{Extension, Path, Query},
     http::StatusCode,
@@ -46,9 +47,9 @@ use crate::services::wizard_service;
 use crate::services::wizard_service::{
     build_continue_outline_requirements, build_outline_content,
     build_outline_quality_guidance_bundle, build_outline_runtime_system_prompt,
-    build_project_long_term_goal, clean_json_response, normalize_outline_items,
-    ContinueOutlineContinuity, ContinueOutlineRequirementInput, OutlineNarrativePreferences,
-    OutlineQualityGuidance, OutlineRuntimeStage,
+    clean_json_response, normalize_outline_items, ContinueOutlineContinuity,
+    ContinueOutlineRequirementInput, OutlineNarrativePreferences, OutlineQualityGuidance,
+    OutlineRuntimeStage,
 };
 use crate::utils::sse::SseChannel;
 use plot_expansion_owner::{

@@ -8,12 +8,10 @@ pub use adapter_owner::{
     merge_story_packet_layers, story_packet_to_legacy_flat_value, GenerationIntentOverrides,
     StoryPacketFactLayer,
 };
+#[cfg(test)]
+pub use canonical_owner::validate_generation_contract_snapshot;
 pub use canonical_owner::{
     build_generation_contract_snapshot, canonical_json_string, GenerationContractError,
-};
-#[cfg(test)]
-pub use canonical_owner::{
-    canonicalize_json_value, compute_input_digest, validate_generation_contract_snapshot,
 };
 #[cfg(test)]
 pub use schema_owner::GENERATION_CONTRACT_SCHEMA_VERSION;
@@ -29,11 +27,3 @@ pub use snapshot_owner::{
     read_generation_contract_runtime_snapshot, GenerationContractHistorySummaryV1,
     GenerationContractSnapshotRead,
 };
-#[cfg(test)]
-pub use snapshot_owner::{
-    generation_contract_runtime_value, read_generation_contract_snapshot_value,
-    GENERATION_CONTRACT_HISTORY_FIELD, GENERATION_CONTRACT_RUNTIME_NAMESPACE,
-};
-
-#[cfg(test)]
-mod tests;

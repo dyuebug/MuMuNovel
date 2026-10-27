@@ -54,6 +54,7 @@ impl TaskRegistry {
         P: FnOnce(&TaskRecord) -> bool,
         F: FnOnce(&mut TaskRecord),
     {
+        // 检查和更新共用一次写锁，避免检查通过后任务被其他协程改为终态。
         let mut tasks = self.tasks.write().await;
         let record = tasks.get_mut(task_id)?;
         if !predicate(record) {

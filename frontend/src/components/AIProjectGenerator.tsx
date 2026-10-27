@@ -1,3 +1,22 @@
+export type { GenerationConfig } from '../features/projects/wizard/generationModel';
+import {
+  WIZARD_STREAM_INACTIVITY_TIMEOUT_MS,
+  appendWizardHeartbeatHint,
+  RESUMABLE_WIZARD_TASK_TYPES,
+  isMissingBackgroundTask,
+  buildGenerationSignature,
+  type GenerationConfig,
+  type GenerationStep,
+  type GenerationSteps,
+  type ResearchStepKey,
+  type StepResearchSummary,
+  type WorldBuildingResult,
+  type WizardResearchPayload,
+  type CareerSystemResult,
+  type CharactersGenerationResult,
+  type OutlineGenerationResult,
+  type ResumableWizardTaskType
+} from '../features/projects/wizard/generationModel';
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Card, Button, Space, Typography, message, Progress, Tag, theme } from 'antd';
@@ -10,41 +29,13 @@ import { formatBackgroundTaskError, waitForBackgroundTaskCompletion } from '../u
 import { isRequestCancelledError } from '../services/core/httpClient';
 import { isProjectWizardCompleted } from '../utils/projectWizardState';
 import type { SSEClientOptions } from '../utils/sseClient';
-import type { CreativeMode, PlotStage, QualityPreset, ResearchAssetSummary, StoryFocus } from '../types';
+import type { ResearchAssetSummary } from '../types';
 import { getApiErrorMessage } from '../utils/httpError';
 import { designDisplayFont } from '../theme/themeConfig';
 import { ModelOutputPanel } from './ModelOutputPanel';
 import { useModelOutputStream } from '../hooks/useModelOutputStream';
 
 const { Title, Paragraph, Text } = Typography;
-
-export interface GenerationConfig {
-  title: string;
-  description: string;
-  theme: string;
-  genre: string | string[];
-  narrative_perspective: string;
-  target_words: number;
-  chapter_count: number;
-  character_count: number;
-  outline_mode?: 'one-to-one' | 'one-to-many';
-  default_creative_mode?: CreativeMode;
-  default_story_focus?: StoryFocus;
-  default_plot_stage?: PlotStage;
-  default_story_creation_brief?: string;
-  default_quality_preset?: QualityPreset;
-  default_quality_notes?: string;
-  provider?: string;
-  model?: string;
-  enable_mcp?: boolean;
-  enable_web_research?: boolean;
-  web_research_query?: string;
-  reference_research_assets?: ResearchAssetSummary[];
-  world_building_research_query?: string;
-  careers_research_query?: string;
-  characters_research_query?: string;
-  outline_research_query?: string;
-}
 
 interface AIProjectGeneratorProps {
   config: GenerationConfig;
@@ -57,91 +48,6 @@ interface AIProjectGeneratorProps {
   backButtonText?: string;
   homeButtonText?: string;
 }
-
-type GenerationStep = 'pending' | 'processing' | 'completed' | 'error';
-
-interface GenerationSteps {
-  worldBuilding: GenerationStep;
-  careers: GenerationStep;
-  characters: GenerationStep;
-  outline: GenerationStep;
-}
-
-type ResearchStepKey = keyof GenerationSteps;
-
-interface StepResearchSummary {
-  query?: string;
-  assets: ResearchAssetSummary[];
-}
-
-const WIZARD_STREAM_INACTIVITY_TIMEOUT_MS = 90000;
-const WIZARD_HEARTBEAT_SUFFIX = '（连接保持中）';
-
-const appendWizardHeartbeatHint = (message: string) => {
-  const normalized = message.trim();
-  if (!normalized) {
-    return `AI 正在处理中${WIZARD_HEARTBEAT_SUFFIX}`;
-  }
-
-  if (normalized.endsWith(WIZARD_HEARTBEAT_SUFFIX)) {
-    return normalized;
-  }
-
-  return `${normalized}${WIZARD_HEARTBEAT_SUFFIX}`;
-};
-
-interface WorldBuildingResult {
-  project_id: string;
-  time_period: string;
-  location: string;
-  atmosphere: string;
-  rules: string;
-  research_query?: string;
-  research_assets?: ResearchAssetSummary[];
-}
-
-interface WizardResearchPayload {
-  research_query?: string;
-  research_assets?: ResearchAssetSummary[];
-}
-
-interface CareerSystemResult extends WizardResearchPayload {
-  project_id?: string;
-  main_careers_count?: number;
-  sub_careers_count?: number;
-}
-
-interface CharactersGenerationResult extends WizardResearchPayload {
-  characters?: unknown[];
-}
-
-type OutlineGenerationResult = WizardResearchPayload
-
-type ResumableWizardTaskType = 'wizard_career_system' | 'wizard_characters' | 'wizard_outline';
-
-const RESUMABLE_WIZARD_TASK_TYPES: ResumableWizardTaskType[] = [
-  'wizard_career_system',
-  'wizard_characters',
-  'wizard_outline',
-];
-
-const isMissingBackgroundTask = (task?: BackgroundTaskStatus | null) => (
-  !task
-  || task.task_type === 'unknown'
-  || task.error === 'task_missing'
-  || (task.status === 'cancelled' && (task.message === '任务不存在' || task.message === 'Task not found'))
-);
-
-const buildGenerationSignature = (config: GenerationConfig, resumeProjectId = '') => JSON.stringify({
-  title: config.title,
-  description: config.description,
-  theme: config.theme,
-  genre: Array.isArray(config.genre) ? config.genre.join('|') : config.genre,
-  target_words: config.target_words,
-  chapter_count: config.chapter_count,
-  character_count: config.character_count,
-  resumeProjectId,
-});
 
 export const AIProjectGenerator: React.FC<AIProjectGeneratorProps> = ({
   config,

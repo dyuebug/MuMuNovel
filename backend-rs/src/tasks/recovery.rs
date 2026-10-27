@@ -220,6 +220,8 @@ async fn recover_orphan_task(
     registry: &TaskRegistry,
     task_id: &str,
 ) -> Option<(String, String, TaskRecoveryPolicy)> {
+    // 重启后原执行上下文已丢失：仅为仍活跃的任务写失败诊断，不直接重放业务。
+    // 可恢复性由任务策略决定，update_if 防止覆盖并发完成的终态。
     let recovered = registry
         .update_if(
             task_id,

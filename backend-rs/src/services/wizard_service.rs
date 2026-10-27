@@ -33,11 +33,12 @@ use crate::services::wizard_world_generation_service::{
 };
 use crate::utils::sse::SseChannel;
 
+use crate::services::project_story_goal_service::build_project_long_term_goal;
 pub(crate) use outline_quality_owner::build_outline_quality_guidance_bundle;
 pub(crate) use outline_requirement_owner::{
-    build_continue_outline_requirements, build_project_long_term_goal,
-    build_wizard_outline_requirements, ContinueOutlineContinuity, ContinueOutlineRequirementInput,
-    OutlineNarrativePreferences, OutlineQualityGuidance, WizardOutlineRequirementInput,
+    build_continue_outline_requirements, build_wizard_outline_requirements,
+    ContinueOutlineContinuity, ContinueOutlineRequirementInput, OutlineNarrativePreferences,
+    OutlineQualityGuidance, WizardOutlineRequirementInput,
 };
 
 const MAX_WORLD_RETRIES: u32 = 3;

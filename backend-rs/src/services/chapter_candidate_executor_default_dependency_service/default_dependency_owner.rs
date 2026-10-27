@@ -2,7 +2,6 @@ use std::{future::Future, pin::Pin, sync::Arc, sync::Mutex};
 
 use serde_json::Value;
 
-use crate::services::chapter_candidate_executor_production_adapter_service::with_locked_callback;
 use crate::services::chapter_candidate_executor_service::{
     generate_best_ranked_candidate_workflow_with_boxed_dependencies,
     ChapterCandidateExecutorBoxedDependencies, ChapterCandidateExecutorFinalizeInput,
@@ -37,6 +36,7 @@ use crate::services::chapter_candidate_word_budget_repair_service::{
     ChapterCandidateWordBudgetRepairRecordBuildInput, ChapterCandidateWordBudgetRepairRequest,
     ChapterCandidateWordBudgetRepairResult,
 };
+use crate::utils::locked_callback::with_locked_callback;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ChapterCandidateDefaultOutputCollectInput {

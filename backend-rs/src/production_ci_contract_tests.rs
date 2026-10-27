@@ -144,14 +144,27 @@ fn backend_ci_keeps_rust_quality_gates_in_order() {
         BACKEND_CI_WORKFLOW,
         "backend-ci",
         &[
-            "cargo fmt --manifest-path backend-rs/Cargo.toml -- --check",
-            "cargo check --locked --manifest-path backend-rs/Cargo.toml",
-            "cargo test --locked --manifest-path backend-rs/Cargo.toml",
-            "cargo clippy --locked --manifest-path backend-rs/Cargo.toml",
+            "cargo fmt --all --manifest-path backend-rs/Cargo.toml -- --check",
+            "cargo check --locked --workspace --manifest-path backend-rs/Cargo.toml",
+            "cargo test --locked --workspace --manifest-path backend-rs/Cargo.toml",
+            "cargo clippy --locked --workspace --manifest-path backend-rs/Cargo.toml",
             "-D clippy::correctness",
             "-D clippy::suspicious",
         ],
     );
+}
+
+#[test]
+fn backend_ci_checks_reduced_features_independently() {
+    assert_occurs_at_least(BACKEND_CI_WORKFLOW, r#"- ".cargo/**""#, 2);
+    assert!(BACKEND_CI_WORKFLOW.contains("rust-feature-configurations:"));
+    assert!(BACKEND_CI_WORKFLOW
+        .contains("features: [postgres, sqlite, \"postgres,mcp-http\", \"postgres,mcp-stdio\"]"));
+    assert!(
+        BACKEND_CI_WORKFLOW.contains("--no-default-features --features '${{ matrix.features }}'")
+    );
+    assert!(BACKEND_CI_WORKFLOW.contains("name: Test feature capability boundaries"));
+    assert!(!BACKEND_CI_WORKFLOW.contains("--all-features"));
 }
 
 #[test]

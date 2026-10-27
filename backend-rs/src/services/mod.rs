@@ -74,6 +74,7 @@ pub(crate) mod password_hash_service;
 pub(crate) mod production_readiness_service;
 pub(crate) mod project_export_service;
 pub mod project_service;
+pub(crate) mod project_story_goal_service;
 pub mod prompt_template_service;
 #[cfg(test)]
 pub(crate) mod r8_eval_fixture;

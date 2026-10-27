@@ -1,5 +1,8 @@
 #![recursion_limit = "256"]
 
+#[cfg(not(any(feature = "postgres", feature = "sqlite")))]
+compile_error!("Select at least one database feature: postgres or sqlite");
+
 mod ai;
 mod api;
 mod config;

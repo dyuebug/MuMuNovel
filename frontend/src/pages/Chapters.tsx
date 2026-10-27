@@ -1,3 +1,4 @@
+import { normalizeWritingStyleOptions, areWritingStylesEqual } from '../features/chapters/writingStyleOptions';
 import { Suspense, lazy, useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
 
@@ -172,34 +173,6 @@ const EMPTY_SINGLE_STORY_PRESET_STATE: SingleStoryPresetState = {};
 const LazyChapterEditorModalContent = lazy(() => import('../components/ChapterEditorModalContent'));
 
 const loadStoryCreationPersistence = () => import('../utils/storyCreationPersistence');
-
-const normalizeWritingStyleOptions = (styles: WritingStyle[]): WritingStyle[] => {
-  const seenStyleIds = new Set<number>();
-  const normalizedStyles: WritingStyle[] = [];
-
-  styles.forEach((style) => {
-    if (!Number.isFinite(style.id) || seenStyleIds.has(style.id)) {
-      return;
-    }
-
-    seenStyleIds.add(style.id);
-    normalizedStyles.push(style);
-  });
-
-  return normalizedStyles;
-};
-
-const areWritingStylesEqual = (leftStyles: WritingStyle[], rightStyles: WritingStyle[]): boolean => (
-  leftStyles.length === rightStyles.length
-  && leftStyles.every((style, index) => {
-    const rightStyle = rightStyles[index];
-    return Boolean(rightStyle)
-      && style.id === rightStyle.id
-      && style.name === rightStyle.name
-      && style.is_default === rightStyle.is_default
-      && style.updated_at === rightStyle.updated_at;
-  })
-);
 
 const MANUAL_STORY_CREATION_BRIEF_SENTINEL = '__manual_story_creation_brief__';
 

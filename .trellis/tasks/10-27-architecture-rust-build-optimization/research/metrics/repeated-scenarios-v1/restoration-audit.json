@@ -1,0 +1,10 @@
+{
+  "baseline": {
+    "initial_sha256": "26ee79e1e28e77bcc8faecc6e1f2573b828fe507d56262d89ffdbebe573f2016",
+    "final_sha256": "26ee79e1e28e77bcc8faecc6e1f2573b828fe507d56262d89ffdbebe573f2016"
+  },
+  "optimized": {
+    "initial_sha256": "38313c76b23e047296b737ae1685843fb157fab052eb66838f56aff85af5e964",
+    "final_sha256": "38313c76b23e047296b737ae1685843fb157fab052eb66838f56aff85af5e964"
+  }
+}

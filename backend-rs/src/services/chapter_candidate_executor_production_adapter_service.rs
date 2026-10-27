@@ -21,6 +21,7 @@ use crate::services::chapter_candidate_output_service::{
     collect_generation_candidate_output, collect_generation_candidate_output_tracked,
     ChapterCandidateOutput, ChapterCandidateOutputRequest, TrackedChapterCandidateOutputError,
 };
+use crate::utils::locked_callback::with_locked_callback;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ChapterCandidateQualityAdapterContext {
@@ -221,16 +222,6 @@ where
             })
         },
     )
-}
-
-pub(crate) fn with_locked_callback<T, R>(
-    callback: &Mutex<T>,
-    invoke: impl FnOnce(&mut T) -> R,
-) -> R {
-    let mut guard = callback
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    invoke(&mut *guard)
 }
 
 fn object_field(value: &Value, key: &str) -> Value {

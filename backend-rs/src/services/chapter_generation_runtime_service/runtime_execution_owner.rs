@@ -37,7 +37,7 @@ use crate::services::generation_contract_service::{
 use crate::services::generation_execution_audit_service::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
 };
-use crate::services::wizard_service::build_project_long_term_goal;
+use crate::services::project_story_goal_service::build_project_long_term_goal;
 use chrono::Utc;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::{json, Value};

@@ -1,3 +1,4 @@
+use crate::services::project_story_goal_service::build_project_long_term_goal;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -22,10 +23,10 @@ use crate::{
         settings_service::SettingsService,
         wizard_service::{
             build_outline_content, build_outline_quality_guidance_bundle,
-            build_outline_runtime_system_prompt, build_project_long_term_goal,
-            build_wizard_outline_requirements, clean_json_response, normalize_outline_items,
-            GenerateOutlinePlanForProject, OutlineNarrativePreferences, OutlineQualityGuidance,
-            OutlineRuntimeStage, WizardOutlineRequirementInput,
+            build_outline_runtime_system_prompt, build_wizard_outline_requirements,
+            clean_json_response, normalize_outline_items, GenerateOutlinePlanForProject,
+            OutlineNarrativePreferences, OutlineQualityGuidance, OutlineRuntimeStage,
+            WizardOutlineRequirementInput,
         },
     },
 };

@@ -10,7 +10,7 @@ use crate::services::generation_contract_service::{
     StoryContinuitySnapshot, StoryLedgerEntry, StoryPacketFactLayer, StoryPacketSource,
     StoryPacketSourceKind, StoryPacketV1,
 };
-use crate::services::wizard_service::build_project_long_term_goal;
+use crate::services::project_story_goal_service::build_project_long_term_goal;
 
 const PROJECT_FACT_KEY: &str = "project";
 const CHAPTER_FACT_KEY: &str = "chapter";

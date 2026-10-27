@@ -1,3 +1,5 @@
+//! 纯合同回归由库持有，避免主应用与库重复编译同一组用例。
+
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};

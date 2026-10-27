@@ -625,6 +625,8 @@ impl NovelAutopilotRepository {
             .map_err(database_error)?
             .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
         let run = Self::find_owned(db, &step.run_id, user_id).await?;
+        // version 校验并发修改，epoch 隔离执行轮次，拒绝暂停或重试前的迟到结果。
+        // 此处读取校验不能替代实际写入时的事务与条件更新围栏。
         if run.version != expected_run_version {
             return Err(NovelAutopilotRepositoryError::StaleVersion);
         }

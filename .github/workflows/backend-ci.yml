@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "backend-rs/**"
+      - ".cargo/**"
       - "backend/**"
       - ".github/workflows/backend-ci.yml"
   push:
@@ -12,6 +13,7 @@ on:
       - dev
     paths:
       - "backend-rs/**"
+      - ".cargo/**"
       - "backend/**"
       - ".github/workflows/backend-ci.yml"
 
@@ -39,23 +41,53 @@ jobs:
           workspaces: backend-rs -> target
 
       - name: Check formatting
-        run: cargo fmt --manifest-path backend-rs/Cargo.toml -- --check
+        run: cargo fmt --all --manifest-path backend-rs/Cargo.toml -- --check
 
       - name: Check Rust production backend
-        run: cargo check --locked --manifest-path backend-rs/Cargo.toml
+        run: cargo check --locked --workspace --manifest-path backend-rs/Cargo.toml
 
       - name: Test Rust production backend
-        run: cargo test --locked --manifest-path backend-rs/Cargo.toml
+        run: cargo test --locked --workspace --manifest-path backend-rs/Cargo.toml
 
       # The repository still has a tracked historical warning baseline. Keep
       # high-confidence correctness and suspicious lints blocking while the
       # remaining warnings are removed in a dedicated cleanup task.
       - name: Lint high-confidence Rust diagnostics
         run: >-
-          cargo clippy --locked --manifest-path backend-rs/Cargo.toml
+          cargo clippy --locked --workspace --manifest-path backend-rs/Cargo.toml
           --all-targets --
           -D clippy::correctness
           -D clippy::suspicious
+
+  rust-feature-configurations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [postgres, sqlite, "postgres,mcp-http", "postgres,mcp-stdio"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rs -> target
+          key: features-${{ matrix.features }}
+      # Separate jobs prevent feature unification from hiding a missing dependency.
+      - name: Check reduced production configuration
+        run: >-
+          cargo check --locked --manifest-path backend-rs/Cargo.toml
+          --no-default-features --features '${{ matrix.features }}'
+      - name: Test feature capability boundaries
+        run: >-
+          cargo test --locked --manifest-path backend-rs/Cargo.toml
+          --no-default-features --features '${{ matrix.features }}' feature_
+      - name: Test password hashing without transitive capability assumptions
+        run: >-
+          cargo test --locked --manifest-path backend-rs/Cargo.toml
+          --no-default-features --features '${{ matrix.features }}' password_hash_service::tests
 
   python-migration-support:
     runs-on: ubuntu-latest

@@ -3,10 +3,24 @@ name = "mumu-novel-backend"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+members = ["crates/generation-contract"]
+resolver = "2"
+
+[features]
+# 默认保持完整能力；精简构建必须显式选择，避免改变已有部署。
+default = ["postgres", "sqlite", "mcp-http", "mcp-stdio"]
+postgres = ["sea-orm/sqlx-postgres"]
+sqlite = ["sea-orm/sqlx-sqlite"]
+mcp = ["dep:rmcp", "rmcp/client", "rmcp/base64"]
+mcp-http = ["mcp", "rmcp/transport-streamable-http-client-reqwest"]
+mcp-stdio = ["mcp", "rmcp/transport-child-process", "tokio/process"]
+
 [dependencies]
+mumu-generation-contract = { path = "crates/generation-contract" }
 axum = { version = "0.8", features = ["multipart"] }
-tokio = { version = "1", features = ["full"] }
-sea-orm = { version = "1", features = ["sqlx-postgres", "sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+sea-orm = { version = "1", default-features = false, features = ["runtime-tokio-rustls", "macros", "with-chrono", "with-json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dotenvy = "0.15"
@@ -14,13 +28,14 @@ tower-http = { version = "0.6", features = ["cors", "request-id", "trace", "util
 tower = "0.5"
 log = "0.4"
 jsonwebtoken = "9"
-argon2 = "0.5"
+# 密码盐始终使用系统随机源，不能依赖 PostgreSQL/MCP 间接启用 rand_core/std。
+argon2 = { version = "0.5", features = ["std"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-reqwest = { version = "0.12", features = ["json", "stream"] }
-axum-extra = "0.10"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 与 rmcp 共用 HTTP client 版本，同时保留系统证书、代理、字符集与 HTTP/2 行为。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "json", "stream", "form", "query"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 md5 = "0.7"
@@ -32,8 +47,4 @@ fs2 = "0.4"
 mime_guess = "2"
 encoding_rs = "0.8"
 url = "2"
-rmcp = { version = "1.5", features = [
-    "client",
-    "transport-streamable-http-client-reqwest",
-    "transport-child-process",
-] }
+rmcp = { version = "1.5", default-features = false, optional = true }

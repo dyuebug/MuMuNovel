@@ -1,0 +1,4 @@
+# 使用工具链自带的 LLD，避免大型 Windows 测试二进制触发 MSVC PDB LIMIT。
+# 仅作用于 MSVC；Linux 镜像仍由 Dockerfile 选择 mold。
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

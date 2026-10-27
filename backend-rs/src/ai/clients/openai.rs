@@ -6,6 +6,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
 
+#[cfg(test)]
+#[path = "openai/transport_tests.rs"]
+mod transport_tests;
+
 use crate::ai::types::{
     retry_after_seconds_from_headers, AIRequestError, AIResponse, AIStreamChunk, ChatMessage,
     CompletionRequestRef, OwnedCompletionRequest, ToolCall, ToolCallFunction, ToolChoice, ToolDef,
@@ -1126,16 +1130,17 @@ impl OpenAIClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut tool_calls_buffer: Vec<ToolCall> = Vec::new();
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| AIRequestError::new(format!("stream error: {e}")))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            // 网络分块可能切开中文 UTF-8 字符；完整 SSE 行到齐后再解码。
+            buffer.extend_from_slice(&chunk);
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
+            while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line = String::from_utf8_lossy(&buffer[..pos]).trim().to_string();
+                buffer.drain(..=pos);
 
                 if line.is_empty() || line.starts_with(':') {
                     continue;

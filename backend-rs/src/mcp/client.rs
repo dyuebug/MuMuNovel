@@ -1,22 +1,35 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+#[cfg(feature = "mcp")]
+use chrono::Duration;
+use chrono::Utc;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "mcp")]
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
+#[cfg(feature = "mcp")]
 use rmcp::service::RunningService;
+#[cfg(feature = "mcp-http")]
 use rmcp::transport::StreamableHttpClientTransport;
+#[cfg(feature = "mcp")]
 use rmcp::RoleClient;
+#[cfg(feature = "mcp")]
 use rmcp::ServiceExt;
 
+#[cfg(feature = "mcp")]
 type McpClient = RunningService<RoleClient, ClientInfo>;
 const TOOL_CACHE_TTL_MINUTES: i64 = 5;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TransportType {
+    #[cfg(feature = "mcp-http")]
     Sse,
+    #[cfg(feature = "mcp-stdio")]
     Stdio,
 }
 
@@ -37,6 +50,7 @@ struct ToolMetric {
 }
 
 impl ToolMetric {
+    #[cfg(feature = "mcp")]
     fn record_success(&mut self, duration_ms: f64) {
         self.total_calls += 1;
         self.success_calls += 1;
@@ -44,6 +58,7 @@ impl ToolMetric {
         self.last_call_time = Some(Utc::now());
     }
 
+    #[cfg(feature = "mcp")]
     fn record_failure(&mut self, duration_ms: f64) {
         self.total_calls += 1;
         self.failed_calls += 1;
@@ -81,6 +96,7 @@ impl ToolMetric {
 
 #[allow(dead_code)]
 struct McpSession {
+    #[cfg(feature = "mcp")]
     client: McpClient,
     transport_type: TransportType,
     plugin_name: String,
@@ -121,6 +137,7 @@ impl McpClientManager {
         sessions.contains_key(&(user_id.to_string(), plugin_name.to_string()))
     }
 
+    #[cfg(feature = "mcp-http")]
     pub async fn connect_sse(
         &self,
         user_id: &str,
@@ -153,6 +170,18 @@ impl McpClientManager {
         Ok(())
     }
 
+    #[cfg(not(feature = "mcp-http"))]
+    pub async fn connect_sse(
+        &self,
+        _user_id: &str,
+        _plugin_name: &str,
+        _server_url: &str,
+    ) -> Result<(), String> {
+        // 保留插件配置/API，缺少传输能力时明确拒绝连接，不在运行中静默降级。
+        Err("当前构建未启用 MCP HTTP 传输，请使用 mcp-http feature 重新构建".into())
+    }
+
+    #[cfg(feature = "mcp-stdio")]
     pub async fn connect_stdio(
         &self,
         user_id: &str,
@@ -202,11 +231,27 @@ impl McpClientManager {
         Ok(())
     }
 
+    #[cfg(not(feature = "mcp-stdio"))]
+    pub async fn connect_stdio(
+        &self,
+        _user_id: &str,
+        _plugin_name: &str,
+        _command: &str,
+        _args: &[String],
+        _env: Option<&Value>,
+    ) -> Result<(), String> {
+        Err("当前构建未启用 MCP stdio 传输，请使用 mcp-stdio feature 重新构建".into())
+    }
+
     pub async fn disconnect(&self, user_id: &str, plugin_name: &str) -> Result<(), String> {
         let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.remove(&(user_id.to_string(), plugin_name.to_string())) {
+        let removed = sessions.remove(&(user_id.to_string(), plugin_name.to_string()));
+        #[cfg(feature = "mcp")]
+        if let Some(session) = removed {
             let _ = session.client.cancel().await;
         }
+        #[cfg(not(feature = "mcp"))]
+        drop(removed);
         drop(sessions);
         self.clear_cache(Some(user_id), Some(plugin_name)).await;
         #[cfg(test)]
@@ -224,6 +269,7 @@ impl McpClientManager {
         self.disconnect_calls.lock().await.clone()
     }
 
+    #[cfg(feature = "mcp")]
     pub async fn list_tools(&self, user_id: &str, plugin_name: &str) -> Result<Vec<Value>, String> {
         let cache_key = Self::cache_key(user_id, plugin_name);
         let now = Utc::now();
@@ -279,6 +325,16 @@ impl McpClientManager {
         Ok(tools)
     }
 
+    #[cfg(not(feature = "mcp"))]
+    pub async fn list_tools(
+        &self,
+        _user_id: &str,
+        _plugin_name: &str,
+    ) -> Result<Vec<Value>, String> {
+        Err("当前构建未启用 MCP，请使用 mcp-http 或 mcp-stdio feature 重新构建".into())
+    }
+
+    #[cfg(feature = "mcp")]
     pub async fn call_tool(
         &self,
         user_id: &str,
@@ -350,6 +406,17 @@ impl McpClientManager {
                 Err(error)
             }
         }
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    pub async fn call_tool(
+        &self,
+        _user_id: &str,
+        _plugin_name: &str,
+        _tool_name: &str,
+        _arguments: Option<&Value>,
+    ) -> Result<Value, String> {
+        Err("当前构建未启用 MCP，请使用 mcp-http 或 mcp-stdio feature 重新构建".into())
     }
 
     pub async fn test_connection(&self, user_id: &str, plugin_name: &str) -> Result<Value, String> {

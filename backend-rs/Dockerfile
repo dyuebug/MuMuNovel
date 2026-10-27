@@ -8,22 +8,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+# Stable library sources are part of the dependency cache layer.
+COPY crates/ crates/
+
+# Keep dependency warmup and application builds identical. Two jobs cap image
+# build memory; opt-level=1 preserves the existing deployment trade-off.
+ENV CARGO_BUILD_JOBS=2 \
+    CARGO_INCREMENTAL=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=1 \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 
 # Dummy build to cache deps
 RUN mkdir src && echo "fn main() {}" > src/main.rs && \
-    CARGO_BUILD_JOBS=2 \
-    CARGO_INCREMENTAL=false \
-    RUSTFLAGS="-C link-arg=-fuse-ld=mold -C codegen-units=256 -C debuginfo=0 -C opt-level=1" \
-    cargo build --release 2>/dev/null; true
+    cargo build --locked --release
 RUN rm -rf src
 
 COPY src/ src/
 # Ensure cargo detects changed source files after dummy build removal
 RUN find src -type f -exec touch {} +
-RUN CARGO_BUILD_JOBS=2 \
-    CARGO_INCREMENTAL=false \
-    RUSTFLAGS="-C link-arg=-fuse-ld=mold -C codegen-units=256 -C debuginfo=0 -C opt-level=1" \
-    cargo build --release && cp target/release/mumu-novel-backend /app/server
+RUN cargo build --locked --release && cp target/release/mumu-novel-backend /app/server
 
 # Runtime
 FROM rust:1.88-slim-bookworm AS runtime

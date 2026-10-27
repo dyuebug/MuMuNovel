@@ -9,7 +9,7 @@ use crate::services::generation_contract_service::{
     GenerationIntentOverrides, GenerationIntentV1, GenerationTarget, StoryPacketSource,
     StoryPacketSourceKind, StoryPacketV1,
 };
-use crate::services::wizard_service::build_project_long_term_goal;
+use crate::services::project_story_goal_service::build_project_long_term_goal;
 
 const LEGACY_MODE_NEW: &str = "outline_generate_new";
 const LEGACY_MODE_CONTINUE: &str = "outline_generate_continue";

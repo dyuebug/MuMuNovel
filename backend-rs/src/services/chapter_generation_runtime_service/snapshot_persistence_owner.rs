@@ -121,6 +121,7 @@ pub(crate) fn merge_chapter_generation_runtime_state(
     current_workflow_runtime_state: Option<Value>,
     incoming_workflow_runtime_state: Value,
 ) -> Value {
+    // 对象仅按顶层键合并，传入字段覆盖旧值；非对象整体替换，不做递归合并。
     match (
         current_workflow_runtime_state,
         incoming_workflow_runtime_state,
@@ -140,6 +141,7 @@ pub(crate) fn apply_optional_quality_field(
     incoming_workflow_runtime_state: &Value,
     key: &str,
 ) {
+    // 字段缺省时保留现值；显式 null 清空，区分没有更新与主动清理质量结果。
     let Some(object) = incoming_workflow_runtime_state.as_object() else {
         return;
     };
