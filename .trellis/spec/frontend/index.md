@@ -23,6 +23,7 @@ split, feature modules, and the current validation/test reality.
 | [State Management](./state-management.md) | Local state, global state, server state | Filled |
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | Filled |
 | [Type Safety](./type-safety.md) | Type patterns, validation | Filled |
+| [Inspiration Contract](../backend/inspiration-contract.md) | Shared feedback, recovery, and research-use API/UI contract | Filled |
 
 ---
 

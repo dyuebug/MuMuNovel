@@ -9,6 +9,10 @@ export type InspirationContext = {
   title?: string;
   description?: string;
   theme?: string;
+  /** 用户明确反馈，按先后顺序；最新冲突修改优先。 */
+  preferences?: string[];
+  /** 当前步骤最近展示的候选，不代表用户不喜欢。 */
+  recent_options?: string[];
 };
 
 export type InspirationResearchAsset = {
@@ -23,9 +27,12 @@ export type InspirationOptionResponse = {
   error?: string;
   research_query?: string;
   research_assets?: InspirationResearchAsset[];
+  research_status?: 'not_requested' | 'not_performed' | 'used' | 'failed';
+  session_context?: InspirationContext;
 };
 
 export type InspirationQuickGenerateResponse = {
+  session_context?: InspirationContext;
   title: string;
   description: string;
   theme: string;
@@ -51,6 +58,7 @@ type RefineOptionsPayload = {
 };
 
 type QuickGeneratePayload = {
+  context?: InspirationContext;
   title?: string;
   description?: string;
   theme?: string;
@@ -73,6 +81,9 @@ const buildInspirationTaskCheckpoint = (
 
   if (isInspirationStep(payload.step)) {
     checkpoint.inspiration_step = payload.step;
+  }
+  if (payload.context) {
+    checkpoint.inspiration_context = payload.context;
   }
 
   return checkpoint;

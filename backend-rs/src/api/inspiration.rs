@@ -25,53 +25,18 @@ const TEMPERATURES: &[(&str, f64)] = &[
 
 const MAX_RETRIES: u32 = 3;
 
-const STYLE_GUARD_BASE: &str = r#"【风格与可读性要求（必须遵守）】
-1. 使用中文网文读者习惯的自然表达，避免公文腔、论文腔和模板腔。
-2. 句子长短要有变化，避免整段都是同长度短句或流水账长句。
-3. 可以少量借用网络语感，但必须克制，不能堆砌流行词。
-4. 优先写人物目标、阻碍、代价和情绪，不要只堆设定名词。
-5. 如果出现术语或特殊设定，要顺手补一句白话解释。
-6. 避免高频模板开头，例如"这是一个关于……"或"故事围绕……"这类空泛引入。
-7. 只输出当前任务结果，不输出流程说明、调度术语或自我评价。
-8. 信息不足时，优先保住"目标 → 阻力 → 选择 → 后果"的最小冲突链。
-9. 六个选项必须有明显区分，至少覆盖不同切入角度，不能只换同义词。
-10. 描述要带具体场景感或动作感，避免只给抽象大词。
-11. 避免"鸡汤式收尾"和"下章预告式空话"，优先保留具体冲突钩子。
-12. 优先给可传播的记忆点：反常识信息、极端选择、倒计时压力，至少命中其一。"#;
+const STYLE_GUARD_BASE: &str = r#"【创作原则】
+- 以用户原始想法、明确偏好和已选信息为依据；用户明确改动优先于先前冲突的偏好。
+- 风格服从用户想写的故事。只有用户要求商业爽文、强冲突或特定平台风格时才强化相应卖点；日常、温暖、慢热和克制的故事同样成立。
+- 自然、具体地表达人物和处境，不强迫每项都有反转、倒计时、极端选择或统一句式。
+- 候选之间提供有意义的差别，而非只替换同义词；差别不得以推翻已选事实为代价。
+- 只输出当前任务的纯JSON结果，不输出流程说明、自我评价或Markdown。"#;
 
 const STEP_EXTRA_GUARD: &[(&str, &str)] = &[
-    (
-        "title",
-        r#"【书名专项】
-    - 风格要拉开差异，避免同构词组批量改写。
-    - 名称要顺口、好记，避免生造拗口长词。
-    - 至少覆盖以下命名策略中的四种：身份反差、强事件、关系张力、情绪钩子、世界观异化、命运投择。"#,
-    ),
-    (
-        "description",
-        r#"【简介专项】
-    - 每个选项都要体现：主角当前目标 + 关键阻碍或代价。
-    - 冲突必须让读者感知得到，不能只写抽象观点。
-    - 六个选项的开场方式要明显变化，比如动作切入、对话切入、结果倒叙、困境切入等。
-    - 开头尽量尽快出现冲突触发、异常变化或高压任务，不要慢热铺垫。
-    - 至少两个选项使用短句爆点开场，至少两个选项带明确转折连接词。"#,
-    ),
-    (
-        "theme",
-        r#"【主题专项】
-    - 主题要先给人话结论，再落回角色冲突现场，避免高概念空转。
-    - 保持情绪温度，不要写成教科书总结。
-    - 每个主题都要包含一个价值冲突对撞点，避免全是正确废话。
-    - 优先采用"命题句 → 冲突现场 → 情绪余震"的三拍结构。
-    - 至少一个主题要体现"反常识但合理"的价值碰撞。"#,
-    ),
-    (
-        "genre",
-        r#"【类型专项】
-    - 标签以读者常见认知为主，可以组合，但不要互相冲突。
-    - 禁止生造难懂标签。
-    - 至少体现"主赛道 + 冲突气质"两个维度。"#,
-    ),
+    ("title", "【书名】同一个故事可以有不同命名视角和语感，不要为六个书名编造六套新设定。避免批量套用同一句式。"),
+    ("description", "【简介】在原始想法和已选书名范围内，探索不同的人物关系、生活处境或行动可能。用细节让故事可写，不要把不同开头误当作不同故事方向；不规定开场手法配额。"),
+    ("theme", "【主题】从已选简介里发现不同但相容的关切、情感或问题，用普通人会说的话表达。不另起剧情，不套固定三拍或价值对撞公式。"),
+    ("genre", "【类型】按已选内容准确归类，使用常见且可组合的标签；准确优先于求新，不能为了凑差异改变题材或添加不存在的元素。"),
 ];
 
 #[cfg(test)]
@@ -195,7 +160,8 @@ impl InspirationService {
         }
         json!({
             "research_query": query,
-            "research_assets": []
+            "research_assets": [],
+            "research_status": "not_performed"
         })
     }
 
@@ -210,6 +176,14 @@ impl InspirationService {
         if let Some(research_assets) = research_payload.get("research_assets") {
             map.insert("research_assets".to_string(), research_assets.clone());
         }
+        map.insert(
+            "research_status".to_string(),
+            json!(if enabled {
+                "not_performed"
+            } else {
+                "not_requested"
+            }),
+        );
         result
     }
 
@@ -359,15 +333,143 @@ impl InspirationService {
         params
     }
 
-    fn format_template(template_content: &str, params: &HashMap<String, String>) -> String {
-        let mut result = template_content.to_string();
-        for (key, value) in params {
-            let placeholder = format!("{{{}}}", key);
-            if result.contains(&placeholder) {
-                result = result.replace(&placeholder, value);
+    fn bounded_context_items(
+        context: &Value,
+        key: &str,
+        count: usize,
+        limit: usize,
+    ) -> Vec<String> {
+        context
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                let mut bounded: Vec<_> = items
+                    .iter()
+                    .rev()
+                    .filter_map(Value::as_str)
+                    .map(|text| text.trim().chars().take(limit).collect::<String>())
+                    .filter(|text| !text.is_empty())
+                    .take(count)
+                    .collect();
+                bounded.reverse();
+                bounded
+            })
+            .unwrap_or_default()
+    }
+
+    fn session_prompt(context: &Value, step: &str) -> String {
+        let preferences = Self::bounded_context_items(context, "preferences", 12, 1000);
+        let recent = Self::bounded_context_items(context, "recent_options", 18, 500);
+        format!(
+            "\n\n【用户反馈记录，按先后顺序】\n{}\n\
+             最新明确修改覆盖较早的冲突偏好；只针对书名长度、句式等局部表达的反馈不要扩展成全书限制。\n\
+             【本步骤最近展示的候选】\n{}\n\
+             展示记录不是厌恶清单；未选中不代表不喜欢。{}",
+            json!(preferences), json!(recent),
+            if step == "genre" {
+                "类型仍以准确为主，允许重复确实适合的标签。"
+            } else {
+                "新一批应探索尚未展示的切入点；若用户只要求换表达，就保留故事方向。"
             }
+        )
+    }
+
+    fn attach_session_context(mut result: Value, context: &Value) -> Value {
+        let mut session = json!(Self::build_format_params(context));
+        session["preferences"] = json!(Self::bounded_context_items(
+            context,
+            "preferences",
+            12,
+            1000
+        ));
+        if let Some(map) = result.as_object_mut() {
+            map.insert("session_context".to_string(), session);
         }
         result
+    }
+
+    fn build_option_prompts(
+        step: &str,
+        context: &Value,
+        feedback: Option<&str>,
+        previous_options: &[String],
+    ) -> Result<(String, String), String> {
+        let (system_key, user_key) =
+            Self::template_keys(step).ok_or(format!("不支持的步骤: {}", step))?;
+        let system = PromptTemplateService::system_template_info(system_key)
+            .ok_or(format!("模板 {} 不存在", system_key))?;
+        let user = PromptTemplateService::system_template_info(user_key)
+            .ok_or(format!("模板 {} 不存在", user_key))?;
+        let params = Self::build_format_params(context);
+        let system_prompt = format!(
+            "{}\n\n{}",
+            PromptTemplateService::format_prompt_once(&system.content, &params),
+            Self::build_style_guard(step)
+        );
+        let mut user_prompt = PromptTemplateService::format_prompt_once(&user.content, &params);
+        user_prompt.push_str(&format!(
+            "\n\n【已有创作信息，除非用户明确修改，否则保留】\n{}",
+            json!(params)
+        ));
+        user_prompt.push_str(&Self::session_prompt(context, step));
+        if let Some(feedback) = feedback {
+            let previous = json!({ "previous_options": previous_options });
+            let previous = Self::bounded_context_items(&previous, "previous_options", 18, 500);
+            user_prompt.push_str(&format!(
+                "\n\n【本轮明确反馈】\n{}\n【上一轮候选】\n{}\n\
+                 按反馈意图调整：换表达不等于换故事，要求换方向时再探索不同故事可能。\n\
+                 保留已确定信息和仍然有效的偏好，只返回当前步骤候选JSON。",
+                feedback.trim().chars().take(1000).collect::<String>(),
+                json!(previous)
+            ));
+        }
+        Ok((system_prompt, user_prompt))
+    }
+
+    fn repair_prompt(user_prompt: &str, error: &str, content: &str) -> String {
+        format!(
+            "{}\n\n【格式修复，不是重新构思】\n校验失败：{}\n上一批响应（可能截断）：\n{}\n\
+             保留其中合法、互不重复且符合用户意图的候选，只修复JSON结构、无效项或重复项。\n\
+             options必须为3到10个有效字符串，优先返回6项。只返回修复后的纯JSON。",
+            user_prompt,
+            error,
+            content.chars().take(8000).collect::<String>()
+        )
+    }
+
+    async fn generate_options_with<F, Fut>(
+        step: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+        mut generate: F,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<String, String>>,
+    {
+        let mut prompt = user_prompt.to_string();
+        let mut last_error = String::new();
+        for _ in 0..MAX_RETRIES {
+            let content = generate(system_prompt.to_string(), prompt).await?;
+            let parsed = serde_json::from_str::<Value>(&Self::clean_json_response(&content))
+                .map_err(|error| format!("JSON解析失败: {}", error));
+            let validated = parsed.and_then(|result| {
+                Self::validate_options(step, &result)?;
+                Ok(result)
+            });
+            match validated {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    prompt = Self::repair_prompt(user_prompt, &error, &content);
+                    last_error = error;
+                }
+            }
+        }
+        Ok(json!({
+            "prompt": format!("请为【{}】提供内容：", step),
+            "options": ["让AI重新生成", "我自己输入"],
+            "error": format!("AI生成格式错误（{}），已尝试{}次，请手动重试或自己输入", last_error, MAX_RETRIES)
+        }))
     }
 
     async fn call_ai_for_json(
@@ -412,77 +514,17 @@ impl InspirationService {
         enable_web_research: bool,
         web_research_query: Option<&str>,
     ) -> Result<Value, String> {
-        let (system_key, user_key) =
-            Self::template_keys(step).ok_or(format!("不支持的步骤: {}", step))?;
-
-        let system_template = PromptTemplateService::system_template_info(system_key)
-            .ok_or(format!("模板 {} 不存在", system_key))?;
-        let user_template = PromptTemplateService::system_template_info(user_key)
-            .ok_or(format!("模板 {} 不存在", user_key))?;
-
-        let format_params = Self::build_format_params(context);
-        let research_query = Self::compose_research_query(step, context, None, web_research_query);
-        let system_prompt = format!(
-            "{}\n\n{}",
-            system_template.content,
-            Self::build_style_guard(step)
-        );
-        let user_prompt = Self::format_template(&user_template.content, &format_params);
-        let temperature = Self::step_temperature(step);
-
-        let mut last_error = String::new();
-        for attempt in 0..MAX_RETRIES {
-            let mut prompt = system_prompt.clone();
-            if attempt > 0 {
-                prompt.push_str(&format!(
-                    "\n\n这是第{}次生成，请只返回合法JSON，并确保options里有6个有效选项。",
-                    attempt + 1
-                ));
-            }
-
-            let content =
-                match Self::call_ai_for_json(db, user_id, &prompt, &user_prompt, temperature).await
-                {
-                    Ok(content) => content,
-                    Err(error) if Self::is_temporary_ai_gateway_error(&error) => {
-                        return Ok(Self::temporary_ai_unavailable_options_response(
-                            step,
-                            &research_query,
-                            enable_web_research,
-                            &error,
-                        ));
-                    }
-                    Err(error) => return Err(format!("AI调用失败: {}", error)),
-                };
-
-            let cleaned = Self::clean_json_response(&content);
-            let result: Value = serde_json::from_str(&cleaned)
-                .map_err(|error| format!("JSON解析失败: {}", error))?;
-
-            match Self::validate_options(step, &result) {
-                Ok(()) => {
-                    return Ok(Self::attach_research_payload(
-                        result,
-                        &research_query,
-                        enable_web_research,
-                    ));
-                }
-                Err(error) => {
-                    last_error = error;
-                    if attempt < MAX_RETRIES - 1 {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        Ok(json!({
-            "prompt": format!("请为【{}】提供内容：", step),
-            "options": ["让AI重新生成", "我自己输入"],
-            "error": format!("AI生成格式错误（{}），已自动重试{}次，请手动重试或自己输入", last_error, MAX_RETRIES),
-            "research_query": if enable_web_research { research_query } else { String::new() },
-            "research_assets": []
-        }))
+        Self::generate_option_batch(
+            db,
+            user_id,
+            step,
+            context,
+            None,
+            &[],
+            enable_web_research,
+            web_research_query,
+        )
+        .await
     }
 
     async fn refine_options(
@@ -490,106 +532,60 @@ impl InspirationService {
         user_id: &str,
         request: &RefineOptionsRequest,
     ) -> Result<Value, String> {
-        let step = request.step.as_str();
-        let context = &request.context;
-        let feedback = request.feedback.as_str();
-        let previous_options = request.previous_options.as_slice();
-        let enable_web_research = request.enable_web_research.unwrap_or(false);
-        let web_research_query = request.web_research_query.as_deref();
-        let (system_key, user_key) =
-            Self::template_keys(step).ok_or(format!("不支持的步骤: {}", step))?;
+        Self::generate_option_batch(
+            db,
+            user_id,
+            &request.step,
+            &request.context,
+            Some(&request.feedback),
+            &request.previous_options,
+            request.enable_web_research.unwrap_or(false),
+            request.web_research_query.as_deref(),
+        )
+        .await
+    }
 
-        let system_template = PromptTemplateService::system_template_info(system_key)
-            .ok_or(format!("模板 {} 不存在", system_key))?;
-        let user_template = PromptTemplateService::system_template_info(user_key)
-            .ok_or(format!("模板 {} 不存在", user_key))?;
-
-        let format_params = Self::build_format_params(context);
+    async fn generate_option_batch(
+        db: &DatabaseConnection,
+        user_id: &str,
+        step: &str,
+        context: &Value,
+        feedback: Option<&str>,
+        previous_options: &[String],
+        enable_web_research: bool,
+        web_research_query: Option<&str>,
+    ) -> Result<Value, String> {
+        let (system_prompt, user_prompt) =
+            Self::build_option_prompts(step, context, feedback, previous_options)?;
         let research_query =
-            Self::compose_research_query(step, context, Some(feedback), web_research_query);
-        let mut system_prompt = format!(
-            "{}\n\n{}",
-            system_template.content,
-            Self::build_style_guard(step)
-        );
-        let user_prompt = Self::format_template(&user_template.content, &format_params);
-
-        let previous = if previous_options.is_empty() {
-            "（无）".to_string()
-        } else {
-            previous_options
-                .iter()
-                .map(|option| format!("- {}", option))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        system_prompt.push_str(&format!(
-            "\n\n用户对上一轮选项不满意，反馈如下：\n【{}】\n上一轮选项：\n{}\n\n\
-             请根据反馈调整方向，给出更贴近用户预期的新选项。要求：\n\
-             1. 先理解反馈意图，再改写方向。\n\
-             2. 新选项要体现用户提出的偏好变化。\n\
-             3. 与现有上下文保持一致，不跑题。\n\
-             4. 返回 6 个有效选项。\n\
-             5. 至少 2 个选项必须明显跳出上一轮表达结构，不能只做同义改写。",
-            feedback, previous
-        ));
-
-        let temperature = (Self::step_temperature(step) + 0.1).min(0.9);
-
-        let mut last_error = String::new();
-        for attempt in 0..MAX_RETRIES {
-            let mut prompt = system_prompt.clone();
-            if attempt > 0 {
-                prompt.push_str(&format!(
-                    "\n\n这是第{}次生成，请只返回合法JSON。",
-                    attempt + 1
-                ));
+            Self::compose_research_query(step, context, feedback, web_research_query);
+        let temperature = Self::step_temperature(step);
+        let generated = Self::generate_options_with(
+            step,
+            &system_prompt,
+            &user_prompt,
+            |system, user| async move {
+                Self::call_ai_for_json(db, user_id, &system, &user, temperature).await
+            },
+        )
+        .await;
+        let result = match generated {
+            Ok(result) => Ok(Self::attach_research_payload(
+                result,
+                &research_query,
+                enable_web_research,
+            )),
+            Err(error) if Self::is_temporary_ai_gateway_error(&error) => {
+                Ok(Self::temporary_ai_unavailable_options_response(
+                    step,
+                    &research_query,
+                    enable_web_research,
+                    &error,
+                ))
             }
-
-            let content =
-                match Self::call_ai_for_json(db, user_id, &prompt, &user_prompt, temperature).await
-                {
-                    Ok(content) => content,
-                    Err(error) if Self::is_temporary_ai_gateway_error(&error) => {
-                        return Ok(Self::temporary_ai_unavailable_options_response(
-                            step,
-                            &research_query,
-                            enable_web_research,
-                            &error,
-                        ));
-                    }
-                    Err(error) => return Err(format!("AI调用失败: {}", error)),
-                };
-
-            let cleaned = Self::clean_json_response(&content);
-            let result: Value = serde_json::from_str(&cleaned)
-                .map_err(|error| format!("JSON解析失败: {}", error))?;
-
-            match Self::validate_options(step, &result) {
-                Ok(()) => {
-                    return Ok(Self::attach_research_payload(
-                        result,
-                        &research_query,
-                        enable_web_research,
-                    ));
-                }
-                Err(error) => {
-                    last_error = error;
-                    if attempt < MAX_RETRIES - 1 {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        Ok(json!({
-            "prompt": format!("请为【{}】提供内容：", step),
-            "options": ["让AI重新生成", "我自己输入"],
-            "error": format!("AI生成格式错误（{}），已自动重试{}次", last_error, MAX_RETRIES),
-            "research_query": if enable_web_research { research_query } else { String::new() },
-            "research_assets": []
-        }))
+            Err(error) => Err(format!("AI调用失败: {}", error)),
+        }?;
+        Ok(Self::attach_session_context(result, context))
     }
 
     async fn quick_generate(
@@ -600,6 +596,7 @@ impl InspirationService {
         theme: Option<&str>,
         genre: Option<&[String]>,
         narrative_perspective: Option<&str>,
+        context: &Value,
     ) -> Result<Value, String> {
         let template = PromptTemplateService::system_template_info("INSPIRATION_QUICK_COMPLETE")
             .ok_or("INSPIRATION_QUICK_COMPLETE 模板不存在")?;
@@ -639,15 +636,19 @@ impl InspirationService {
         let mut format_params: HashMap<String, String> = HashMap::new();
         format_params.insert("existing".to_string(), existing_text);
         let mut system_prompt =
-            PromptTemplateService::format_prompt(&template.content, &format_params)?;
+            PromptTemplateService::format_prompt_once(&template.content, &format_params);
 
         system_prompt.push_str(&format!(
             "\n\n{}\n【智能补全专项】保证四个字段像同一部小说，人物语气自然，信息前后一致；\
              仅返回JSON字段值，不输出流程说明或执行步骤；\
-             信息不足时先补目标->阻力->选择->后果链；\
-             如果用户没给叙事视角，请补一个最适合题材与冲突表达的视角。",
+             保留用户要求的风格和已有事实，不强行升级冲突；\
+             如果用户没给叙事视角，请补一个适合当前故事的视角。",
             Self::build_style_guard("description")
         ));
+        system_prompt.push_str(&Self::session_prompt(context, "description"));
+        if let Some(idea) = context.get("initial_idea").and_then(Value::as_str) {
+            system_prompt.push_str(&format!("\n原始灵感：{}", idea));
+        }
 
         let user_prompt = "请在不偏离现有信息的前提下补全缺失字段，只返回JSON。";
         let temperature = 0.78;
@@ -671,15 +672,18 @@ impl InspirationService {
             _ => result_genre,
         };
 
-        Ok(json!({
-            "title": title.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("title").and_then(|value| value.as_str()).unwrap_or("")),
-            "description": description.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("description").and_then(|value| value.as_str()).unwrap_or("")),
-            "theme": theme.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("theme").and_then(|value| value.as_str()).unwrap_or("")),
-            "genre": final_genre,
-            "narrative_perspective": narrative_perspective
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or(result_perspective),
-        }))
+        Ok(Self::attach_session_context(
+            json!({
+                "title": title.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("title").and_then(|value| value.as_str()).unwrap_or("")),
+                "description": description.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("description").and_then(|value| value.as_str()).unwrap_or("")),
+                "theme": theme.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("theme").and_then(|value| value.as_str()).unwrap_or("")),
+                "genre": final_genre,
+                "narrative_perspective": narrative_perspective
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(result_perspective),
+            }),
+            context,
+        ))
     }
 
     fn normalize_genre_list(value: Option<&Value>) -> Vec<String> {
@@ -761,7 +765,8 @@ impl InspirationService {
                 error
             ),
             "research_query": if enable_web_research { research_query } else { "" },
-            "research_assets": []
+            "research_assets": [],
+            "research_status": if enable_web_research { "not_performed" } else { "not_requested" }
         })
     }
 }
@@ -828,6 +833,8 @@ struct QuickGenerateRequest {
     theme: Option<String>,
     genre: Option<GenreInput>,
     narrative_perspective: Option<String>,
+    #[serde(default)]
+    context: Value,
 }
 
 pub(crate) async fn execute_generate_options_task(
@@ -878,6 +885,7 @@ pub(crate) async fn execute_quick_generate_task(
         body.theme.as_deref(),
         genre_ref,
         body.narrative_perspective.as_deref(),
+        &body.context,
     )
     .await
 }
@@ -1176,5 +1184,227 @@ mod tests {
             "options": ["a", "b"]
         });
         assert!(InspirationService::validate_options("title", &result).is_err());
+    }
+
+    #[test]
+    fn inspiration_prompts_render_both_roles_for_every_step_and_refinement() {
+        let context = json!({
+            "initial_idea": "小镇夜班面包师",
+            "title": "凌晨四点的面包",
+            "description": "一对相处笨拙的邻居在夜班里慢慢熟悉",
+            "theme": "允许普通人慢慢生活",
+            "preferences": ["不要阴谋，不要拯救世界", "想要小人物生活感"],
+            "recent_options": ["昨天的面包房"]
+        });
+        for step in ["title", "description", "theme", "genre"] {
+            for feedback in [None, Some("只换表达，不换故事")] {
+                let (system, user) = InspirationService::build_option_prompts(
+                    step,
+                    &context,
+                    feedback,
+                    &["旧候选".to_string()],
+                )
+                .unwrap();
+                assert!(system.contains("小镇夜班面包师"));
+                assert!(user.contains("小镇夜班面包师"));
+                for key in ["initial_idea", "title", "description", "theme"] {
+                    assert!(!system.contains(&format!("{{{}}}", key)));
+                    assert!(!user.contains(&format!("{{{}}}", key)));
+                }
+                assert!(user.contains("不要阴谋，不要拯救世界"));
+                assert!(user.contains("想要小人物生活感"));
+                assert!(user.contains("昨天的面包房"));
+                assert!(user.contains("展示记录不是厌恶清单"));
+                if feedback.is_some() {
+                    assert!(user.contains("只换表达，不换故事"));
+                    assert!(user.contains("旧候选"));
+                }
+                assert!(!system.contains("至少两个选项"));
+                assert!(!system.contains("至少覆盖"));
+                assert!(!system.contains("至少命中其一"));
+            }
+        }
+    }
+
+    #[test]
+    fn inspiration_formatter_does_not_render_user_values_recursively() {
+        use crate::services::prompt_template_service::PromptTemplateService;
+        use std::collections::HashMap;
+        let params = HashMap::from([
+            (
+                "initial_idea".to_string(),
+                "想写字面量{title}和{theme}".to_string(),
+            ),
+            ("title".to_string(), "不应替换进灵感".to_string()),
+            ("theme".to_string(), String::new()),
+        ]);
+        let rendered = PromptTemplateService::format_prompt_once(
+            r#"灵感：{initial_idea} 书名：{title} 主题：{theme} 未知：{unknown} JSON：{"options":[]} escaped：{{}}"#,
+            &params,
+        );
+        assert_eq!(
+            rendered,
+            r#"灵感：想写字面量{title}和{theme} 书名：不应替换进灵感 主题： 未知：{unknown} JSON：{"options":[]} escaped：{{}}"#
+        );
+        let (system, _) =
+            InspirationService::build_option_prompts("title", &json!({}), None, &[]).unwrap();
+        assert!(!system.contains("{initial_idea}"));
+    }
+
+    #[test]
+    fn inspiration_feedback_and_history_are_bounded_and_ordered() {
+        let preferences: Vec<_> = (0..20).map(|n| format!("偏好{n}")).collect();
+        let context = json!({ "preferences": preferences, "recent_options": ["旧方向", "新方向"] });
+        let bounded = InspirationService::bounded_context_items(&context, "preferences", 12, 1000);
+        assert_eq!(bounded.len(), 12);
+        assert_eq!(bounded[0], "偏好8");
+        assert_eq!(bounded[11], "偏好19");
+        let oversized = json!({ "preferences": [null, 1, "", "人".repeat(2000)] });
+        assert_eq!(
+            InspirationService::bounded_context_items(&oversized, "preferences", 12, 1000)[0]
+                .chars()
+                .count(),
+            1000
+        );
+        let prompt = InspirationService::session_prompt(&context, "genre");
+        assert!(prompt.contains("准确为主"));
+        assert!(prompt.contains("最新明确修改覆盖"));
+        assert!(
+            InspirationService::bounded_context_items(&json!({}), "preferences", 12, 1000)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn inspiration_template_hashes_and_sync_rules_match_new_contents() {
+        use crate::services::prompt_template_service::PromptTemplateService;
+        for template in PromptTemplateService::all_system_templates()
+            .iter()
+            .filter(|template| template.template_key.starts_with("INSPIRATION_"))
+        {
+            assert_eq!(
+                template.content_hash,
+                PromptTemplateService::calculate_content_hash(&template.content)
+            );
+            let rule = PromptTemplateService::sync_rule(&template.template_key).unwrap();
+            assert!(rule.current_hashes.contains(&template.content_hash));
+            assert!(!rule.legacy_hashes.contains(&template.content_hash));
+            assert!(template.content.contains("rule_v3_fusion_20260303"));
+            assert!(!template.content.contains("至少2个"));
+            assert!(!template.content.contains("命题→冲突"));
+        }
+    }
+
+    #[tokio::test]
+    async fn inspiration_repairs_parse_then_duplicate_errors_with_specific_feedback() {
+        use std::future::ready;
+        let (system, user) = InspirationService::build_option_prompts(
+            "title",
+            &json!({"initial_idea": "普通人的面包店"}),
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut responses = vec![
+            "not valid json".to_string(),
+            json!({"options": ["保留的面包店", "保留的面包店", "保留的夜班"]}).to_string(),
+            json!({"options": ["保留的面包店", "新的街角", "保留的夜班"]}).to_string(),
+        ]
+        .into_iter();
+        let mut captured = Vec::new();
+        let result =
+            InspirationService::generate_options_with("title", &system, &user, |system, user| {
+                captured.push((system, user));
+                ready(Ok(responses.next().unwrap()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].0, system);
+        assert!(captured[1].1.contains("JSON解析失败"));
+        assert!(captured[2].1.contains("重复"));
+        assert!(captured[2].1.contains("保留的面包店"));
+        assert!(captured[2].1.contains("只修复JSON结构"));
+        assert!(captured[2].1.contains("普通人的面包店"));
+        assert_eq!(result["options"][0], "保留的面包店");
+    }
+
+    #[tokio::test]
+    async fn inspiration_accepts_valid_first_response_without_extra_calls() {
+        let mut calls = 0;
+        let expected = json!({"options": ["甲", "乙", "丙"]});
+        let result =
+            InspirationService::generate_options_with("title", "system", "user", |_, _| {
+                calls += 1;
+                std::future::ready(Ok(expected.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn inspiration_stops_after_budget_and_propagates_auth_errors_without_retry() {
+        let mut calls = 0;
+        let result =
+            InspirationService::generate_options_with("title", "system", "user", |_, _| {
+                calls += 1;
+                std::future::ready(Ok("broken".to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 3);
+        assert!(result["error"].as_str().unwrap().contains("JSON解析失败"));
+        let mut auth_calls = 0;
+        let error = InspirationService::generate_options_with("title", "system", "user", |_, _| {
+            auth_calls += 1;
+            std::future::ready(Err("OpenAI HTTP 401: unauthorized".to_string()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(auth_calls, 1);
+        assert_eq!(inspiration_error_status(&error), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn inspiration_recovery_context_retains_preferences_and_selected_facts() {
+        let result = InspirationService::attach_session_context(
+            json!({"options":["甲","乙","丙"]}),
+            &json!({"initial_idea":"小人物生活", "title":"夜班", "preferences":["不要阴谋"]}),
+        );
+        assert_eq!(result["session_context"]["title"], "夜班");
+        assert_eq!(result["session_context"]["initial_idea"], "小人物生活");
+        assert_eq!(result["session_context"]["preferences"][0], "不要阴谋");
+        let query_only = InspirationService::attach_research_payload(result, "生活资料", true);
+        assert_eq!(query_only["research_status"], "not_performed");
+        assert_eq!(query_only["research_assets"], json!([]));
+        let disabled = InspirationService::attach_research_payload(json!({}), "", false);
+        assert_eq!(disabled["research_status"], "not_requested");
+    }
+
+    #[test]
+    fn inspiration_legacy_requests_and_validation_limits_remain_supported() {
+        let request: super::GenerateOptionsRequest =
+            serde_json::from_value(json!({"step":"title","context":{"initial_idea":"旧请求"}}))
+                .unwrap();
+        assert_eq!(request.enable_web_research, None);
+        let quick: super::QuickGenerateRequest =
+            serde_json::from_value(json!({"title":"旧书名"})).unwrap();
+        assert!(quick.context.is_null());
+        for invalid in [
+            json!({}),
+            json!({"options":[1,"乙","丙"]}),
+            json!({"options":[" ","乙","丙"]}),
+            json!({"options":["a","A!","丙"]}),
+            json!({"options":["人".repeat(501),"乙","丙"]}),
+        ] {
+            assert!(InspirationService::validate_options("title", &invalid).is_err());
+        }
+        assert!(InspirationService::validate_options(
+            "description",
+            &json!({"options":["短","太短","仍短"]})
+        )
+        .is_err());
     }
 }

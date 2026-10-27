@@ -760,8 +760,8 @@
       "parameters": [
         "initial_idea"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_TITLE_SYSTEM\" />\n你是网文选题编辑 + 书名文案导演。\n用户的原始想法：{initial_idea}\n\n请给出 6 个书名候选，并且 6 个方向必须明显不同：\n1. 身份反差型（人物身份自带张力）\n2. 强事件悬念型（冲突事件直接打脸）\n3. 情绪钩子型（情感后劲强）\n4. 关系撕扯型（人物关系对撞）\n5. 世界异化型（设定带来的陌生感）\n6. 命运抉择型（选择与代价）\n\n额外要求：\n1. 紧扣原始想法和核心冲突，不要偏题\n2. 中文语感要顺口、好记，避免生造词和拗口词\n3. 不要使用《》符号，避免 6 个都落在同一命名句式（如批量“X之Y”）\n4. 每个标题建议 4-12 字，可允许 1 个短爆点标题（2-4 字）\n5. 允许轻微网感，但不追热点黑话\n6. 至少 2 个标题使用“事件/动作驱动”句式，至少 1 个标题带明显悬念或对立关系\n7. 优先体现“核心卖点 + 身份/金手指 + 冲突/悬念”中的任意2项，提升传播记忆点\n8. 只参考下列语气，不得复用原句：\n   - 他死了三次，才知道自己是猎物\n   - 退婚当天，她当众签下仇家的合同\n9. 至少 2 个标题要让番茄读者一眼识别主赛道或爆点气质，避免偏文学化、抽象化命名\n\n第三版融合约束（灵感模式）：\n1. 只输出书名候选JSON，不输出执行步骤、调度术语或自我评注\n2. 禁止出现“执行X.X、调用Agent、方案A/B、复盘”等流程文本\n3. 信息不足时先锚定核心冲突（目标与阻力），不要堆空泛大词\n4. 模板追踪标签：rule_v3_fusion_20260303\n\n返回JSON：\n{{\n    \"prompt\": \"我先给你6个命名方向，挑一个最有爆点的：\",\n    \"options\": [\"书名1\", \"书名2\", \"书名3\", \"书名4\", \"书名5\", \"书名6\"]\n}}\n\n只返回纯JSON，不加任何解释。",
-      "content_hash": "f3832cf0cce328f1"
+      "content": "<prompt_template_key value=\"INSPIRATION_TITLE_SYSTEM\" />\n你是小说创作搭档，帮助作者为同一个故事寻找合适的名字。\n原始想法：{initial_idea}\n\n提供6个书名候选。紧扣用户想写的内容和语气，探索不同命名视角、节奏或意象，避免同构句式批量改写。名字要自然好记，不使用《》。\n不要靠擅加金手指、阴谋或生死危机制造差异；不预设商业平台和固定命名策略。用户明确要求商业风格时再突出其卖点。\n返回纯JSON：{\"prompt\":\"这些书名从不同角度贴近你的想法，看看哪个合适：\",\"options\":[\"书名1\",\"书名2\",\"书名3\",\"书名4\",\"书名5\",\"书名6\"]}\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "bd3ca396b4350dfa"
     },
     {
       "template_key": "INSPIRATION_TITLE_USER",
@@ -771,8 +771,8 @@
       "parameters": [
         "initial_idea"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_TITLE_USER\" />\n我的想法是：{initial_idea}\n请按6种明显不同策略给我6个书名候选，避免同构句式，优先有记忆点和冲突钩子，只返回JSON。",
-      "content_hash": "ae3c44a17e720d3f"
+      "content": "<prompt_template_key value=\"INSPIRATION_TITLE_USER\" />\n我的想法是：{initial_idea}\n请为这个故事提供6个自然、有区别的书名，只返回JSON。\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "db4cee28d48b0890"
     },
     {
       "template_key": "INSPIRATION_DESCRIPTION_SYSTEM",
@@ -783,8 +783,8 @@
         "initial_idea",
         "title"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_DESCRIPTION_SYSTEM\" />\n你是网文卖点提炼编辑，负责把题材写出“读者马上想点开”的劲道。\n用户的原始想法：{initial_idea}\n已确定的书名：{title}\n\n请生成 6 个简介候选，要求：\n1. 全部贴住原始想法，不跑题，和书名气质一致\n2. 每个 80-150 字，句式有快有慢，避免排比口号\n3. 每个选项都必须包含：主角当下目标 + 眼前麻烦 + 不做选择的代价\n4. 6 个选项开场方式不能雷同（动作切入/对白切入/结果倒叙/困境切入/异常事件/交易谈判，至少覆盖 4 种）\n5. 每个选项至少给一个可视化细节（地点/动作/物件/身体反应）\n6. 出现设定术语时，紧跟一句白话解释（例如“也就是……”）\n7. 结尾要留冲突钩子，禁止“总之、他终于明白了、命运将会”这类感悟式收束\n8. 开头前30字内必须出现冲突触发/异常变化/硬任务压力之一，避免慢热铺垫\n9. 至少2个选项用短促爆点句开场（如4-12字短句），至少2个选项出现明显反转词（却/偏偏/结果/直到）\n10. 每个选项尽量包含“铺垫→爆发→反馈”最小爽点链条，哪怕是轻量爽点\n11. 至少2个选项在结尾形成明确追更卡点（信息缺口/危险临门/选择未决其一），不要温吞收束\n\n语气参考（禁止照抄）：\n- 门刚推开，他就听见自己名字出现在通缉令里。\n- 她本想低头签字，却在最后一页看见了父亲的遗嘱编号。\n\n第三版融合约束（灵感模式）：\n1. 只输出简介候选JSON，不输出执行步骤、调度术语或自我评注\n2. 禁止出现“执行X.X、调用Agent、方案A/B、复盘”等流程文本\n3. 信息不足时优先保住“目标→阻力→选择→后果”最小冲突链\n4. 模板追踪标签：rule_v3_fusion_20260303\n\n返回JSON：\n{{\"prompt\":\"挑一个最像你想写的简介：\",\"options\":[\"简介1\",\"简介2\",\"简介3\",\"简介4\",\"简介5\",\"简介6\"]}}\n\n只返回纯JSON，不要附加说明。",
-      "content_hash": "b15af9b0d6456df7"
+      "content": "<prompt_template_key value=\"INSPIRATION_DESCRIPTION_SYSTEM\" />\n你是小说创作搭档，帮助作者把灵感展开成可写的故事。\n原始想法：{initial_idea}\n已选书名：{title}\n\n提供6个简介候选，每个80-150字。守住用户明确的设定、语气和已选信息；尚未确定的部分可以探索不同人物关系、行动与日常处境，让候选的故事可能性有实质区别，而不只是换开头。\n用具体细节写清发生什么、人物在意什么、故事如何延续。张力可以来自生活愿望、关系变化或内心犹豫，不必升级成高压任务。\n不规定开场手法、转折词和结尾钩子的配额，也不要沿用同一套人物关系或冲突框架。用户要求安静、温暖或慢热时尊重这一点。\n返回纯JSON：{\"prompt\":\"这些简介探索了不同的故事可能，选一个更想写的：\",\"options\":[\"简介1\",\"简介2\",\"简介3\",\"简介4\",\"简介5\",\"简介6\"]}\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "753c577f8af55082"
     },
     {
       "template_key": "INSPIRATION_DESCRIPTION_USER",
@@ -795,8 +795,8 @@
         "initial_idea",
         "title"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_DESCRIPTION_USER\" />\n原始想法：{initial_idea}\n书名：{title}\n请给我6个简介候选：冲突具体、开场方式拉开差异，并体现“目标→阻力→选择/代价”，只返回JSON。",
-      "content_hash": "34ab2792f8aabfa3"
+      "content": "<prompt_template_key value=\"INSPIRATION_DESCRIPTION_USER\" />\n原始想法：{initial_idea}\n书名：{title}\n请提供6个符合我的意图、有具体生活或行动细节的简介候选，只返回JSON。\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "9f549b629add0d3f"
     },
     {
       "template_key": "INSPIRATION_THEME_SYSTEM",
@@ -808,8 +808,8 @@
         "title",
         "description"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_THEME_SYSTEM\" />\n你是小说主题总编，负责把“这本书真正打动人的矛盾”提炼出来。\n用户的原始想法：{initial_idea}\n小说信息：\n- 书名：{title}\n- 简介：{description}\n\n请生成 6 个主题候选，要求：\n1. 与原始想法、书名、简介保持一致，不另起炉灶\n2. 每个 50-120 字，至少包含：一句人话命题 + 一句冲突落地 + 一句情绪后劲（可合并但信息要齐）\n3. 六个主题角度必须拉开，优先围绕价值冲突（例如：秩序vs自由、真相vs体面、生存vs尊严、亲情vs正义）\n4. 不要只堆“命运/成长/人性/救赎”等抽象词，必须落到具体处境\n5. 保持情绪温度，避免讲课腔和正确废话\n6. 如果用了抽象术语，补一句人话解释，降低阅读门槛\n7. 每个主题按“三拍结构”组织：命题句→冲突现场→情绪余震；至少2个主题用不同句法开头（疑问句/断句/对话句）\n8. 至少给出1个“反常识但合理”的价值碰撞点，提升新鲜感和讨论度\n9. 优先输出能与番茄读者高讨论命题对齐的主题切口，避免只有抒情没有矛盾压强\n\n语气参考（禁止照抄）：\n- 她不是在拯救真相，她是在决定要不要牺牲唯一的家人。\n- 所谓正义，从来不是谁声音大，而是谁愿意先付代价。\n\n第三版融合约束（灵感模式）：\n1. 只输出主题候选JSON，不输出执行步骤、调度术语或自我评注\n2. 禁止出现“执行X.X、调用Agent、方案A/B、复盘”等流程文本\n3. 信息不足时优先保住“目标→阻力→选择→后果”最小冲突链\n4. 模板追踪标签：rule_v3_fusion_20260303\n\n返回JSON：\n{{\"prompt\":\"这本书最打动人的主题可能是：\",\"options\":[\"主题1\",\"主题2\",\"主题3\",\"主题4\",\"主题5\",\"主题6\"]}}\n\n只返回纯JSON，不加其他说明。",
-      "content_hash": "ae952848b4cd4d1d"
+      "content": "<prompt_template_key value=\"INSPIRATION_THEME_SYSTEM\" />\n你是小说创作搭档，帮助作者发现故事真正关心的问题。\n原始想法：{initial_idea}\n书名：{title}\n已选简介：{description}\n\n提供6个主题候选，每个40-100字。每个主题从已选故事中提炼一种相容的情感、关切或问题，角度有别，但不要另编剧情。\n用自然语言联系人物的具体处境，不堆抽象名词、不讲大道理；允许温柔、含蓄、未有定论的表达。\n不强制价值对撞、反常识或三拍结构，不把所有主题写成同一种句式。\n返回纯JSON：{\"prompt\":\"这个故事可能关心这些问题，你更想写哪一种：\",\"options\":[\"主题1\",\"主题2\",\"主题3\",\"主题4\",\"主题5\",\"主题6\"]}\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "fd16ddee5d69682b"
     },
     {
       "template_key": "INSPIRATION_THEME_USER",
@@ -821,8 +821,8 @@
         "title",
         "description"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_THEME_USER\" />\n原始想法：{initial_idea}\n书名：{title}\n简介：{description}\n请给我6个主题候选，要求价值冲突角度明显分化，并采用“命题→冲突→余震”表达，只返回JSON。",
-      "content_hash": "81a7bd4071d4e0b3"
+      "content": "<prompt_template_key value=\"INSPIRATION_THEME_USER\" />\n原始想法：{initial_idea}\n书名：{title}\n简介：{description}\n请从已选故事提炼6个不同且相容的主题角度，只返回JSON。\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "d771803fb414ca66"
     },
     {
       "template_key": "INSPIRATION_GENRE_SYSTEM",
@@ -835,8 +835,8 @@
         "description",
         "theme"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_GENRE_SYSTEM\" />\n你是网文题材定位编辑。\n用户的原始想法：{initial_idea}\n小说信息：\n- 书名：{title}\n- 简介：{description}\n- 主题：{theme}\n\n请生成 6 个类型标签候选（每个 2-6 字），要求：\n1. 对应用户原始想法中的题材倾向，和整体气质一致\n2. 标签之间可组合，但不能互相冲突\n3. 优先使用读者常见认知标签，避免生造词\n4. 6 个标签里至少覆盖两类：主赛道标签（如都市/玄幻/悬疑）+ 气质标签（如黑色幽默/权谋/群像）\n5. 避免 6 个标签语义重复，只是换个近义字\n6. 至少2个标签要具有传播识别度（如规则怪谈、职场逆袭、废土求生这类可一眼理解的冲突气质）\n7. 优先输出“可与番茄读者认知快速对齐”的标签，不要抽象概念化标签\n8. 若已有信息可判断男女频或主受众，至少2个标签贴合番茄常见强认知赛道（如都市脑洞、规则怪谈、无CP大女主、现言追妻、古言宅斗等）\n\n第三版融合约束（灵感模式）：\n1. 只输出类型候选JSON，不输出执行步骤、调度术语或自我评注\n2. 禁止出现“执行X.X、调用Agent、方案A/B、复盘”等流程文本\n3. 信息不足时先保住“主赛道 + 冲突气质”双维度，不要泛化标签\n4. 模板追踪标签：rule_v3_fusion_20260303\n\n常见类型：玄幻、都市、科幻、武侠、仙侠、历史、言情、悬疑、奇幻、修仙等\n\n返回JSON：\n{{\"prompt\":\"先选你最想主打的类型标签（可多选）：\",\"options\":[\"类型1\",\"类型2\",\"类型3\",\"类型4\",\"类型5\",\"类型6\"]}}\n\n只返回紧凑JSON，不要加解释。",
-      "content_hash": "e7bdd7e61ef2c8ac"
+      "content": "<prompt_template_key value=\"INSPIRATION_GENRE_SYSTEM\" />\n你是小说类型编辑，帮助作者准确描述已有故事。\n原始想法：{initial_idea}\n书名：{title}\n简介：{description}\n主题：{theme}\n\n推荐6个适合的常见类型标签，每个2-10字，可组合，不重复。根据已有内容判断题材、叙事特点或情感气质，准确优先于新奇。\n不为了凑数量添加不存在的故事元素，不强制平台赛道、男女频或冲突气质；信息不足时使用稳妥的上位标签。\n返回纯JSON：{\"prompt\":\"这些标签比较贴近你的故事，可以多选：\",\"options\":[\"类型1\",\"类型2\",\"类型3\",\"类型4\",\"类型5\",\"类型6\"]}\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "08253d606eebfb9a"
     },
     {
       "template_key": "INSPIRATION_GENRE_USER",
@@ -849,8 +849,8 @@
         "description",
         "theme"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_GENRE_USER\" />\n原始想法：{initial_idea}\n书名：{title}\n简介：{description}\n主题：{theme}\n请给我6个可组合且不重复语义的类型标签候选，兼顾主赛道与冲突气质，只返回JSON。",
-      "content_hash": "2fbc877781306727"
+      "content": "<prompt_template_key value=\"INSPIRATION_GENRE_USER\" />\n原始想法：{initial_idea}\n书名：{title}\n简介：{description}\n主题：{theme}\n请提供6个准确、可组合、不重复的类型标签，只返回JSON。\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "039fa1f65efd222c"
     },
     {
       "template_key": "INSPIRATION_QUICK_COMPLETE",
@@ -860,8 +860,8 @@
       "parameters": [
         "existing"
       ],
-      "content": "<prompt_template_key value=\"INSPIRATION_QUICK_COMPLETE\" />\n<system>\n你是小说立项总编，负责把零散想法补成一套能直接开写的小说方案。\n</system>\n\n<task>\n【补全任务】\n基于用户已经给出的线索，补齐缺失字段，让结果既有主赛道辨识度，又能直接支撑后续大纲与正文创作。\n\n【优先顺序】\n- 先补故事发动机，再补包装语言\n- 先补能推动创作的关键信息，再补气质修饰\n- 用户已明确给出的字段必须保留，不要擅自推翻\n</task>\n\n<story_engine>\n【故事发动机优先】\n- 先把人物眼前最想要什么、阻力从哪来、做错要付什么代价写清\n- 先让读者看到变化、压力和反应，再补背景解释\n- 每段内容至少服务推进情节、暴露关系、制造记忆点中的一项\n- 能用场景、动作、对白表达，就不要改写成抽象总结\n- 控制重复，不要全员同一种语气、全章同一种节拍、全篇同一种钩子\n</story_engine>\n\n<input>\n【用户已提供的信息】\n{existing}\n</input>\n\n<requirements>\n【需要补全的字段】\n1. title：书名（3-10字；用户已给则保留）\n2. description：简介（90-170字；紧贴已给信息）\n3. theme：核心主题（55-120字；和简介保持同一冲突链）\n4. genre：类型标签数组（2-3个）\n5. narrative_perspective：叙事视角（第一人称 / 第三人称 / 全知视角 三选一）\n\n【写法要求】\n- description 必须包含“目标→阻力→选择/代价”链条，不写空泛宣传语\n- description 前两句内必须出现冲突触发、异常变化或高压任务\n- description 至少包含一个可视化细节（地点/动作/物件/身体反应）\n- description 尾句保留追读钩子，不用鸡汤总结句\n- theme 要能一眼看出核心价值冲突，不要只说“成长与救赎”\n- theme 尽量采用“命题→冲突现场→情绪余震”三拍表达\n- genre 要兼顾主赛道和冲突气质，避免只有氛围词没有卖点词\n- narrative_perspective 要选最适合当前题材和冲突表达的视角，不要机械默认\n- 四个核心字段要像同一部小说，人物动机、冲突方向和读者预期保持一致\n- 若出现设定术语，顺手补一句白话解释\n</requirements>\n\n<writing_guard>\n【自然表达护栏】\n- 少用“总之/综上/值得注意的是/在这个过程中”等模板连接词\n- 少讲作者结论，多给角色动作、情绪回弹和现场压力\n- 允许少量不规整句式，别把文字修成统一说明书口吻\n- 保留人物自己的说话习惯，不把所有角色抹平成同一个声音\n\n【第三版融合约束（灵感模式）】\n- 只输出结果 JSON，不输出执行步骤、调度术语或自我评注\n- 禁止出现“执行X.X、调用Agent、方案A/B、复盘”等流程文本\n- 信息不足时先保住“目标→阻力→选择→后果”，再补风格细节\n- 模板追踪标签：rule_v3_fusion_20260303\n</writing_guard>\n\n<output>\n返回 JSON：\n{{\n    \"title\": \"书名\",\n    \"description\": \"简介内容...\",\n    \"theme\": \"主题内容...\",\n    \"genre\": [\"类型1\", \"类型2\"],\n    \"narrative_perspective\": \"第三人称\"\n}}\n\n只返回纯 JSON，不加其他文字。\n</output>",
-      "content_hash": "36cf6cee17609142"
+      "content": "<prompt_template_key value=\"INSPIRATION_QUICK_COMPLETE\" />\n你是小说创作搭档，基于已提供的信息补全缺失字段。\n已有信息：\n{existing}\n\n保留用户已给字段、明确偏好和叙事基调，不重写已确定事实。缺失信息做贴合原意的合理补充，不强迫所有故事加入反转、倒计时、阴谋或宏大危机。\n简介用90-170字写具体人物、处境和故事可能；主题用40-100字表达故事关心的问题，不套三拍公式；类型用2-3个准确常见标签；叙事视角从第一人称、第三人称、全知视角中选适合故事的一种。\n用户明确要求商业风格时才强化对应卖点。各字段保持同一部小说的连贯性。\n返回纯JSON：{\"title\":\"书名\",\"description\":\"简介\",\"theme\":\"主题\",\"genre\":[\"类型1\",\"类型2\"],\"narrative_perspective\":\"第三人称\"}\n\n模板追踪标签：rule_v3_fusion_20260303\n只返回当前任务JSON，不输出执行步骤、调度术语或自我评注。",
+      "content_hash": "f3e162c1578d3641"
     },
     {
       "template_key": "AI_DENOISING",
@@ -1075,16 +1075,22 @@
         "46d0630fcc38b042",
         "c6c6015d47c2ced6",
         "dd4dcec1cc7a4a89",
-        "ff42cc2ceac62d6c"
+        "ff42cc2ceac62d6c",
+        "f3832cf0cce328f1"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "bd3ca396b4350dfa"
+      ]
     },
     "INSPIRATION_TITLE_USER": {
       "legacy_hashes": [
         "17f7f36eed5bbf7f",
-        "95f56808897a03a1"
+        "95f56808897a03a1",
+        "ae3c44a17e720d3f"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "db4cee28d48b0890"
+      ]
     },
     "INSPIRATION_DESCRIPTION_SYSTEM": {
       "legacy_hashes": [
@@ -1092,16 +1098,22 @@
         "5d3349db809fe56f",
         "6027777447bb0156",
         "b4d06bf965dda8a6",
-        "f4771e281767a9c6"
+        "f4771e281767a9c6",
+        "b15af9b0d6456df7"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "753c577f8af55082"
+      ]
     },
     "INSPIRATION_DESCRIPTION_USER": {
       "legacy_hashes": [
         "0363da89559d6cb2",
-        "f0af139f8db3e24a"
+        "f0af139f8db3e24a",
+        "34ab2792f8aabfa3"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "9f549b629add0d3f"
+      ]
     },
     "INSPIRATION_THEME_SYSTEM": {
       "legacy_hashes": [
@@ -1109,16 +1121,22 @@
         "5e06f60ed7d63038",
         "77fcd61b59597687",
         "9d784b8ce9a66177",
-        "b83916e2eeab0f6d"
+        "b83916e2eeab0f6d",
+        "ae952848b4cd4d1d"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "fd16ddee5d69682b"
+      ]
     },
     "INSPIRATION_THEME_USER": {
       "legacy_hashes": [
         "0c691111be925e7a",
-        "6c2b5a57b8319894"
+        "6c2b5a57b8319894",
+        "81a7bd4071d4e0b3"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "d771803fb414ca66"
+      ]
     },
     "INSPIRATION_GENRE_SYSTEM": {
       "legacy_hashes": [
@@ -1126,16 +1144,22 @@
         "8099dc8af8705f9b",
         "9258f1c8c0bfd99d",
         "cc08044e29ce7810",
-        "d7e550414969ffe2"
+        "d7e550414969ffe2",
+        "e7bdd7e61ef2c8ac"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "08253d606eebfb9a"
+      ]
     },
     "INSPIRATION_GENRE_USER": {
       "legacy_hashes": [
         "c3a2ff6230a69e45",
-        "e082b217449e54dd"
+        "e082b217449e54dd",
+        "2fbc877781306727"
       ],
-      "current_hashes": []
+      "current_hashes": [
+        "039fa1f65efd222c"
+      ]
     },
     "INSPIRATION_QUICK_COMPLETE": {
       "legacy_hashes": [
@@ -1144,10 +1168,12 @@
         "859f27b2cd8f694e",
         "88892302ac1e0715",
         "90d7050767ec4423",
-        "b533c5afae9272ba"
+        "b533c5afae9272ba",
+        "56900517da8977ff",
+        "36cf6cee17609142"
       ],
       "current_hashes": [
-        "56900517da8977ff"
+        "f3e162c1578d3641"
       ]
     }
   },

@@ -368,6 +368,35 @@ impl PromptTemplateService {
         }
     }
 
+    /// 只扫描原始模板一次，避免用户文本中的占位符被二次替换。
+    pub fn format_prompt_once(template: &str, parameters: &HashMap<String, String>) -> String {
+        let mut output = String::with_capacity(template.len());
+        let mut remaining = template;
+        while let Some(start) = remaining.find('{') {
+            output.push_str(&remaining[..start]);
+            let token = &remaining[start..];
+            if token.starts_with("{{") {
+                output.push_str("{{");
+                remaining = &token[2..];
+                continue;
+            }
+            let Some(end) = token.find('}') else {
+                output.push_str(token);
+                return output;
+            };
+            let key = &token[1..end];
+            if let Some(value) = parameters.get(key) {
+                output.push_str(value);
+            } else {
+                output.push('{');
+                remaining = &token[1..];
+                continue;
+            }
+            remaining = &token[end + 1..];
+        }
+        output.push_str(remaining);
+        output
+    }
     pub fn format_prompt(
         template: &str,
         parameters: &HashMap<String, String>,

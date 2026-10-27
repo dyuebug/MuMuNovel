@@ -6,6 +6,12 @@ import { SendOutlined, ArrowLeftOutlined, ReloadOutlined, LoadingOutlined } from
 import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
 import type { BackgroundTaskStatus } from '../services/modules/backgroundTasks';
 import { trackedInspirationApi as inspirationApi } from '../features/inspiration/trackedClient';
+import {
+  appendInspirationPreference,
+  buildInspirationContext,
+  normalizeInspirationContext,
+  normalizeInspirationPreferences,
+} from '../features/inspiration/sessionContext';
 import { AIProjectGenerator, type GenerationConfig } from '../components/AIProjectGenerator';
 import {
   GenerationExecutionSettingsPanel,
@@ -14,7 +20,7 @@ import {
 import { syncProjectToStoreById } from '../features/projects/storeSync';
 import { invalidateAllProjectCollectionFreshness } from '../features/projects/collectionRefresh';
 import { invalidateProjectCareers } from '../services/projectCareers';
-import type { InspirationOptionResponse, InspirationQuickGenerateResponse } from '../services/modules/inspiration';
+import type { InspirationContext, InspirationOptionResponse, InspirationQuickGenerateResponse } from '../services/modules/inspiration';
 import { waitForBackgroundTaskCompletion } from '../utils/taskPolling';
 import { getApiErrorMessage } from '../utils/httpError';
 import { designDisplayFont } from '../theme/themeConfig';
@@ -33,9 +39,7 @@ type InspirationResearchAsset = {
 
 type InspirationOptionRequest = {
   step: InspirationOptionStep;
-  context: Partial<WizardData> & {
-    initial_idea?: string;
-  };
+  context: InspirationContext;
   enable_web_research?: boolean;
   web_research_query?: string;
 };
@@ -71,6 +75,7 @@ interface CacheData {
   currentStep: Step;
   wizardData: Partial<WizardData>;
   initialIdea: string;
+  preferences?: string[];
   selectedOptions: string[];
   executionEnableWebResearch: boolean;
   executionWebResearchQuery: string;
@@ -120,6 +125,10 @@ const normalizeInspirationOptionResponse = (value: unknown): InspirationOptionRe
     options,
     error: typeof value.error === 'string' ? value.error : undefined,
     research_query: typeof value.research_query === 'string' ? value.research_query : undefined,
+    research_status: value.research_status === 'used' || value.research_status === 'failed'
+      || value.research_status === 'not_performed' || value.research_status === 'not_requested'
+      ? value.research_status : undefined,
+    session_context: normalizeInspirationContext(value.session_context),
     research_assets: Array.isArray(value.research_assets)
       ? value.research_assets
         .filter(isRecord)
@@ -139,6 +148,7 @@ const normalizeInspirationQuickGenerateResponse = (value: unknown): InspirationQ
 
   return {
     title: typeof value.title === 'string' ? value.title : '',
+    session_context: normalizeInspirationContext(value.session_context),
     description: typeof value.description === 'string' ? value.description : '',
     theme: typeof value.theme === 'string' ? value.theme : '',
     genre: toStringArray(value.genre),
@@ -181,9 +191,15 @@ const formatInspirationPrompt = (fallbackPrompt: string, response?: InspirationO
     .map((asset) => asset.title?.trim() || asset.source?.trim() || '')
     .filter(Boolean)
     .slice(0, 2);
-  const notes = [`已结合联网检索${query ? `：${query}` : ''}`];
+  const usedResearch = response?.research_status === 'used' && assetTitles.length > 0;
+  const notes = [usedResearch
+    ? `已结合联网检索${query ? `：${query}` : ''}`
+    : response?.research_status === 'failed'
+      ? '本轮联网检索失败，未使用检索资料。'
+      : '本轮未执行联网检索；检索词或缓存资料不代表已用于生成。'];
+  if (query && !usedResearch) notes.push(`检索词：${query}`);
   if (assetTitles.length > 0) {
-    notes.push(`参考资料：${assetTitles.join(' / ')}`);
+    notes.push(`${usedResearch ? '参考资料' : '缓存资料'}：${assetTitles.join(' / ')}`);
   }
   return `${prompt}\n\n${notes.join('\n')}`;
 };
@@ -222,7 +238,7 @@ const Inspiration: React.FC = () => {
   const [messages, setMessages] = useState<Message[]>([
     {
       type: 'ai',
-      content: '你好！我是你的AI创作助手。\n\n告诉我你的核心灵感吧，最好带上这三点：主角是谁、眼前冲突是什么、失败代价是什么。',
+      content: '你好！我是你的AI创作助手。\n\n告诉我你想写的故事吧。一个人、一段关系、一个场景或一种感觉都可以，也可以说说你喜欢或不想要的风格。',
     }
   ]);
   const [inputValue, setInputValue] = useState('');
@@ -237,6 +253,7 @@ const Inspiration: React.FC = () => {
   const [wizardData, setWizardData] = useState<Partial<WizardData>>({});
   // 保存用户的原始想法，用于保持上下文一致性
   const [initialIdea, setInitialIdea] = useState<string>('');
+  const [preferences, setPreferences] = useState<string[]>([]);
   
   // 反馈相关状态
   const [feedbackValue, setFeedbackValue] = useState('');
@@ -268,6 +285,7 @@ const Inspiration: React.FC = () => {
   const restoredTaskIdRef = useRef<string | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestEpochRef.current += 1;
@@ -442,6 +460,7 @@ const Inspiration: React.FC = () => {
         currentStep,
         wizardData,
         initialIdea,
+        preferences,
         selectedOptions,
         executionEnableWebResearch,
         executionWebResearchQuery,
@@ -460,6 +479,7 @@ const Inspiration: React.FC = () => {
     executionEnableWebResearch,
     executionWebResearchQuery,
     initialIdea,
+    preferences,
     inspirationResearch,
     lastFailedRequest,
     messages,
@@ -548,6 +568,7 @@ const Inspiration: React.FC = () => {
       setCurrentStep(cacheData.currentStep);
       setWizardData(cacheData.wizardData);
       setInitialIdea(cacheData.initialIdea);
+      setPreferences(normalizeInspirationPreferences(cacheData.preferences));
       setSelectedOptions(cacheData.selectedOptions);
       setExecutionEnableWebResearch(Boolean(cacheData.executionEnableWebResearch));
       setExecutionWebResearchQuery(cacheData.executionWebResearchQuery || '');
@@ -616,6 +637,20 @@ const Inspiration: React.FC = () => {
         return true;
       }
 
+      const taskContext = normalizeInspirationContext(
+        isRecord(task.result) ? task.result.session_context : undefined,
+      ) ?? normalizeInspirationContext(task.checkpoint?.inspiration_context);
+      if (taskContext) {
+        setPreferences(normalizeInspirationPreferences(taskContext.preferences));
+        setInitialIdea(taskContext.initial_idea || '');
+        setWizardData((prev) => ({
+          ...prev,
+          ...(taskContext.title ? { title: taskContext.title } : {}),
+          ...(taskContext.description ? { description: taskContext.description } : {}),
+          ...(taskContext.theme ? { theme: taskContext.theme } : {}),
+        }));
+      }
+
       if (task.task_type === 'inspiration_quick_generate') {
         const response = normalizeInspirationQuickGenerateResponse(task.result);
         if (!response) {
@@ -667,6 +702,21 @@ const Inspiration: React.FC = () => {
 
       if (response.error) {
         message.error(response.error);
+        setCurrentStep(step);
+        setSelectedOptions([]);
+        setLastFailedRequest({
+          step,
+          context: taskContext ?? lastFailedRequest?.context ?? {},
+          enable_web_research: response.research_status === 'not_performed'
+            || Boolean(response.research_query),
+          web_research_query: response.research_query,
+        });
+        setMessages(prev => [...prev, {
+          type: 'ai',
+          content: `恢复的灵感任务生成失败：${response.error}\n\n你可以重新生成，或手动输入继续。`,
+          options: ['重新生成', '我自己输入'],
+        }]);
+        restoredTaskIdRef.current = taskId;
         navigate('/inspiration', { replace: true });
         return true;
       }
@@ -851,10 +901,10 @@ const Inspiration: React.FC = () => {
   const buildInspirationRequest = useCallback(
     (step: InspirationOptionStep, context: InspirationOptionRequest['context']): InspirationOptionRequest => ({
       step,
-      context,
+      context: buildInspirationContext(context, preferences, messages, step),
       ...buildChatResearchFields(),
     }),
-    [buildChatResearchFields]
+    [buildChatResearchFields, messages, preferences]
   );
 
   const buildInspirationPrompt = useCallback(
@@ -865,13 +915,15 @@ const Inspiration: React.FC = () => {
   );
 
   // 重试生成
-  const handleRetry = async () => {
-    if (!lastFailedRequest) return;
+  const handleRetry = async (requestOverride?: InspirationOptionRequest) => {
+    const retryRequest = requestOverride ?? lastFailedRequest;
+    if (!retryRequest) return;
 
     const requestId = startAsyncRequest();
     setLoading(true);
+    setLastFailedRequest(retryRequest);
     try {
-      const response = await inspirationApi.generateOptionsInBackground(lastFailedRequest);
+      const response = await inspirationApi.generateOptionsInBackground(retryRequest);
       if (!isAsyncRequestActive(requestId)) {
         return;
       }
@@ -897,9 +949,12 @@ const Inspiration: React.FC = () => {
         type: 'ai',
         content: buildInspirationPrompt('请选择一个选项，或者输入你自己的：', response),
         options: response.options || [],
-        isMultiSelect: lastFailedRequest.step === 'genre'
+        isMultiSelect: retryRequest.step === 'genre',
+        canRefine: true,
+        step: retryRequest.step,
       };
       setMessages(prev => [...prev, aiMessage]);
+      setCurrentStep(retryRequest.step);
       setLastFailedRequest(null);
     } catch (error: unknown) {
       if (!isAsyncRequestActive(requestId)) {
@@ -928,6 +983,7 @@ const Inspiration: React.FC = () => {
 
     const requestId = startAsyncRequest();
     setRefining(true);
+    let refinedSuccessfully = false;
     setShowFeedbackInput(null);
     setFeedbackValue('');
 
@@ -953,14 +1009,16 @@ const Inspiration: React.FC = () => {
       setMessages(prev => [...prev, feedbackMessage]);
 
       const step = targetMessage.step as InspirationOptionStep;
+      const nextPreferences = appendInspirationPreference(preferences, feedback);
+      setPreferences(nextPreferences);
       
       // 构建上下文
-      const context: Partial<WizardData> & { initial_idea?: string } = {
+      const context = buildInspirationContext({
         initial_idea: initialIdea,
         title: wizardData.title,
         description: wizardData.description,
         theme: wizardData.theme,
-      };
+      }, nextPreferences, messages, step);
 
       // 调用refine接口
       const response = await inspirationApi.refineOptionsInBackground({
@@ -984,7 +1042,7 @@ const Inspiration: React.FC = () => {
 
       const aiMessage: Message = {
         type: 'ai',
-        content: buildInspirationPrompt(`根据你的反馈，我重做了这批${step === 'title' ? '书名' : step === 'description' ? '简介' : step === 'theme' ? '主题' : '类型'}选项，冲突和句式会更拉开：`, response),
+        content: buildInspirationPrompt(`根据你的反馈，重新整理了这批${step === 'title' ? '书名' : step === 'description' ? '简介' : step === 'theme' ? '主题' : '类型'}候选：`, response),
         options: response.options || [],
         isMultiSelect: step === 'genre',
         canRefine: true,
@@ -992,6 +1050,8 @@ const Inspiration: React.FC = () => {
       };
       setMessages(prev => [...prev, aiMessage]);
 
+      setSelectedOptions([]);
+      refinedSuccessfully = true;
       message.success('已根据您的反馈重新生成选项');
     } catch (error: unknown) {
       if (!isAsyncRequestActive(requestId)) {
@@ -1001,6 +1061,11 @@ const Inspiration: React.FC = () => {
       message.error(getApiErrorMessage(error, '优化失败，请重试'));
     } finally {
       if (isAsyncRequestActive(requestId)) {
+        if (!refinedSuccessfully) {
+          setMessages(prev => prev.map((item, index) => index === messageIndex
+            ? { ...item, optionsDisabled: false, canRefine: true }
+            : item));
+        }
         setRefining(false);
       }
     }
@@ -1029,6 +1094,7 @@ const Inspiration: React.FC = () => {
         const requestId = startAsyncRequest();
         setLoading(true);
         setInitialIdea(userInput);
+        setCurrentStep('title');
 
         const requestData = buildInspirationRequest('title', {
           initial_idea: userInput,
@@ -1087,12 +1153,18 @@ const Inspiration: React.FC = () => {
       setExecutionModalOpen(true);
     };
 
-    if (option === '重新生成' && lastFailedRequest) {
+    if ((option === '重新生成' || option === '让AI重新生成') && lastFailedRequest) {
       await handleRetry();
       return;
     }
 
-    if (option === '我自己输入书名' || option === '我自己输入') {
+    if (option === '暂时关闭联网搜索后再试' && lastFailedRequest) {
+      setExecutionEnableWebResearch(false);
+      await handleRetry({ ...lastFailedRequest, enable_web_research: false, web_research_query: undefined });
+      return;
+    }
+
+    if (/^我自己输入(书名|简介|主题|类型)?$/.test(option)) {
       message.info('请在下方输入框中输入您的内容');
       return;
     }
@@ -1218,6 +1290,7 @@ const Inspiration: React.FC = () => {
 
         try {
           const response = await inspirationApi.quickGenerateInBackground({
+            context: { initial_idea: initialIdea, preferences },
             title: wizardData.title,
             description: wizardData.description,
             theme: wizardData.theme,
@@ -1431,6 +1504,7 @@ const Inspiration: React.FC = () => {
       setMessages(prev => [...prev, aiMessage]);
       setCurrentStep('perspective');
     } else if (nextStep === 'description') {
+      setCurrentStep('description');
       const activeRequestId = requestId ?? startAsyncRequest();
       const requestData = buildInspirationRequest('description', {
         initial_idea: initialIdea,
@@ -1458,7 +1532,7 @@ const Inspiration: React.FC = () => {
 
       const aiMessage: Message = {
         type: 'ai',
-        content: buildInspirationPrompt('请选择一个冲突更强、开场更快的简介，或者输入你自己的：', response),
+        content: buildInspirationPrompt('请选择一个更想写的简介，或者输入你自己的：', response),
         options: response.options,
         canRefine: true,
         step: 'description'
@@ -1468,6 +1542,7 @@ const Inspiration: React.FC = () => {
       setLastFailedRequest(null);
 
     } else if (nextStep === 'theme') {
+      setCurrentStep('theme');
       const activeRequestId = requestId ?? startAsyncRequest();
       const requestData = buildInspirationRequest('theme', {
         initial_idea: initialIdea,
@@ -1496,7 +1571,7 @@ const Inspiration: React.FC = () => {
 
       const aiMessage: Message = {
         type: 'ai',
-        content: buildInspirationPrompt('请选择一个价值冲突最清晰的主题，或者输入你自己的：', response),
+        content: buildInspirationPrompt('请选择一个贴近故事的主题，或者输入你自己的：', response),
         options: response.options,
         canRefine: true,
         step: 'theme'
@@ -1506,6 +1581,7 @@ const Inspiration: React.FC = () => {
       setLastFailedRequest(null);
 
     } else if (nextStep === 'genre') {
+      setCurrentStep('genre');
       const activeRequestId = requestId ?? startAsyncRequest();
       const requestData = buildInspirationRequest('genre', {
         initial_idea: initialIdea,
@@ -1560,11 +1636,15 @@ const Inspiration: React.FC = () => {
     setMessages([
       {
         type: 'ai',
-        content: '好的，我们重新开始。\n\n请告诉我你的灵感：主角身份、第一冲突、最怕失去的东西。',
+        content: '好的，我们重新开始。\n\n请告诉我你想写的人、关系、场景或感觉，也可以说说喜欢和不想要的风格。',
       }
     ]);
     setWizardData({});
     setInitialIdea('');
+    setPreferences([]);
+    setLastFailedRequest(null);
+    setFeedbackValue('');
+    setShowFeedbackInput(null);
     setSelectedOptions([]);
     setInspirationResearch({ query: '', assets: [] });
     setLoading(false);
@@ -1857,7 +1937,7 @@ const Inspiration: React.FC = () => {
                       </Card>
                     ))}
 
-                    {msg.isMultiSelect && (
+                    {msg.isMultiSelect && !msg.optionsDisabled && (
                       <Button
                         type="primary"
                         block
@@ -1870,7 +1950,7 @@ const Inspiration: React.FC = () => {
                     )}
 
                     {/* 反馈优化区域 - 新增 */}
-                    {msg.canRefine && !msg.optionsDisabled && !msg.isMultiSelect && (
+                    {msg.canRefine && !msg.optionsDisabled && (
                       <div
                         style={{
                           marginTop: 8,
@@ -1883,7 +1963,7 @@ const Inspiration: React.FC = () => {
                             <TextArea
                               value={feedbackValue}
                               onChange={(e) => setFeedbackValue(e.target.value)}
-                              placeholder="例如：冲突再狠一点、开场更快、少讲设定多动作、结尾留更强钩子"
+                              placeholder="例如：不要阴谋，想要小人物生活感；也可以只换表达，保留故事方向"
                               autoSize={{ minRows: 2, maxRows: 3 }}
                               disabled={refining}
                               onPressEnter={(e) => {
@@ -1960,8 +2040,8 @@ const Inspiration: React.FC = () => {
                       </Text>
                       <Text type="secondary" style={{ display: 'block', marginTop: 4, lineHeight: 1.7, maxWidth: 320 }}>
                         {refining
-                          ? '系统会保留当前上下文，只重排这一轮不满意的表达、冲突和节奏建议。'
-                          : '系统正在结合当前对话、联网研究和已选信息，生成下一步最适合你继续判断的候选。'}
+                          ? '系统会保留当前上下文，按你的反馈调整表达或故事方向。'
+                          : '系统正在结合原始灵感、明确反馈和已选信息，生成下一步候选。'}
                       </Text>
                     </div>
                   </Space>
@@ -1999,14 +2079,14 @@ const Inspiration: React.FC = () => {
           联网研究与输入工作台
         </Text>
         <Text type="secondary" style={{ display: 'block', marginBottom: 14, lineHeight: 1.7 }}>
-          这里负责给灵感对话补充题材资料、趋势参考和自定义检索词，同时也是你继续推进对话的主输入区。
+          这里可以配置研究请求和自定义检索词，同时也是继续推进对话的主输入区。检索词与缓存资料不代表已用于生成。
         </Text>
         <Space direction="vertical" size={12} style={{ width: '100%', marginBottom: 12 }}>
           <div style={{ ...controlPanelStyle, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div>
               <Text strong>联网搜索增强</Text>
               <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
-                为灵感生成补充实时趋势、题材资料与风格参考；留空时会自动按当前创意生成检索词。
+                当前灵感候选仅整理检索词，不执行联网检索；开启后可配置后续研究请求，留空时按当前创意生成检索词。
               </Text>
             </div>
             <Switch
@@ -2068,7 +2148,7 @@ const Inspiration: React.FC = () => {
                   }}
                 >
                   <Text strong style={{ display: 'block', marginBottom: 6 }}>
-                    将带入生成链路的研究上下文
+                    研究请求与缓存资料（不代表已检索或已使用）
                   </Text>
                   {previewResearchQuery && (
                     <Text type="secondary" style={{ display: 'block', marginBottom: previewResearchAssets.length > 0 ? 8 : 0 }}>

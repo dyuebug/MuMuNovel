@@ -1,10 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 
-import {
-  login,
-  requiresRealBackend,
-} from './helpers/backgroundTaskSmoke';
-
 type BackgroundTaskCreateRequest = {
   task_type: string;
   project_id?: string;
@@ -29,6 +24,7 @@ type InspirationGenerateResponse = {
   error?: string;
   research_query?: string;
   research_assets?: ResearchAsset[];
+  research_status?: 'used' | 'not_performed';
 };
 
 const fakeProjectId = 'mock-inspiration-project-id';
@@ -142,10 +138,12 @@ const setupMockBackgroundTasks = async (
   options?: {
     researchQuery?: string;
     researchAssets?: ResearchAsset[];
+    inspirationResponse?: (request: InspirationGenerateRequest) => InspirationGenerateResponse;
   },
 ) => {
   const createdTasks: BackgroundTaskCreateRequest[] = [];
   const taskTypeById = new Map<string, string>();
+  const inspirationResultById = new Map<string, InspirationGenerateResponse>();
   const researchQuery = options?.researchQuery ?? carriedQuery;
   const researchAssets = options?.researchAssets ?? carriedAssets;
 
@@ -158,8 +156,11 @@ const setupMockBackgroundTasks = async (
     const body = route.request().postDataJSON() as BackgroundTaskCreateRequest;
     createdTasks.push(body);
     const taskType = body.task_type;
-    const taskId = `mock-${taskType}`;
+    const taskId = `mock-${taskType}-${createdTasks.length}`;
     taskTypeById.set(taskId, taskType);
+    if (taskType === 'inspiration_generate_options' && options?.inspirationResponse) {
+      inspirationResultById.set(taskId, options.inspirationResponse(body.payload as InspirationGenerateRequest));
+    }
 
     await route.fulfill({
       status: 200,
@@ -195,7 +196,8 @@ const setupMockBackgroundTasks = async (
         status: 'completed',
         progress: 100,
         message: '任务完成',
-        result: buildTaskStatusResponse(taskType, researchQuery, researchAssets),
+        result: inspirationResultById.get(taskId)
+          ?? buildTaskStatusResponse(taskType, researchQuery, researchAssets),
         error: null,
       }),
     });
@@ -229,13 +231,14 @@ const ideaInputPlaceholder = /女法医穿回案发前一天/;
 
 test.describe('inspiration web research payload smoke', () => {
   test.beforeEach(async ({ page, context }) => {
-    test.skip(requiresRealBackend, 'requires E2E_REAL_BACKEND=1 and a reachable real backend');
     await context.clearCookies();
-    await page.goto('/login');
-    await login(page);
-    await page.evaluate(() => {
-      localStorage.setItem('announcement_hide_forever', 'true');
-    });
+    await page.addInitScript(() => localStorage.setItem('announcement_hide_forever', 'true'));
+    await page.route('**/api/**', route => route.fulfill({ json: {} }));
+    await page.route('**/api/auth/user', route => route.fulfill({
+      json: { id: 'inspiration-research-test', username: 'test', is_admin: true },
+    }));
+    await page.route('**/api/background-tasks?**', route => route.fulfill({ json: { total: 0, items: [] } }));
+    await page.route('**/api/settings', route => route.fulfill({ json: { provider: 'openai', model: 'test-model' } }));
   });
 
   test('carries inspiration research assets into wizard background task payloads', async ({ page }) => {
@@ -286,6 +289,7 @@ test.describe('inspiration web research payload smoke', () => {
     const carriedPreview = page.getByTestId('inspiration-research-preview');
     await expect(carriedPreview).toContainText(carriedQuery);
     await expect(carriedPreview).toContainText('法医流程参考');
+    await expect(page.getByText(/已结合联网检索/)).toHaveCount(0);
 
     const executionDialog = await openExecutionSettingsDialogFromConfirmState(page);
     const executionSettingsPanel = executionDialog.getByTestId('generation-execution-settings-panel');
@@ -301,10 +305,9 @@ test.describe('inspiration web research payload smoke', () => {
     await expect(wizardResearchSummary).toContainText('职业体系');
     await expect(wizardResearchSummary).toContainText('角色设定');
     await expect(wizardResearchSummary).toContainText('大纲');
-    await expect(wizardResearchSummary).toContainText(`检索词：${finalQuery}`);
-    await expect(wizardResearchSummary).toContainText('来源：https://example.com/autopsy');
-    await expect(wizardResearchSummary).toContainText('来源：https://example.com/hooks');
-    await expect(wizardResearchSummary).toContainText('来源：https://example.com/theme');
+    await expect(wizardResearchSummary).toContainText(`检索词：${carriedQuery}`);
+    await expect(wizardResearchSummary).toContainText('来源：https://example.com/forensics');
+    await expect(wizardResearchSummary).toContainText('来源：https://example.com/trends');
 
     await expect.poll(() => createdTasks.length, { timeout: 15000 }).toBe(4);
 
@@ -335,16 +338,7 @@ test.describe('inspiration web research payload smoke', () => {
       ...multiRoundResearch.genre.assets,
     ];
     const finalQuery = multiRoundResearch.genre.query;
-    const createdTasks = await setupMockBackgroundTasks(page, {
-      researchQuery: finalQuery,
-      researchAssets: aggregatedAssets,
-    });
-
-    await page.route('**/api/inspiration/generate-options', async (route: Route) => {
-      const body = route.request().postDataJSON() as InspirationGenerateRequest;
-      generateRequests.push(body);
-
-      const responseMap: Record<InspirationGenerateRequest['step'], InspirationGenerateResponse> = {
+    const responseMap: Record<InspirationGenerateRequest['step'], InspirationGenerateResponse> = {
         title: {
           prompt: '请选择更有记忆点的书名',
           options: ['雨夜尸检报告', '死者在明天醒来', '法医在黎明前翻案'],
@@ -373,13 +367,14 @@ test.describe('inspiration web research payload smoke', () => {
           research_query: multiRoundResearch.genre.query,
           research_assets: multiRoundResearch.genre.assets,
         },
-      };
-
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(responseMap[body.step]),
-      });
+    };
+    const createdTasks = await setupMockBackgroundTasks(page, {
+      researchQuery: finalQuery,
+      researchAssets: aggregatedAssets,
+      inspirationResponse: (body) => {
+        generateRequests.push(body);
+        return { ...responseMap[body.step], research_status: 'used' };
+      },
     });
 
     await page.goto('/inspiration');
@@ -413,11 +408,10 @@ test.describe('inspiration web research payload smoke', () => {
     await expect(page.getByText('她在案发前一天醒来，必须在 24 小时内证明自己不是凶手。', { exact: true })).toBeVisible({ timeout: 15000 });
 
     const aggregatedPreview = page.getByTestId('inspiration-research-preview');
-    await expect(aggregatedPreview).toContainText(finalQuery);
+    await expect(aggregatedPreview).toContainText(multiRoundResearch.description.query);
     await expect(aggregatedPreview).toContainText('法医术语参考');
     await expect(aggregatedPreview).toContainText('悬疑开篇钩子参考');
-    await expect(aggregatedPreview).toContainText('主题表达参考');
-    await expect(aggregatedPreview).toContainText('还有 1 条已缓存资料会一并带入');
+    await expect(page.getByText(/已结合联网检索/).first()).toBeVisible();
 
     await page.getByText('她在案发前一天醒来，必须在 24 小时内证明自己不是凶手。', { exact: true }).click();
     await page.getByText('真相与自证的代价', { exact: true }).click();
@@ -426,16 +420,20 @@ test.describe('inspiration web research payload smoke', () => {
     await page.getByText('第三人称', { exact: true }).click();
     await page.getByText('📚 一对多模式', { exact: true }).click();
 
+    await expect(aggregatedPreview).toContainText(finalQuery);
+    await expect(aggregatedPreview).toContainText('主题表达参考');
+    await expect(aggregatedPreview).toContainText('还有 1 条已缓存资料会一并带入');
+
     await openGenerationModalFromConfirmState(page);
 
-    await expect.poll(() => createdTasks.length, { timeout: 15000 }).toBe(4);
+    await expect.poll(() => createdTasks.filter(item => item.task_type.startsWith('wizard_')).length, { timeout: 15000 }).toBe(4);
 
     expect(generateRequests).toHaveLength(4);
     for (const request of generateRequests) {
       expect(request.enable_web_research).toBe(true);
     }
 
-    for (const request of createdTasks) {
+    for (const request of createdTasks.filter(item => item.task_type.startsWith('wizard_'))) {
       expect(request.payload?.web_research_query).toBe(finalQuery);
       expect(request.payload?.reference_research_assets).toEqual(aggregatedAssets);
     }
