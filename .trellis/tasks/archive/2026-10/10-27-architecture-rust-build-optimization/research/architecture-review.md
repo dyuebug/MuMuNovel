@@ -11,7 +11,7 @@ ideas remain recommendations rather than completed implementation.
 Reproduce the source inventory from the repository root:
 
 ```powershell
-python ".trellis/tasks/10-27-architecture-rust-build-optimization/research/source_inventory.py" --include-untracked
+python ".trellis/tasks/archive/2026-10/10-27-architecture-rust-build-optimization/research/source_inventory.py" --include-untracked
 ```
 
 `source_inventory.json` preserves the original tracked-source snapshot. The

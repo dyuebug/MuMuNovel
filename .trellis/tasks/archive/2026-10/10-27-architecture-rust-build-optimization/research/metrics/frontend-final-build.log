@@ -1,0 +1,210 @@
+
+> frontend@1.3.9 build
+> npm run validate:services && npm run validate:text && tsc -b && vite build
+
+
+> frontend@1.3.9 validate:services
+> node ./scripts/check-service-facade.mjs
+
+[validate:services] 服务层兼容门面语义校验通过。
+
+> frontend@1.3.9 validate:text
+> node ./scripts/check-ui-text-health.mjs
+
+[validate:text] Frontend visible-text encoding validation passed.
+vite v7.3.1 building client environment for production...
+transforming...
+✓ 3981 modules transformed.
+Circular chunk: vendor-utils -> vendor-react -> vendor-utils. Please adjust the manual chunk logic for these chunks.
+rendering chunks...
+computing gzip size...
+../backend/static/index.html                                               0.82 kB │ gzip:   0.41 kB
+../backend/static/assets/SpringFestival-CXlP32-D.css                       5.94 kB │ gzip:   1.79 kB
+../backend/static/assets/index-pNq_6B7q.css                                8.38 kB │ gzip:   2.75 kB
+../backend/static/assets/vendor-graph-BZV40eAE.css                        15.85 kB │ gzip:   2.66 kB
+../backend/static/assets/trackedResponseGuard-znlVBN1h.js                  0.04 kB │ gzip:   0.06 kB
+../backend/static/assets/index-BK1W3HvT.js                                 0.11 kB │ gzip:   0.12 kB
+../backend/static/assets/trackedRegenerationClient-BtzoZvUj.js             0.12 kB │ gzip:   0.12 kB
+../backend/static/assets/projectWizardState-CBa8IL2d.js                    0.12 kB │ gzip:   0.12 kB
+../backend/static/assets/convertToTooltipProps-DkZPQsSL.js                 0.15 kB │ gzip:   0.15 kB
+../backend/static/assets/backgroundTaskEvents-CvnhyZvp.js                  0.16 kB │ gzip:   0.15 kB
+../backend/static/assets/storeMutationHelpers-DUq4x9pU.js                  0.19 kB │ gzip:   0.17 kB
+../backend/static/assets/useThemeMode-BJ-_buFn.js                          0.22 kB │ gzip:   0.21 kB
+../backend/static/assets/useDeferredMount-Cj7dP_Za.js                      0.23 kB │ gzip:   0.19 kB
+../backend/static/assets/mediaQueryUtil-hfzWrMGZ.js                        0.28 kB │ gzip:   0.14 kB
+../backend/static/assets/context-y4NCkwTI.js                               0.32 kB │ gzip:   0.24 kB
+../backend/static/assets/sidebarState-DpIisK_o.js                          0.33 kB │ gzip:   0.26 kB
+../backend/static/assets/version-ChoYF_x5.js                               0.36 kB │ gzip:   0.29 kB
+../backend/static/assets/commands-B571dEwI.js                              0.41 kB │ gzip:   0.19 kB
+../backend/static/assets/relationships-BEDgSMZM.js                         0.43 kB │ gzip:   0.21 kB
+../backend/static/assets/collapse-BbEVqHco.js                              0.45 kB │ gzip:   0.20 kB
+../backend/static/assets/fileDownload-CVCr5FNG.js                          0.48 kB │ gzip:   0.34 kB
+../backend/static/assets/pendingOperationTracker-Dmt0ebXw.js               0.50 kB │ gzip:   0.30 kB
+../backend/static/assets/useBackgroundTaskOutputStream-BjRQdJj1.js         0.52 kB │ gzip:   0.30 kB
+../backend/static/assets/fade-CcWv2gco.js                                  0.53 kB │ gzip:   0.33 kB
+../backend/static/assets/queries-Cmsqd_WE.js                               0.55 kB │ gzip:   0.35 kB
+../backend/static/assets/queries-CQb3WE8W.js                               0.56 kB │ gzip:   0.35 kB
+../backend/static/assets/backgroundTaskSync-VYMU0rGF.js                    0.57 kB │ gzip:   0.35 kB
+../backend/static/assets/keyedMutationCoordinator-D9C_r__e.js              0.59 kB │ gzip:   0.33 kB
+../backend/static/assets/useModelOutputStream-CEObJPuZ.js                  0.65 kB │ gzip:   0.35 kB
+../backend/static/assets/entityCrudSyncHooks-CFTL12Sw.js                   0.66 kB │ gzip:   0.36 kB
+../backend/static/assets/projectWritingStyleCache-W5dwfbOd.js              0.66 kB │ gzip:   0.38 kB
+../backend/static/assets/projectCareers-c7g7IKCc.js                        0.69 kB │ gzip:   0.40 kB
+../backend/static/assets/InlineDeferredPanel-6Ej-xtRt.js                   0.70 kB │ gzip:   0.46 kB
+../backend/static/assets/analysisPollingRuntime-D0f46kKz.js                0.73 kB │ gzip:   0.46 kB
+../backend/static/assets/trackedClient-DSo_Q6c8.js                         0.77 kB │ gzip:   0.38 kB
+../backend/static/assets/writingStyles-C5w9NAvK.js                         0.80 kB │ gzip:   0.37 kB
+../backend/static/assets/scrollTo-DYE0sgT6.js                              0.85 kB │ gzip:   0.50 kB
+../backend/static/assets/trackedClient-SgX2voi2.js                         0.90 kB │ gzip:   0.47 kB
+../backend/static/assets/useCompletedTaskRefresh-DUgRuY-v.js               0.92 kB │ gzip:   0.48 kB
+../backend/static/assets/ActionButton-DX2hb1iD.js                          0.96 kB │ gzip:   0.59 kB
+../backend/static/assets/characters-DnBWKcWy.js                            1.01 kB │ gzip:   0.45 kB
+../backend/static/assets/PurePanel-10ShczpS.js                             1.16 kB │ gzip:   0.70 kB
+../backend/static/assets/queries-44IjhGS0.js                               1.17 kB │ gzip:   0.53 kB
+../backend/static/assets/storyCreationPrompt-CG7yxXqv.js                   1.18 kB │ gzip:   0.62 kB
+../backend/static/assets/index-BG_oo6Qy.js                                 1.21 kB │ gzip:   0.76 kB
+../backend/static/assets/taskReplay-B7FWrQwG.js                            1.29 kB │ gzip:   0.62 kB
+../backend/static/assets/collectionRefresh-Cb2i12zy.js                     1.35 kB │ gzip:   0.72 kB
+../backend/static/assets/useCompletedTaskRefreshRetry-CFApxQBi.js          1.36 kB │ gzip:   0.74 kB
+../backend/static/assets/WorkflowEntryFallback-DpiwznPV.js                 1.37 kB │ gzip:   0.77 kB
+../backend/static/assets/projects-BwsJ5w3d.js                              1.40 kB │ gzip:   0.60 kB
+../backend/static/assets/DeferredAntdTable-BJ7UtXIO.js                     1.45 kB │ gzip:   0.76 kB
+../backend/static/assets/singleStoryDerived-BcaHCfCB.js                    1.54 kB │ gzip:   0.45 kB
+../backend/static/assets/useFloatingTaskCard-DENH6dih.js                   1.59 kB │ gzip:   0.82 kB
+../backend/static/assets/useBubbleLock-BCk_R5tV.js                         1.62 kB │ gzip:   0.80 kB
+../backend/static/assets/settings-DtGrHEqC.js                              1.67 kB │ gzip:   0.70 kB
+../backend/static/assets/storyCreationQualityUi-CUa1Rc4L.js                1.79 kB │ gzip:   0.92 kB
+../backend/static/assets/useBreakpoint-4cbQ9IyT.js                         1.86 kB │ gzip:   0.93 kB
+../backend/static/assets/ThemeSwitch-DAMdZSbB.js                           1.98 kB │ gzip:   1.02 kB
+../backend/static/assets/move-CgaQOKk1.js                                  2.03 kB │ gzip:   0.51 kB
+../backend/static/assets/index-B3RCpbZR.js                                 2.07 kB │ gzip:   0.87 kB
+../backend/static/assets/index-DXOhTPJC.js                                 2.16 kB │ gzip:   1.05 kB
+../backend/static/assets/storeSync-toFphEwu.js                             2.42 kB │ gzip:   0.98 kB
+../backend/static/assets/layout-ZDXxcziA.js                                2.50 kB │ gzip:   1.15 kB
+../backend/static/assets/useRestorableBackgroundTaskPolling-ByGHItgL.js    2.75 kB │ gzip:   1.21 kB
+../backend/static/assets/storyCreationDraft-C8LSLGO2.js                    2.79 kB │ gzip:   1.17 kB
+../backend/static/assets/ChangelogFloatingButton-BJ69_KLp.js               2.89 kB │ gzip:   1.53 kB
+../backend/static/assets/OutlineBatchExpandConfigForm-CcMP0zPi.js          3.03 kB │ gzip:   1.50 kB
+../backend/static/assets/generationPreferenceOptions-BjybplR8.js           3.06 kB │ gzip:   1.52 kB
+../backend/static/assets/OutlineChapterPlanTabs-C5Gl9Ari.js                3.20 kB │ gzip:   1.34 kB
+../backend/static/assets/chapters-Bv9PGMqb.js                              3.31 kB │ gzip:   1.29 kB
+../backend/static/assets/backgroundTaskSelectors-DSTYhqyA.js               3.41 kB │ gzip:   1.26 kB
+../backend/static/assets/storeSync-D6_yDkei.js                             3.42 kB │ gzip:   1.46 kB
+../backend/static/assets/storyCreationPersistence-CgZPkxQK.js              3.60 kB │ gzip:   1.34 kB
+../backend/static/assets/row--2iSBLb1.js                                   3.69 kB │ gzip:   1.63 kB
+../backend/static/assets/creationPresetsBatch-CMJI_6ur.js                  3.76 kB │ gzip:   1.47 kB
+../backend/static/assets/creationPresetsCore-kCLesszI.js                   4.08 kB │ gzip:   1.88 kB
+../backend/static/assets/OutlineExpansionPreviewContent-DUfKH3vv.js        4.15 kB │ gzip:   1.91 kB
+../backend/static/assets/AppFooter-Biuwnewq.js                             4.41 kB │ gzip:   2.26 kB
+../backend/static/assets/index-CfjSqNF_.js                                 4.41 kB │ gzip:   1.79 kB
+../backend/static/assets/index-B2nYovYQ.js                                 4.50 kB │ gzip:   1.72 kB
+../backend/static/assets/projectDataSyncCoordinator-Cew-zcV-.js            4.59 kB │ gzip:   1.93 kB
+../backend/static/assets/index-DeH0zzVt.js                                 4.69 kB │ gzip:   1.36 kB
+../backend/static/assets/OutlineExistingExpansionContent-Cj00kMzU.js       4.69 kB │ gzip:   2.17 kB
+../backend/static/assets/storyCreationCommonUi-BZ1bCaxO.js                 4.79 kB │ gzip:   1.46 kB
+../backend/static/assets/index-B5vx8-df.js                                 4.82 kB │ gzip:   2.07 kB
+../backend/static/assets/storyCreationQualitySummary-ClY7B0RS.js           5.01 kB │ gzip:   2.00 kB
+../backend/static/assets/ModelOutputPanel-Cj961xx3.js                      5.06 kB │ gzip:   1.98 kB
+../backend/static/assets/CardStyles-BneLXVqK.js                            5.34 kB │ gzip:   1.21 kB
+../backend/static/assets/AnnotatedText-BLBnp3bL.js                         5.45 kB │ gzip:   2.32 kB
+../backend/static/assets/index-CaPUonp9.js                                 5.46 kB │ gzip:   2.27 kB
+../backend/static/assets/BookImportUploadStep-Lw9VLwAs.js                  5.56 kB │ gzip:   2.49 kB
+../backend/static/assets/RelationshipGraphCanvas-CqGmmEv_.js               5.66 kB │ gzip:   1.39 kB
+../backend/static/assets/ChapterBasicModal-BmADtwwM.js                     5.68 kB │ gzip:   2.47 kB
+../backend/static/assets/BookImportTaskStatusStep-DT3nV4MU.js              5.78 kB │ gzip:   2.43 kB
+../backend/static/assets/backgroundTasks-Dfa9pP9T.js                       5.92 kB │ gzip:   2.36 kB
+../backend/static/assets/Sider-dxO5wcif.js                                 6.02 kB │ gzip:   2.62 kB
+../backend/static/assets/index-DP9AwoeF.js                                 6.04 kB │ gzip:   2.63 kB
+../backend/static/assets/index-DBBBI44n.js                                 6.46 kB │ gzip:   2.71 kB
+../backend/static/assets/trackedSingleTaskClient-WE7o6gEE.js               6.52 kB │ gzip:   1.76 kB
+../backend/static/assets/PasswordSetupModal-BG-VQi09.js                    7.47 kB │ gzip:   2.93 kB
+../backend/static/assets/MemorySidebar-CxpcFZ3S.js                         7.53 kB │ gzip:   3.09 kB
+../backend/static/assets/index-C13LEPDN.js                                 7.67 kB │ gzip:   2.88 kB
+../backend/static/assets/BookImportProgressStep-B-LdWe4O.js                7.74 kB │ gzip:   3.24 kB
+../backend/static/assets/AuthCallback-CnkRyoE5.js                          7.95 kB │ gzip:   3.40 kB
+../backend/static/assets/index-CizPu9FQ.js                                 7.99 kB │ gzip:   2.73 kB
+../backend/static/assets/ProjectExportModal-gRzj9rjY.js                    8.05 kB │ gzip:   3.07 kB
+../backend/static/assets/AnnouncementModal-LcEHm64X.js                     8.17 kB │ gzip:   3.22 kB
+../backend/static/assets/SpringFestival-ByOVth15.js                        8.64 kB │ gzip:   2.72 kB
+../backend/static/assets/BookImportPreviewStep-BkGf18fI.js                 8.74 kB │ gzip:   3.31 kB
+../backend/static/assets/ProjectImportModal-CebpZONj.js                    9.01 kB │ gzip:   3.46 kB
+../backend/static/assets/buildGraph-BlFOdGSL.js                            9.48 kB │ gzip:   3.06 kB
+../backend/static/assets/taskPolling-BRQSHOGh.js                           9.50 kB │ gzip:   3.31 kB
+../backend/static/assets/index-DdjShaai.js                                 9.72 kB │ gzip:   3.05 kB
+../backend/static/assets/index-3OjSqxcQ.js                                10.57 kB │ gzip:   3.96 kB
+../backend/static/assets/index-Bif4Wv07.js                                10.66 kB │ gzip:   3.67 kB
+../backend/static/assets/vendor-effects-oQXWb4Lk.js                       10.67 kB │ gzip:   4.28 kB
+../backend/static/assets/Collapse-CG0o8uAq.js                             10.86 kB │ gzip:   4.02 kB
+../backend/static/assets/index-DSuJkzY5.js                                11.10 kB │ gzip:   4.04 kB
+../backend/static/assets/OutlineBatchPreviewModal-DdeO_2ia.js             11.23 kB │ gzip:   3.65 kB
+../backend/static/assets/ChapterReader-Bgb6Rxdb.js                        11.81 kB │ gzip:   4.52 kB
+../backend/static/assets/CharacterFormModal-C809tGCo.js                   12.05 kB │ gzip:   4.54 kB
+../backend/static/assets/storyCreationInsightUi-DEhaWcwv.js               12.63 kB │ gzip:   4.36 kB
+../backend/static/assets/ChapterContentComparison-BpJeVMPU.js             12.68 kB │ gzip:   5.13 kB
+../backend/static/assets/index-DkNuGvnv.js                                12.99 kB │ gzip:   4.38 kB
+../backend/static/assets/ProjectQualityTrendPanel-D9jdYRel.js             13.02 kB │ gzip:   4.73 kB
+../backend/static/assets/creationPresetsQuality-ByrbXGWu.js               13.51 kB │ gzip:   5.13 kB
+../backend/static/assets/index-B1Ah3cNT.js                                13.59 kB │ gzip:   5.17 kB
+../backend/static/assets/PartialRegenerateModal-C8n80zl4.js               13.98 kB │ gzip:   5.60 kB
+../backend/static/assets/FloatingIndexPanel-DAyg88eF.js                   14.00 kB │ gzip:   4.63 kB
+../backend/static/assets/RelationshipGraphDetailPanel-CwA-k-RB.js         14.27 kB │ gzip:   4.54 kB
+../backend/static/assets/SSELoadingOverlay-HaUr_Mxi.js                    14.30 kB │ gzip:   4.67 kB
+../backend/static/assets/SSEProgressModal-CvjXfuE-.js                     14.33 kB │ gzip:   4.76 kB
+../backend/static/assets/ExpansionPlanEditor-CpNV0qsp.js                  14.54 kB │ gzip:   5.23 kB
+../backend/static/assets/ChapterReader-CT87Ct9o.js                        14.91 kB │ gzip:   5.59 kB
+../backend/static/assets/BookshelfPage-9M8U6wi_.js                        14.96 kB │ gzip:   4.96 kB
+../backend/static/assets/WritingStyles-D8ON7xQ5.js                        15.03 kB │ gzip:   5.01 kB
+../backend/static/assets/index-BrZB_LMk.js                                15.29 kB │ gzip:   4.27 kB
+../backend/static/assets/Careers-D8B1M6IH.js                              15.62 kB │ gzip:   6.10 kB
+../backend/static/assets/RelationshipGraph-uoGa58QN.js                    15.91 kB │ gzip:   5.63 kB
+../backend/static/assets/index-BJWQ8BTe.js                                16.18 kB │ gzip:   5.82 kB
+../backend/static/assets/progress-Bd8XUoUm.js                             16.34 kB │ gzip:   5.98 kB
+../backend/static/assets/UserMenu-CXbDNtGy.js                             16.61 kB │ gzip:   6.65 kB
+../backend/static/assets/OutlineGenerateModalContent-pguSyWT3.js          19.39 kB │ gzip:   6.13 kB
+../backend/static/assets/PromptTemplates-BchwgXhx.js                      20.39 kB │ gzip:   7.57 kB
+../backend/static/assets/ChangelogModal-C63-96VV.js                       20.92 kB │ gzip:   7.81 kB
+../backend/static/assets/Login-BjlDqKcI.js                                21.32 kB │ gzip:   7.34 kB
+../backend/static/assets/Relationships-B-s8h6RG.js                        21.38 kB │ gzip:   8.28 kB
+../backend/static/assets/UserManagement-D63xCD0n.js                       21.84 kB │ gzip:   7.39 kB
+../backend/static/assets/Pagination-C9aAo7sH.js                           23.07 kB │ gzip:   6.85 kB
+../backend/static/assets/index-D_Z4glng.js                                23.38 kB │ gzip:   7.89 kB
+../backend/static/assets/ChapterRegenerationModal-DwWpbO7p.js             24.20 kB │ gzip:   8.66 kB
+../backend/static/assets/chapterActionDialogs-IeEINuGN.js                 24.86 kB │ gzip:   7.32 kB
+../backend/static/assets/Organizations-BTRQHsvr.js                        25.26 kB │ gzip:   7.99 kB
+../backend/static/assets/ProjectList-Bw0ntMKj.js                          25.81 kB │ gzip:   8.82 kB
+../backend/static/assets/ProjectWizardNew-D9nkW61S.js                     26.27 kB │ gzip:   8.22 kB
+../backend/static/assets/index-DOOgD2k0.js                                27.06 kB │ gzip:   9.06 kB
+../backend/static/assets/index-BPz_uOey.js                                27.60 kB │ gzip:   9.96 kB
+../backend/static/assets/vendor-antd-style-CPZIsGU4.js                    28.08 kB │ gzip:  10.76 kB
+../backend/static/assets/ChapterBatchGenerateModal-D9lHvpt7.js            28.41 kB │ gzip:   9.99 kB
+../backend/static/assets/index-TijAN-XO.js                                28.84 kB │ gzip:  10.18 kB
+../backend/static/assets/Foreshadows-H9vlttLq.js                          29.27 kB │ gzip:   9.11 kB
+../backend/static/assets/creationPresetsStory-BONiMXMi.js                 29.41 kB │ gzip:  10.47 kB
+../backend/static/assets/WorldSetting-BjzKZWw3.js                         30.28 kB │ gzip:   9.46 kB
+../backend/static/assets/index-DTRzJZau.js                                32.36 kB │ gzip:  11.16 kB
+../backend/static/assets/ChapterAnalysis-C-9iX9tW.js                      32.66 kB │ gzip:  11.15 kB
+../backend/static/assets/index-BBRNJe8_.js                                34.74 kB │ gzip:   9.64 kB
+../backend/static/assets/ProjectDetail-B1Hj7eZs.js                        34.87 kB │ gzip:  12.24 kB
+../backend/static/assets/Settings-2Ms7-A0a.js                             34.89 kB │ gzip:   9.63 kB
+../backend/static/assets/Characters-Bd0lDhrP.js                           37.23 kB │ gzip:  11.80 kB
+../backend/static/assets/ChapterAnalysis-D5gIduhW.js                      37.55 kB │ gzip:  12.07 kB
+../backend/static/assets/PromptWorkshop-Ct6eo1wN.js                       38.28 kB │ gzip:  10.31 kB
+../backend/static/assets/AuthCallbackResult-ByIxJIXS.js                   38.53 kB │ gzip:  12.41 kB
+../backend/static/assets/ChapterEditorModalContent-CxjaYeFH.js            38.65 kB │ gzip:  13.31 kB
+../backend/static/assets/NovelAutopilot-DEFCuahu.js                       38.80 kB │ gzip:  13.13 kB
+../backend/static/assets/vendor-utils-DhiGAd6Y.js                         40.52 kB │ gzip:  16.22 kB
+../backend/static/assets/MCPPlugins-Cup92FgU.js                           40.91 kB │ gzip:  11.55 kB
+../backend/static/assets/BookImport-Bg4Iv2I_.js                           41.75 kB │ gzip:  13.04 kB
+../backend/static/assets/GenerationExecutionSettings-6yJuRLEw.js          44.46 kB │ gzip:  12.99 kB
+../backend/static/assets/Inspiration-Chqg8wDN.js                          50.45 kB │ gzip:  15.60 kB
+../backend/static/assets/Outline-Cw2BtPzJ.js                              54.09 kB │ gzip:  16.70 kB
+../backend/static/assets/vendor-diff-BTutuX5K.js                          55.40 kB │ gzip:  19.06 kB
+../backend/static/assets/BackgroundTaskCenter-BTiVM7vT.js                 56.17 kB │ gzip:  17.68 kB
+../backend/static/assets/index-BRPo6WPC.js                                76.65 kB │ gzip:  25.39 kB
+../backend/static/assets/vendor-antd-icons-i4pr571d.js                    97.59 kB │ gzip:  30.43 kB
+../backend/static/assets/Chapters-Dp1Jvd8X.js                            129.52 kB │ gzip:  37.14 kB
+../backend/static/assets/Table-B7Ce4FQD.js                               143.78 kB │ gzip:  46.81 kB
+../backend/static/assets/vendor-react-3jvNPCUr.js                        164.50 kB │ gzip:  53.96 kB
+../backend/static/assets/vendor-graph-CEj6o1YI.js                        267.14 kB │ gzip:  89.61 kB
+../backend/static/assets/index-BhbNlTIM.js                               428.77 kB │ gzip: 138.35 kB
+✓ built in 13.52s

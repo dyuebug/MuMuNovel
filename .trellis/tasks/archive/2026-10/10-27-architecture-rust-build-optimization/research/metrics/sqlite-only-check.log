@@ -1,0 +1,250 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+    Checking windows-link v0.2.1
+    Checking pin-project-lite v0.2.17
+    Checking futures-core v0.3.32
+    Checking cfg-if v1.0.4
+   Compiling version_check v0.9.5
+    Checking itoa v1.0.18
+    Checking bytes v1.11.1
+    Checking futures-sink v0.3.32
+   Compiling serde_core v1.0.228
+    Checking once_cell v1.21.4
+    Checking memchr v2.8.0
+    Checking stable_deref_trait v1.2.1
+    Checking smallvec v1.15.1
+    Checking slab v0.4.12
+    Checking log v0.4.29
+   Compiling shlex v1.3.0
+   Compiling find-msvc-tools v0.1.9
+   Compiling autocfg v1.5.0
+    Checking futures-io v0.3.32
+   Compiling serde v1.0.228
+    Checking futures-task v0.3.32
+    Checking equivalent v1.0.2
+    Checking typenum v1.20.0
+    Checking litemap v0.8.2
+    Checking subtle v2.6.1
+    Checking writeable v0.6.3
+   Compiling zmij v1.0.21
+    Checking percent-encoding v2.3.2
+   Compiling icu_properties_data v2.2.0
+    Checking windows-sys v0.61.2
+   Compiling icu_normalizer_data v2.2.0
+   Compiling serde_json v1.0.149
+    Checking hashbrown v0.17.0
+    Checking scopeguard v1.2.0
+    Checking utf8_iter v1.0.4
+    Checking zeroize v1.8.2
+    Checking futures-channel v0.3.32
+    Checking base64 v0.22.1
+   Compiling crossbeam-utils v0.8.21
+    Checking getrandom v0.2.17
+   Compiling parking_lot_core v0.9.12
+    Checking tracing-core v0.1.36
+    Checking lock_api v0.4.14
+   Compiling thiserror v2.0.18
+    Checking untrusted v0.9.0
+    Checking form_urlencoded v1.2.2
+    Checking cpufeatures v0.2.17
+   Compiling httparse v1.10.1
+    Checking ryu v1.0.23
+    Checking tower-service v0.3.3
+   Compiling rustls v0.23.40
+    Checking spin v0.9.8
+    Checking allocator-api2 v0.2.21
+    Checking foldhash v0.1.5
+   Compiling pkg-config v0.3.33
+    Checking http v1.4.0
+   Compiling vcpkg v0.2.15
+   Compiling cc v1.2.61
+    Checking rustls-pki-types v1.14.1
+    Checking parking v2.2.1
+    Checking try-lock v0.2.5
+   Compiling num-traits v0.2.19
+   Compiling generic-array v0.14.7
+    Checking httpdate v1.0.3
+    Checking indexmap v2.14.0
+    Checking atomic-waker v1.1.2
+    Checking mime v0.3.17
+    Checking fnv v1.0.7
+    Checking crc-catalog v2.5.0
+   Compiling libc v0.2.186
+   Compiling proc-macro2-diagnostics v0.10.1
+    Checking hashbrown v0.15.5
+    Checking sync_wrapper v1.0.2
+    Checking webpki-roots v1.0.7
+    Checking http-body v1.0.1
+    Checking windows-strings v0.5.1
+    Checking windows-result v0.4.1
+   Compiling heck v0.4.1
+   Compiling unicase v2.9.0
+   Compiling native-tls v0.2.18
+   Compiling getrandom v0.4.2
+    Checking tower-layer v0.3.3
+    Checking crc v3.4.0
+    Checking want v0.3.1
+    Checking flume v0.11.1
+   Compiling yansi v1.0.1
+   Compiling time-core v0.1.8
+    Checking http-body-util v0.1.3
+    Checking powerfmt v0.2.0
+   Compiling num-conv v0.2.1
+    Checking ipnet v2.12.0
+   Compiling mime_guess v2.0.5
+   Compiling multer v3.1.0
+    Checking webpki-roots v0.26.11
+    Checking windows-registry v0.6.1
+    Checking deranged v0.5.8
+    Checking encoding_rs v0.8.35
+    Checking hashlink v0.10.0
+   Compiling winapi v0.3.9
+    Checking parking_lot v0.12.5
+   Compiling unicode-xid v0.2.6
+    Checking regex-syntax v0.8.10
+    Checking bitflags v2.11.1
+    Checking http-range-header v0.4.2
+    Checking aliasable v0.1.3
+   Compiling time-macros v0.2.27
+    Checking iri-string v0.7.12
+    Checking static_assertions v1.1.0
+    Checking rand_core v0.6.4
+    Checking lazy_static v1.5.0
+   Compiling heck v0.5.0
+    Checking base64ct v1.8.3
+    Checking pem v3.0.6
+    Checking tracing-log v0.2.0
+    Checking thread_local v1.1.9
+    Checking strum v0.26.3
+    Checking concurrent-queue v2.5.0
+    Checking crossbeam-queue v0.3.12
+    Checking matchit v0.8.4
+    Checking hex v0.4.3
+    Checking dotenvy v0.15.7
+    Checking md5 v0.7.0
+    Checking event-listener v5.4.1
+    Checking sharded-slab v0.1.7
+    Checking atoi v2.0.0
+    Checking num-integer v0.1.46
+    Checking ordered-float v4.6.0
+    Checking password-hash v0.5.0
+    Checking futures-intrusive v0.5.0
+   Compiling syn v2.0.117
+   Compiling ring v0.17.14
+   Compiling libsqlite3-sys v0.30.1
+    Checking num-bigint v0.4.6
+    Checking time v0.3.47
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+    Checking socket2 v0.6.3
+    Checking mio v1.2.0
+    Checking schannel v0.1.29
+    Checking nu-ansi-term v0.50.3
+    Checking digest v0.10.7
+    Checking regex-automata v0.4.14
+    Checking sha2 v0.10.9
+    Checking blake2 v0.10.6
+    Checking sha1 v0.10.6
+    Checking uuid v1.23.1
+    Checking serde_path_to_error v0.1.20
+    Checking argon2 v0.5.3
+   Compiling proc-macro-error-attr2 v2.0.0
+    Checking matchers v0.2.0
+    Checking fs2 v0.4.3
+   Compiling synstructure v0.13.2
+   Compiling proc-macro-error2 v2.0.1
+   Compiling tokio-macros v2.7.0
+   Compiling zerovec-derive v0.11.3
+   Compiling displaydoc v0.2.5
+   Compiling tracing-attributes v0.1.31
+   Compiling futures-macro v0.3.32
+   Compiling serde_derive v1.0.228
+   Compiling thiserror-impl v2.0.18
+   Compiling inherent v1.0.13
+   Compiling async-stream-impl v0.3.6
+   Compiling sea-bae v0.2.1
+   Compiling derive_more-impl v2.1.1
+   Compiling ouroboros_macro v0.18.5
+   Compiling async-trait v0.1.89
+   Compiling zerofrom-derive v0.1.7
+   Compiling yoke-derive v0.8.2
+    Checking tokio v1.52.1
+    Checking futures-util v0.3.32
+   Compiling sea-orm-macros v1.1.20
+    Checking async-stream v0.3.6
+    Checking zerofrom v0.1.7
+    Checking tracing v0.1.44
+    Checking derive_more v2.1.1
+    Checking ouroboros v0.18.5
+    Checking yoke v0.8.2
+    Checking simple_asn1 v0.6.4
+    Checking rustls-webpki v0.103.13
+    Checking axum-core v0.5.6
+    Checking tracing-subscriber v0.3.23
+    Checking zerovec v0.11.6
+    Checking zerotrie v0.2.4
+    Checking tinystr v0.8.3
+    Checking potential_utf v0.1.5
+    Checking icu_locale_core v2.2.0
+    Checking icu_collections v2.2.0
+    Checking futures-executor v0.3.32
+    Checking futures v0.3.32
+    Checking icu_provider v2.2.0
+    Checking tokio-util v0.7.18
+    Checking tower v0.5.3
+    Checking tokio-native-tls v0.3.1
+    Checking serde_urlencoded v0.7.1
+    Checking chrono v0.4.44
+    Checking either v1.15.0
+    Checking mumu-generation-contract v0.1.0 (E:\Code\ProjectsCode\WorkSpace\Codex\NovelAi\MuMuNovel\backend-rs\crates\generation-contract)
+    Checking jsonwebtoken v9.3.1
+    Checking icu_normalizer v2.2.0
+    Checking icu_properties v2.2.0
+    Checking h2 v0.4.13
+    Checking tokio-stream v0.1.18
+    Checking tower-http v0.6.8
+    Checking sea-query v0.32.7
+    Checking idna_adapter v1.2.2
+    Checking idna v1.1.0
+    Checking url v2.5.8
+    Checking sqlx-core v0.8.6
+    Checking sqlx-sqlite v0.8.6
+    Checking hyper v1.9.0
+    Checking sqlx v0.8.6
+    Checking sea-query-binder v0.7.0
+    Checking hyper-util v0.1.20
+    Checking sea-orm v1.1.20
+    Checking hyper-tls v0.6.0
+    Checking axum v0.8.9
+    Checking reqwest v0.13.3
+    Checking mumu-novel-backend v0.1.0 (E:\Code\ProjectsCode\WorkSpace\Codex\NovelAi\MuMuNovel\backend-rs)
+error[E0432]: unresolved import `argon2::password_hash::rand_core::OsRng`
+  --> src\services\password_hash_service.rs:6:9
+   |
+ 6 |         rand_core::OsRng, Error as PasswordHashLibraryError, PasswordHash, PasswordHasher,
+   |         ^^^^^^^^^^^^^^^^ no `OsRng` in the root
+   |
+note: found an item that was configured out
+  --> C:\Users\yanc\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rand_core-0.6.4\src\lib.rs:49:43
+   |
+49 | #[cfg(feature = "getrandom")] pub use os::OsRng;
+   |       ---------------------               ^^^^^
+   |       |
+   |       the item is gated behind the `getrandom` feature
+
+warning: unused import: `Duration`
+ --> src\mcp\client.rs:4:14
+  |
+4 | use chrono::{Duration, Utc};
+  |              ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+For more information about this error, try `rustc --explain E0432`.
+warning: `mumu-novel-backend` (bin "mumu-novel-backend") generated 1 warning
+error: could not compile `mumu-novel-backend` (bin "mumu-novel-backend") due to 1 previous error; 1 warning emitted
