@@ -1,6 +1,0 @@
-   Compiling mumu-generation-contract v0.1.0 (E:\Code\ProjectsCode\WorkSpace\Codex\NovelAi\MuMuNovel\backend-rs\crates\generation-contract)
-   Compiling mumu-novel-backend v0.1.0 (E:\Code\ProjectsCode\WorkSpace\Codex\NovelAi\MuMuNovel\backend-rs)
-      Timing report saved to E:\Code\ProjectsCode\WorkSpace\Codex\NovelAi\MuMuNovel\.codex-tmp\architecture-rust-build\optimized-build-target\cargo-timings\cargo-timing-20261027T073909.0764988Z.html
-    Finished `test` profile [unoptimized] target(s) in 55.29s
-  Executable unittests src\lib.rs (.codex-tmp\architecture-rust-build\optimized-build-target\debug\deps\mumu_generation_contract-7d4418fb979d6bfc.exe)
-  Executable unittests src\main.rs (.codex-tmp\architecture-rust-build\optimized-build-target\debug\deps\mumu_novel_backend-ab710c4bc57ac4ce.exe)
