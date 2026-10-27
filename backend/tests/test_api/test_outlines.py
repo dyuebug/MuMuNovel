@@ -5,7 +5,7 @@ from tests.test_support.outline_schema_test_support import (
     OutlineExpansionRequest,
 )
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -540,7 +540,7 @@ async def test_should_reuse_outline_quality_summary_cached_snapshot(test_engine,
         session.add_all([chapter_one, chapter_two, chapter_three])
         await session.flush()
 
-        now = datetime.utcnow()
+        now = datetime.now(UTC).replace(tzinfo=None)
         session.add_all(
             [
                 GenerationHistory(
@@ -651,7 +651,7 @@ async def test_should_restore_outline_quality_summary_from_persisted_snapshot_af
         session.add_all([chapter_one, chapter_two])
         await session.flush()
 
-        now = datetime.utcnow()
+        now = datetime.now(UTC).replace(tzinfo=None)
         session.add_all(
             [
                 GenerationHistory(

@@ -5,18 +5,17 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use chrono::Utc;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
-};
+use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
-use crate::models::{
-    character, organization, organization_member, project, relationship, relationship_type,
-};
 use crate::services::auth::Claims;
+use crate::services::relationship_persistence_service::{
+    RelationshipCreateAttributes, RelationshipSource,
+};
+use crate::services::relationship_service::{
+    RelationshipGraphPayload, RelationshipService, RelationshipUpdateAttributes,
+};
 
 const RELATIONSHIPS_LIST_CREATE_ROUTE: &str = "/relationships";
 const RELATIONSHIPS_CREATE_TRAILING_SLASH_ROUTE: &str = "/relationships/";
@@ -51,8 +50,8 @@ fn build_relationships_route_owner_contract() -> Value {
             "detail": ["GET", "PUT", "DELETE"]
         },
         "service_handoffs": {
-            "query_owner": "backend-rs/src/api/relationships.rs",
-            "write_owner": "backend-rs/src/api/relationships.rs"
+            "query_owner": "backend-rs/src/services/relationship_service.rs",
+            "write_owner": "backend-rs/src/services/relationship_persistence_service.rs"
         },
         "readiness_probes": [
             "relationships-project-list-auth-guard-rust",
@@ -113,247 +112,6 @@ fn build_relationships_route_owner_contract() -> Value {
     })
 }
 
-struct RelationshipService;
-
-impl RelationshipService {
-    async fn verify_project_access(
-        db: &DatabaseConnection,
-        project_id: &str,
-        user_id: &str,
-    ) -> Result<bool, String> {
-        project::Entity::find()
-            .filter(project::Column::Id.eq(project_id))
-            .filter(project::Column::UserId.eq(user_id))
-            .one(db)
-            .await
-            .map(|project| project.is_some())
-            .map_err(|error| error.to_string())
-    }
-
-    async fn list_types(db: &DatabaseConnection) -> Result<Vec<relationship_type::Model>, String> {
-        relationship_type::Entity::find()
-            .order_by_asc(relationship_type::Column::Category)
-            .order_by_asc(relationship_type::Column::Id)
-            .all(db)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn list_project_models(
-        db: &DatabaseConnection,
-        project_id: &str,
-        character_id: Option<&str>,
-    ) -> Result<Vec<relationship::Model>, String> {
-        let mut selector = relationship::Entity::find()
-            .filter(relationship::Column::ProjectId.eq(project_id))
-            .order_by_desc(relationship::Column::CreatedAt);
-
-        if let Some(character_id) = character_id {
-            selector = selector.filter(
-                relationship::Column::CharacterFromId
-                    .eq(character_id.to_string())
-                    .or(relationship::Column::CharacterToId.eq(character_id.to_string())),
-            );
-        }
-
-        selector.all(db).await.map_err(|error| error.to_string())
-    }
-
-    async fn build_graph_payload(
-        db: &DatabaseConnection,
-        project_id: &str,
-    ) -> Result<Value, String> {
-        let characters = character::Entity::find()
-            .filter(character::Column::ProjectId.eq(project_id))
-            .all(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        let nodes: Vec<Value> = characters
-            .iter()
-            .map(|item| {
-                json!({
-                    "id": item.id,
-                    "name": item.name,
-                    "type": if item.is_organization { "organization" } else { "character" },
-                    "role_type": item.role_type,
-                    "avatar": item.avatar_url,
-                })
-            })
-            .collect();
-
-        let relationships = relationship::Entity::find()
-            .filter(relationship::Column::ProjectId.eq(project_id))
-            .all(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut links: Vec<Value> = relationships
-            .iter()
-            .map(|item| {
-                json!({
-                    "source": item.character_from_id,
-                    "target": item.character_to_id,
-                    "relationship": item.relationship_name.as_deref().unwrap_or("未知关系"),
-                    "intimacy": item.intimacy_level,
-                    "status": item.status,
-                })
-            })
-            .collect();
-
-        let organizations = organization::Entity::find()
-            .filter(organization::Column::ProjectId.eq(project_id))
-            .all(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        for organization in organizations {
-            let members = organization_member::Entity::find()
-                .filter(organization_member::Column::OrganizationId.eq(&organization.id))
-                .all(db)
-                .await
-                .map_err(|error| error.to_string())?;
-
-            links.extend(members.into_iter().map(|member| {
-                json!({
-                    "source": organization.character_id,
-                    "target": member.character_id,
-                    "relationship": format!("组织成员·{}", member.position),
-                    "intimacy": member.loyalty,
-                    "status": member.status,
-                })
-            }));
-        }
-
-        Ok(json!({
-            "nodes": nodes,
-            "links": links,
-        }))
-    }
-
-    async fn create(
-        db: &DatabaseConnection,
-        project_id: &str,
-        user_id: &str,
-        character_from_id: &str,
-        character_to_id: &str,
-        relationship_type_id: Option<i32>,
-        relationship_name: Option<&str>,
-        intimacy_level: Option<i32>,
-        description: Option<&str>,
-    ) -> Result<Option<relationship::Model>, String> {
-        if !Self::verify_project_access(db, project_id, user_id).await? {
-            return Ok(None);
-        }
-        let now = Utc::now().naive_utc();
-        let model = relationship::ActiveModel {
-            id: Set(Uuid::new_v4().to_string()),
-            project_id: Set(project_id.to_string()),
-            character_from_id: Set(character_from_id.to_string()),
-            character_to_id: Set(character_to_id.to_string()),
-            relationship_type_id: Set(relationship_type_id),
-            relationship_name: Set(relationship_name.map(|value| value.to_string())),
-            intimacy_level: Set(intimacy_level.unwrap_or(50)),
-            status: Set("active".to_string()),
-            description: Set(description.map(|value| value.to_string())),
-            started_at: Set(None),
-            ended_at: Set(None),
-            source: Set("manual".to_string()),
-            created_at: Set(now),
-            updated_at: Set(Some(now)),
-        };
-        model
-            .insert(db)
-            .await
-            .map_err(|error| error.to_string())
-            .map(Some)
-    }
-
-    async fn list(
-        db: &DatabaseConnection,
-        project_id: &str,
-        user_id: &str,
-    ) -> Result<Option<Vec<relationship::Model>>, String> {
-        if !Self::verify_project_access(db, project_id, user_id).await? {
-            return Ok(None);
-        }
-        relationship::Entity::find()
-            .filter(relationship::Column::ProjectId.eq(project_id))
-            .order_by_asc(relationship::Column::CharacterFromId)
-            .all(db)
-            .await
-            .map_err(|error| error.to_string())
-            .map(Some)
-    }
-
-    async fn get(
-        db: &DatabaseConnection,
-        rel_id: &str,
-        user_id: &str,
-    ) -> Result<Option<relationship::Model>, String> {
-        let relationship = relationship::Entity::find_by_id(rel_id)
-            .one(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        match relationship {
-            Some(ref rel) => {
-                if !Self::verify_project_access(db, &rel.project_id, user_id).await? {
-                    return Ok(None);
-                }
-                Ok(Some(rel.clone()))
-            }
-            None => Ok(None),
-        }
-    }
-
-    async fn update(
-        db: &DatabaseConnection,
-        rel_id: &str,
-        user_id: &str,
-        relationship_name: Option<&str>,
-        intimacy_level: Option<i32>,
-        status: Option<&str>,
-        description: Option<&str>,
-    ) -> Result<Option<relationship::Model>, String> {
-        let existing = Self::get(db, rel_id, user_id).await?;
-        let Some(model) = existing else {
-            return Ok(None);
-        };
-        let mut active: relationship::ActiveModel = model.into();
-        if let Some(value) = relationship_name {
-            active.relationship_name = Set(Some(value.to_string()));
-        }
-        if let Some(value) = intimacy_level {
-            active.intimacy_level = Set(value);
-        }
-        if let Some(value) = status {
-            active.status = Set(value.to_string());
-        }
-        if let Some(value) = description {
-            active.description = Set(Some(value.to_string()));
-        }
-        active.updated_at = Set(Some(Utc::now().naive_utc()));
-        active
-            .update(db)
-            .await
-            .map_err(|error| error.to_string())
-            .map(Some)
-    }
-
-    async fn delete(
-        db: &DatabaseConnection,
-        rel_id: &str,
-        user_id: &str,
-    ) -> Result<Option<()>, String> {
-        let existing = Self::get(db, rel_id, user_id).await?;
-        if existing.is_none() {
-            return Ok(None);
-        }
-        relationship::Entity::delete_by_id(rel_id)
-            .exec(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(Some(()))
-    }
-}
-
 #[derive(Deserialize)]
 struct CreateRequest {
     project_id: String,
@@ -404,14 +162,18 @@ async fn create_relationship(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     match RelationshipService::create(
         &db,
-        &body.project_id,
         &claims.sub,
-        &body.character_from_id,
-        &body.character_to_id,
-        body.relationship_type_id,
-        body.relationship_name.as_deref(),
-        body.intimacy_level,
-        body.description.as_deref(),
+        RelationshipCreateAttributes {
+            project_id: &body.project_id,
+            character_from_id: &body.character_from_id,
+            character_to_id: &body.character_to_id,
+            relationship_type_id: body.relationship_type_id,
+            relationship_name: body.relationship_name.as_deref(),
+            intimacy_level: body.intimacy_level.unwrap_or(50),
+            description: body.description.as_deref(),
+            started_at: None,
+            source: RelationshipSource::Manual,
+        },
     )
     .await
     {
@@ -466,7 +228,7 @@ async fn relationship_graph(
     Extension(db): Extension<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(project_id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<RelationshipGraphPayload>, (StatusCode, Json<Value>)> {
     if !RelationshipService::verify_project_access(&db, &project_id, &claims.sub)
         .await
         .map_err(server_error)?
@@ -502,10 +264,12 @@ async fn update_relationship(
         &db,
         &rel_id,
         &claims.sub,
-        body.relationship_name.as_deref(),
-        body.intimacy_level,
-        body.status.as_deref(),
-        body.description.as_deref(),
+        RelationshipUpdateAttributes {
+            relationship_name: body.relationship_name.as_deref(),
+            intimacy_level: body.intimacy_level,
+            status: body.status.as_deref(),
+            description: body.description.as_deref(),
+        },
     )
     .await
     {
@@ -556,9 +320,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        build_relationships_route_owner_contract, RelationshipService,
-        RELATIONSHIPS_CREATE_TRAILING_SLASH_ROUTE, RELATIONSHIPS_DETAIL_ROUTE,
-        RELATIONSHIPS_GRAPH_ROUTE, RELATIONSHIPS_LIST_CREATE_ROUTE,
+        build_relationships_route_owner_contract, RELATIONSHIPS_CREATE_TRAILING_SLASH_ROUTE,
+        RELATIONSHIPS_DETAIL_ROUTE, RELATIONSHIPS_GRAPH_ROUTE, RELATIONSHIPS_LIST_CREATE_ROUTE,
         RELATIONSHIPS_PROJECT_LIST_ROUTE, RELATIONSHIPS_TYPES_ROUTE,
     };
 
@@ -594,6 +357,14 @@ mod tests {
         assert_eq!(
             contract["owner_profile"]["name"],
             "phase5-relationships-business-owner"
+        );
+        assert_eq!(
+            contract["service_handoffs"]["write_owner"],
+            "backend-rs/src/services/relationship_persistence_service.rs"
+        );
+        assert_eq!(
+            contract["service_handoffs"]["query_owner"],
+            "backend-rs/src/services/relationship_service.rs"
         );
         assert_eq!(
             contract["owner_profile"]["business_probes"][7],
@@ -669,36 +440,5 @@ mod tests {
             "/relationships/graph/{project_id}"
         );
         assert_eq!(RELATIONSHIPS_DETAIL_ROUTE, "/relationships/{rel_id}");
-    }
-
-    #[test]
-    fn graph_payload_shape_contract_remains_explicit() {
-        let payload = json!({
-            "nodes": [
-                {
-                    "id": "char-1",
-                    "name": "角色A",
-                    "type": "character",
-                    "role_type": "supporting",
-                    "avatar": null
-                }
-            ],
-            "links": [
-                {
-                    "source": "char-1",
-                    "target": "char-2",
-                    "relationship": "盟友",
-                    "intimacy": 80,
-                    "status": "active"
-                }
-            ]
-        });
-
-        assert_eq!(payload["nodes"][0]["type"], "character");
-        assert_eq!(payload["links"][0]["relationship"], "盟友");
-        assert_eq!(payload["links"][0]["intimacy"], 80);
-        assert_eq!(payload["links"][0]["status"], "active");
-
-        let _ = RelationshipService::build_graph_payload;
     }
 }

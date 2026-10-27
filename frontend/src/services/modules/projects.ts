@@ -1,5 +1,3 @@
-import axios from 'axios';
-
 import type {
   NovelWorkflowPhase,
   NovelWorkflowStateView,
@@ -10,8 +8,13 @@ import type {
   ProjectUpdate,
   RuntimeMetricsResponseV1,
 } from '../../types';
-import { api } from '../core/httpClient';
-import type { RequestConfigWithToastControl } from '../core/httpClient';
+import {
+  api,
+  buildApiUrl,
+  silentRequestConfig,
+  type RequestConfigWithToastControl,
+} from '../core/httpClient';
+import { downloadBlobResponse, type BlobDownloadResponse } from '../core/fileDownload';
 
 export type AutopilotInvocationAuditStatus =
   | 'queued'
@@ -95,7 +98,7 @@ export const projectApi = {
   deleteProject: (id: string) => api.delete(`/projects/${id}`),
 
   exportProject: (id: string) => {
-    window.open(`/api/projects/${id}/export`, '_blank');
+    window.open(buildApiUrl(`/projects/${id}/export`), '_blank');
   },
 
   exportProjectData: async (id: string, options: {
@@ -104,35 +107,22 @@ export const projectApi = {
     include_careers?: boolean;
     include_memories?: boolean;
     include_plot_analysis?: boolean;
-  }) => {
-    const response = await axios.post(
-      `/api/projects/${id}/export-data`,
+  }, config?: RequestConfigWithToastControl) => {
+    const requestConfig = {
+      ...silentRequestConfig(config),
+      responseType: 'blob' as const,
+      preserveResponse: true,
+      headers: {
+        ...(config?.headers as Record<string, string> | undefined),
+        'Content-Type': 'application/json',
+      },
+    } as RequestConfigWithToastControl;
+    const response = await api.post<Blob, BlobDownloadResponse>(
+      `/projects/${id}/export-data`,
       options,
-      {
-        responseType: 'blob',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
+      requestConfig,
     );
-
-    const contentDisposition = response.headers['content-disposition'];
-    let filename = 'project_export.json';
-    if (contentDisposition) {
-      const matches = /filename\*=UTF-8''(.+)/.exec(contentDisposition);
-      if (matches && matches[1]) {
-        filename = decodeURIComponent(matches[1]);
-      }
-    }
-
-    const url = window.URL.createObjectURL(new Blob([response.data]));
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
+    downloadBlobResponse(response, 'project_export.json');
   },
 
   validateImportFile: (file: File) => {

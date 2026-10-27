@@ -1,26 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { projectApi } from '../../../services/modularApi';
+import { projectApi } from '../../../services/modules/projects';
 import {
   getAxiosErrorStatus,
   isRequestCancelledError,
   silentRequestConfig,
 } from '../../../services/core/httpClient';
 import { useStore } from '../../../store';
+import { getApiErrorMessage } from '../../../utils/httpError';
 import type {
   NovelWorkflowPhase,
   NovelWorkflowStateView,
   NovelWorkflowTransitionReceipt,
 } from '../../../types';
-
-type ApiLikeError = {
-  response?: {
-    data?: {
-      detail?: string;
-    };
-  };
-  message?: string;
-};
 
 export type ProjectWorkflowTransitionOutcome =
   | {
@@ -41,11 +33,6 @@ export interface ProjectWorkflowTransitionOptions {
   reason?: string;
   relatedTaskId?: string;
 }
-
-const getApiErrorMessage = (error: unknown, fallbackMessage: string): string => {
-  const apiError = error as ApiLikeError;
-  return apiError.response?.data?.detail || apiError.message || fallbackMessage;
-};
 
 export const useProjectWorkflowState = (projectId: string) => {
   const updateProject = useStore((store) => store.updateProject);

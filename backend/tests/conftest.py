@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 import pytest_asyncio
@@ -39,7 +39,7 @@ async def test_db(test_engine) -> AsyncSession:
 
 @pytest.fixture
 def mock_user() -> User:
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(UTC).replace(tzinfo=None).isoformat()
     return User(
         user_id="test_user_001",
         username="test_user",

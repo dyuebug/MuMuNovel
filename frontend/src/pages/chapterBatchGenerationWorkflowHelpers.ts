@@ -1,5 +1,5 @@
 import { message, type FormInstance } from 'antd';
-import { chapterBatchTaskApi } from '../services/modularApi';
+import { trackedChapterBatchTaskApi as chapterBatchTaskApi } from '../features/chapters/batch-generation/trackedClient';
 import type {
   Chapter,
   ChapterQualityMetrics,
@@ -23,14 +23,9 @@ import {
 import type {
   BatchProgressState,
   BatchTaskMeta,
-} from './chapterBatchGenerationPollingHelpers';
-import type { ResolveStoryCreationPromptState } from './chapterStoryCreationPromptHelpers';
-
-type ShowBrowserNotification = (
-  title: string,
-  body: string,
-  type?: 'success' | 'error' | 'info',
-) => void;
+} from '../features/chapters/batch-generation/types';
+import type { ChapterBatchBrowserNotifier } from '../features/chapters/batch-generation/browserNotification';
+import type { ResolveStoryCreationPromptState } from '../features/chapters/story-creation/prompt';
 
 export async function startBatchGenerationWorkflow({
   values,
@@ -55,8 +50,7 @@ export async function startBatchGenerationWorkflow({
   setBatchGenerating,
   setBatchGenerateVisible,
   setBatchTaskId,
-  rememberTaskMeta,
-  persistTaskMeta,
+  registerTaskMeta,
   setBatchProgress,
   startBatchPolling,
   showBrowserNotification,
@@ -89,11 +83,10 @@ export async function startBatchGenerationWorkflow({
   setBatchGenerating: (value: boolean) => void;
   setBatchGenerateVisible: (value: boolean) => void;
   setBatchTaskId: (taskId: string | null) => void;
-  rememberTaskMeta: (taskId: string, taskMeta: BatchTaskMeta) => void;
-  persistTaskMeta: (taskId: string, taskMeta: BatchTaskMeta) => void;
+  registerTaskMeta: (taskId: string, taskMeta: BatchTaskMeta) => void;
   setBatchProgress: (progress: BatchProgressState | null) => void;
   startBatchPolling: (taskId: string) => void;
-  showBrowserNotification: ShowBrowserNotification;
+  showBrowserNotification: ChapterBatchBrowserNotifier;
 }): Promise<void> {
   const styleId = values.styleId || selectedStyleId;
   const resolvedTargetWordCount = values.targetWordCount || targetWordCount;
@@ -133,8 +126,7 @@ export async function startBatchGenerationWorkflow({
     const result = await chapterBatchTaskApi.createBatchGenerateTask(projectId, requestBody);
 
     setBatchTaskId(result.batch_id);
-    rememberTaskMeta(result.batch_id, taskMeta);
-    persistTaskMeta(result.batch_id, taskMeta);
+    registerTaskMeta(result.batch_id, taskMeta);
     setBatchProgress(createInitialBatchProgressState({
       startChapterNumber: values.startChapterNumber,
       total: result.chapters_to_generate.length,

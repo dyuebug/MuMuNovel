@@ -11,10 +11,11 @@ use super::{
     persist_batch_generation_runtime_plan,
     resolve_batch_generation_quality_gate_terminal_semantics,
     upsert_batch_generation_runtime_snapshot, BatchGenerationAttemptInputPlan,
-    BatchGenerationExecutionInput, BatchGenerationFailureKind, BatchGenerationFollowUpAnalysisPlan,
-    BatchGenerationGenericFailureRoutingPlan, BatchGenerationPersistedRuntimeContext,
-    BatchGenerationQualityGateRoutingPlan, BatchGenerationRuntimePersistencePlan,
-    BatchGenerationRuntimeSession,
+    BatchGenerationExecutionInput, BatchGenerationFailedChapterContext, BatchGenerationFailureKind,
+    BatchGenerationFollowUpAnalysisPlan, BatchGenerationGenericFailureRoutingPlan,
+    BatchGenerationPersistedRuntimeContext, BatchGenerationQualityGateRoutingPlan,
+    BatchGenerationRuntimePersistencePlan, BatchGenerationRuntimeSession,
+    BatchGenerationStepFailureContext,
 };
 
 pub(crate) fn build_batch_generation_runtime_driver_owner_contract() -> Value {
@@ -207,28 +208,32 @@ impl PreparedBatchGenerationStepExecution {
             Ok(Some(chapter_model)) => chapter_model,
             Ok(None) => {
                 return Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                    chapter_id,
-                    None,
-                    None,
-                    progress,
-                    task_model.current_retry_count,
+                    BatchGenerationStepFailureContext::new(
+                        chapter_id,
+                        None,
+                        None,
+                        progress,
+                        task_model.current_retry_count,
+                        &format!("章节 {} 不存在", chapter_id),
+                    ),
                     task_model.max_retries.max(0),
                     BatchGenerationFailureKind::MissingChapter,
-                    &format!("章节 {} 不存在", chapter_id),
                 )
                 .persist_and_resolve(db, task_id)
                 .await);
             }
             Err(error) => {
                 return Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                    chapter_id,
-                    None,
-                    None,
-                    progress,
-                    task_model.current_retry_count,
+                    BatchGenerationStepFailureContext::new(
+                        chapter_id,
+                        None,
+                        None,
+                        progress,
+                        task_model.current_retry_count,
+                        &format!("加载章节失败: {}", error),
+                    ),
                     task_model.max_retries.max(0),
                     BatchGenerationFailureKind::LoadChapterError,
-                    &format!("加载章节失败: {}", error),
                 )
                 .persist_and_resolve(db, task_id)
                 .await);
@@ -236,14 +241,16 @@ impl PreparedBatchGenerationStepExecution {
         };
         if chapter_model.project_id != task_model.project_id {
             return Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                chapter_id,
-                None,
-                None,
-                progress,
-                task_model.current_retry_count,
+                BatchGenerationStepFailureContext::new(
+                    chapter_id,
+                    None,
+                    None,
+                    progress,
+                    task_model.current_retry_count,
+                    &format!("章节 {} 项目不匹配", chapter_id),
+                ),
                 task_model.max_retries.max(0),
                 BatchGenerationFailureKind::GenerationError,
-                &format!("章节 {} 项目不匹配", chapter_id),
             )
             .persist_and_resolve(db, task_id)
             .await);
@@ -815,14 +822,12 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             .and_then(|item| item.workflow_runtime_state.as_ref());
         let workflow_runtime_state =
             current_quality_runtime_state.or(persisted_workflow_runtime_state);
-        let Some(terminal_semantics) = resolve_batch_generation_quality_gate_terminal_semantics(
+        let terminal_semantics = resolve_batch_generation_quality_gate_terminal_semantics(
             snapshot.as_ref(),
             workflow_runtime_state,
             current_retry_count,
             max_retries,
-        ) else {
-            return None;
-        };
+        )?;
 
         let routing_plan = BatchGenerationQualityGateRoutingPlan::from_terminal_semantics(
             &self.chapter_model,
@@ -888,13 +893,14 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             db,
             task_id,
             BatchGenerationRuntimePersistencePlan::failed(
-                Some(&self.chapter_model.id),
-                Some(self.chapter_model.chapter_number),
-                Some(&self.chapter_model.title),
-                self.progress.completed,
-                self.progress.total_chapters,
+                BatchGenerationFailedChapterContext::new(
+                    Some(&self.chapter_model.id),
+                    Some(self.chapter_model.chapter_number),
+                    Some(&self.chapter_model.title),
+                    self.progress.clone(),
+                    3,
+                ),
                 BatchGenerationFailureKind::GenerationError,
-                3,
                 format!("章节分析失败，已重试3次: {}", analysis_error),
                 format!(
                     "第{}章分析失败，已重试3次: {}",

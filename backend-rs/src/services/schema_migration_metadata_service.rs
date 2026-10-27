@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
-pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "20260807_autopilot_retry_backoff";
+pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "20260810_project_current_words_backfill";
 const MIGRATION_RUNTIME_OWNER: &str = "rust_db_migrator_migration_executor";
 const RUST_METADATA_OWNER: &str = "schema_migration_metadata_service";
 const MIGRATION_LOCK_NAME: &str = "mumuainovel:alembic";
@@ -21,7 +21,7 @@ const DEFAULT_MIGRATION_LOCK_POLL_INTERVAL_SECONDS: f64 = 1.0;
 const RUST_MIGRATION_TAIL_HARDENING_REPLAY_ENABLED_ENV: &str =
     "RUST_MIGRATION_TAIL_HARDENING_REPLAY_ENABLED";
 const RUST_EXECUTABLE_MIGRATION_COVERAGE: &str =
-    "initial_schema_seed_data_settings_system_prompt_foreshadows_prompt_workshop_character_state_settings_api_compat_writing_style_project_defaults_batch_runtime_tail_hardening_password_hash_phc_text_autopilot_invocation_audit_durable_novel_autopilot_plot_analysis_content_digest_autopilot_user_id_capacity_and_provider_retry_backoff";
+    "initial_schema_seed_data_settings_system_prompt_foreshadows_prompt_workshop_character_state_settings_api_compat_writing_style_project_defaults_batch_runtime_tail_hardening_password_hash_phc_text_autopilot_invocation_audit_durable_novel_autopilot_plot_analysis_content_digest_autopilot_user_id_capacity_and_provider_retry_backoff_and_human_decision_audit_and_project_current_words_backfill";
 const INITIAL_SCHEMA_SQL: &str = include_str!("schema_migration_initial_schema.sql");
 const ALEMBIC_VERSION_NUM_LENGTH: i32 = 64;
 const PASSWORD_HASH_STORAGE_METADATA_QUERY: &str =
@@ -166,9 +166,19 @@ const POSTGRES_REVISION_CATALOG: &[MigrationRevisionCatalogEntry] = &[
         filename: "20260720_0900_autopilot_audit_actor_user_id_capacity.py",
     },
     MigrationRevisionCatalogEntry {
-        revision: POSTGRES_ALEMBIC_HEAD,
+        revision: "20260807_autopilot_retry_backoff",
         down_revision: Some("20260720_audit_actor_id_capacity"),
         filename: "20260807_1200_novel_autopilot_retry_backoff.py",
+    },
+    MigrationRevisionCatalogEntry {
+        revision: "20260807_autopilot_human_decisions",
+        down_revision: Some("20260807_autopilot_retry_backoff"),
+        filename: "20260807_1300_novel_autopilot_human_decision_audit.py",
+    },
+    MigrationRevisionCatalogEntry {
+        revision: POSTGRES_ALEMBIC_HEAD,
+        down_revision: Some("20260807_autopilot_human_decisions"),
+        filename: "20260810_1200_project_current_words_backfill.py",
     },
 ];
 
@@ -1596,6 +1606,68 @@ const AUTOPILOT_RETRY_BACKOFF_DOWNGRADE_STEPS: &[RustMigrationSqlStep] = &[
     },
 ];
 
+const AUTOPILOT_HUMAN_DECISIONS_UPGRADE_STEPS: &[RustMigrationSqlStep] = &[
+    RustMigrationSqlStep {
+        sql: r#"CREATE TABLE novel_autopilot_human_decisions (
+    id VARCHAR(36) NOT NULL,
+    run_id VARCHAR(36) NOT NULL,
+    actor_user_id VARCHAR(100) NOT NULL,
+    source_step_id VARCHAR(36),
+    decision VARCHAR(32) NOT NULL,
+    guidance_digest VARCHAR(128),
+    run_version_before BIGINT NOT NULL,
+    run_version_after BIGINT NOT NULL,
+    run_epoch_before BIGINT NOT NULL,
+    run_epoch_after BIGINT NOT NULL,
+    created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    CONSTRAINT pk_novel_autopilot_human_decisions PRIMARY KEY (id),
+    CONSTRAINT fk_novel_autopilot_human_decisions_run_id
+        FOREIGN KEY (run_id) REFERENCES novel_autopilot_runs (id) ON DELETE CASCADE,
+    CONSTRAINT fk_novel_autopilot_human_decisions_source_step_id
+        FOREIGN KEY (source_step_id) REFERENCES novel_autopilot_step_runs (id) ON DELETE SET NULL
+)"#,
+        statement_kind: "ddl_create_table",
+    },
+    RustMigrationSqlStep {
+        sql: "CREATE INDEX ix_novel_autopilot_human_decisions_run_created_at_id ON novel_autopilot_human_decisions (run_id, created_at, id)",
+        statement_kind: "ddl_create_index",
+    },
+];
+
+const AUTOPILOT_HUMAN_DECISIONS_DOWNGRADE_STEPS: &[RustMigrationSqlStep] = &[
+    RustMigrationSqlStep {
+        sql: "DROP INDEX ix_novel_autopilot_human_decisions_run_created_at_id",
+        statement_kind: "ddl_drop_index",
+    },
+    RustMigrationSqlStep {
+        sql: "DROP TABLE novel_autopilot_human_decisions",
+        statement_kind: "ddl_drop_table",
+    },
+];
+
+const PROJECT_CURRENT_WORDS_BACKFILL_UPGRADE_STEPS: &[RustMigrationSqlStep] =
+    &[RustMigrationSqlStep {
+        sql: r#"UPDATE projects AS p
+SET current_words = totals.current_words,
+    updated_at = CURRENT_TIMESTAMP
+FROM (
+    SELECT project_rows.id AS project_id,
+           LEAST(
+               COALESCE(SUM(GREATEST(chapter_rows.word_count, 0)), 0),
+               2147483647
+           )::INTEGER AS current_words
+    FROM projects AS project_rows
+    LEFT JOIN chapters AS chapter_rows
+        ON chapter_rows.project_id = project_rows.id
+    GROUP BY project_rows.id
+) AS totals
+WHERE p.id = totals.project_id
+  AND p.current_words IS DISTINCT FROM totals.current_words"#,
+        statement_kind: "data_backfill",
+    }];
+
+const PROJECT_CURRENT_WORDS_BACKFILL_DOWNGRADE_STEPS: &[RustMigrationSqlStep] = &[];
+
 const RUST_EXECUTABLE_POSTGRES_REVISIONS: &[RustMigrationExecutableRevision] = &[
     RustMigrationExecutableRevision {
         revision: "ee0a189f1532",
@@ -1773,11 +1845,25 @@ const RUST_EXECUTABLE_POSTGRES_REVISIONS: &[RustMigrationExecutableRevision] = &
         downgrade_steps: AUTOPILOT_AUDIT_ACTOR_ID_CAPACITY_DOWNGRADE_STEPS,
     },
     RustMigrationExecutableRevision {
-        revision: POSTGRES_ALEMBIC_HEAD,
+        revision: "20260807_autopilot_retry_backoff",
         filename: "20260807_1200_novel_autopilot_retry_backoff.py",
         execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
         upgrade_steps: AUTOPILOT_RETRY_BACKOFF_UPGRADE_STEPS,
         downgrade_steps: AUTOPILOT_RETRY_BACKOFF_DOWNGRADE_STEPS,
+    },
+    RustMigrationExecutableRevision {
+        revision: "20260807_autopilot_human_decisions",
+        filename: "20260807_1300_novel_autopilot_human_decision_audit.py",
+        execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
+        upgrade_steps: AUTOPILOT_HUMAN_DECISIONS_UPGRADE_STEPS,
+        downgrade_steps: AUTOPILOT_HUMAN_DECISIONS_DOWNGRADE_STEPS,
+    },
+    RustMigrationExecutableRevision {
+        revision: POSTGRES_ALEMBIC_HEAD,
+        filename: "20260810_1200_project_current_words_backfill.py",
+        execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
+        upgrade_steps: PROJECT_CURRENT_WORDS_BACKFILL_UPGRADE_STEPS,
+        downgrade_steps: PROJECT_CURRENT_WORDS_BACKFILL_DOWNGRADE_STEPS,
     },
 ];
 
@@ -2157,7 +2243,7 @@ impl RustMigrationReplayPlan {
                         let rust_executable_pending_revisions = pending_revisions
                             .iter()
                             .copied()
-                            .filter(|revision| rust_executable_revision(*revision).is_some())
+                            .filter(|revision| rust_executable_revision(revision).is_some())
                             .collect::<Vec<_>>();
                         let pending_revisions_all_have_rust_steps =
                             rust_executable_pending_revisions.len() == pending_revisions.len();
@@ -2227,7 +2313,7 @@ impl RustMigrationReplayPlan {
                 let rust_executable_pending_revisions = pending_revisions
                     .iter()
                     .copied()
-                    .filter(|revision| rust_executable_revision(*revision).is_some())
+                    .filter(|revision| rust_executable_revision(revision).is_some())
                     .collect::<Vec<_>>();
                 let pending_revisions_all_have_rust_steps =
                     rust_executable_pending_revisions.len() == pending_revisions.len();
@@ -2987,9 +3073,7 @@ fn append_rollback_diagnostic(blocker: String, rollback_error: Option<DbErr>) ->
 }
 
 fn plan_requires_initial_schema_bootstrap(plan: &RustMigrationReplayPlan) -> bool {
-    plan.pending_revisions
-        .iter()
-        .any(|revision| *revision == "ee0a189f1532")
+    plan.pending_revisions.contains(&"ee0a189f1532")
 }
 
 async fn execute_raw_sql_step<C>(db: &C, sql: &str) -> Result<(), DbErr>
@@ -3029,9 +3113,7 @@ fn split_sql_script_statements(sql: &str) -> Vec<&str> {
 fn normalize_sql_script_statement(statement: &str) -> Option<&str> {
     let mut normalized = statement.trim();
     while let Some(stripped) = normalized.strip_prefix("--") {
-        let Some((_, rest)) = stripped.split_once('\n') else {
-            return None;
-        };
+        let (_, rest) = stripped.split_once('\n')?;
         normalized = rest.trim_start();
     }
     if normalized.is_empty() {
@@ -3598,7 +3680,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.upgrade_steps.len())
                 .sum::<usize>(),
-            133
+            136
         );
         assert!(executable
             .iter()
@@ -3763,11 +3845,10 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_retry_backoff_revision_is_the_catalog_head() {
-        let revision = rust_executable_revision(POSTGRES_ALEMBIC_HEAD)
+    fn autopilot_retry_backoff_revision_remains_executable() {
+        let revision = rust_executable_revision("20260807_autopilot_retry_backoff")
             .expect("autopilot retry backoff revision should be executable");
 
-        assert_eq!(POSTGRES_ALEMBIC_HEAD, "20260807_autopilot_retry_backoff");
         assert_eq!(
             revision.filename,
             "20260807_1200_novel_autopilot_retry_backoff.py"
@@ -3789,7 +3870,58 @@ mod tests {
     }
 
     #[test]
-    fn fresh_autopilot_schema_chain_creates_run_before_retry_backoff_column() {
+    fn autopilot_human_decisions_revision_remains_executable() {
+        let revision = rust_executable_revision("20260807_autopilot_human_decisions")
+            .expect("autopilot human decisions revision should be executable");
+
+        assert_eq!(
+            revision.filename,
+            "20260807_1300_novel_autopilot_human_decision_audit.py"
+        );
+        assert_eq!(revision.upgrade_steps.len(), 2);
+        let create_table = revision.upgrade_steps[0].sql;
+        assert!(create_table.contains("CREATE TABLE novel_autopilot_human_decisions"));
+        assert!(create_table.contains("REFERENCES novel_autopilot_runs (id) ON DELETE CASCADE"));
+        assert!(
+            create_table.contains("REFERENCES novel_autopilot_step_runs (id) ON DELETE SET NULL")
+        );
+        assert!(revision.upgrade_steps[1]
+            .sql
+            .contains("ix_novel_autopilot_human_decisions_run_created_at_id"));
+        assert_eq!(revision.downgrade_steps.len(), 2);
+        assert!(revision.downgrade_steps[0]
+            .sql
+            .contains("DROP INDEX ix_novel_autopilot_human_decisions_run_created_at_id"));
+        assert!(revision.downgrade_steps[1]
+            .sql
+            .contains("DROP TABLE novel_autopilot_human_decisions"));
+    }
+
+    #[test]
+    fn project_current_words_backfill_revision_is_the_catalog_head() {
+        let revision = rust_executable_revision(POSTGRES_ALEMBIC_HEAD)
+            .expect("project current words backfill revision should be executable");
+
+        assert_eq!(
+            POSTGRES_ALEMBIC_HEAD,
+            "20260810_project_current_words_backfill"
+        );
+        assert_eq!(
+            revision.filename,
+            "20260810_1200_project_current_words_backfill.py"
+        );
+        assert_eq!(revision.upgrade_steps.len(), 1);
+        let sql = revision.upgrade_steps[0].sql;
+        assert!(sql.contains("UPDATE projects AS p"));
+        assert!(sql.contains("LEFT JOIN chapters AS chapter_rows"));
+        assert!(sql.contains("SUM(GREATEST(chapter_rows.word_count, 0))"));
+        assert!(sql.contains("2147483647"));
+        assert!(sql.contains("p.current_words IS DISTINCT FROM totals.current_words"));
+        assert!(revision.downgrade_steps.is_empty());
+    }
+
+    #[test]
+    fn fresh_autopilot_schema_chain_orders_retry_human_decisions_and_word_backfill() {
         let revisions = rust_executable_postgres_revisions();
         let durable_index = revisions
             .iter()
@@ -3797,10 +3929,20 @@ mod tests {
             .expect("durable novel autopilot revision should be executable");
         let retry_backoff_index = revisions
             .iter()
-            .position(|entry| entry.revision == POSTGRES_ALEMBIC_HEAD)
+            .position(|entry| entry.revision == "20260807_autopilot_retry_backoff")
             .expect("autopilot retry backoff revision should be executable");
+        let human_decisions_index = revisions
+            .iter()
+            .position(|entry| entry.revision == "20260807_autopilot_human_decisions")
+            .expect("autopilot human decisions revision should be executable");
+        let word_backfill_index = revisions
+            .iter()
+            .position(|entry| entry.revision == POSTGRES_ALEMBIC_HEAD)
+            .expect("project current words backfill revision should be executable");
 
         assert!(durable_index < retry_backoff_index);
+        assert!(retry_backoff_index < human_decisions_index);
+        assert!(human_decisions_index < word_backfill_index);
         assert!(revisions[durable_index].upgrade_steps[0]
             .sql
             .contains("CREATE TABLE novel_autopilot_runs"));
@@ -3810,6 +3952,12 @@ mod tests {
         assert!(revisions[retry_backoff_index].upgrade_steps[1]
             .sql
             .contains("ix_novel_autopilot_runs_status_next_attempt_at"));
+        assert!(revisions[human_decisions_index].upgrade_steps[0]
+            .sql
+            .contains("CREATE TABLE novel_autopilot_human_decisions"));
+        assert!(revisions[word_backfill_index].upgrade_steps[0]
+            .sql
+            .contains("SUM(GREATEST(chapter_rows.word_count, 0))"));
         assert!(!INITIAL_SCHEMA_SQL.contains("novel_autopilot_runs"));
     }
 
@@ -4079,6 +4227,8 @@ mod tests {
                 "20260719_analysis_content_digest",
                 "20260719_autopilot_user_id_capacity",
                 "20260720_audit_actor_id_capacity",
+                "20260807_autopilot_retry_backoff",
+                "20260807_autopilot_human_decisions",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
@@ -4111,11 +4261,13 @@ mod tests {
                 "20260719_analysis_content_digest",
                 "20260719_autopilot_user_id_capacity",
                 "20260720_audit_actor_id_capacity",
+                "20260807_autopilot_retry_backoff",
+                "20260807_autopilot_human_decisions",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
         assert!(plan.pending_revisions_all_have_rust_steps);
-        assert_eq!(plan.rust_executable_pending_sql_step_count, 133);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 136);
         assert!(plan.ddl_replay_ready);
         assert!(plan.can_replace_python_migrator);
     }
@@ -4139,6 +4291,8 @@ mod tests {
                 "20260719_analysis_content_digest",
                 "20260719_autopilot_user_id_capacity",
                 "20260720_audit_actor_id_capacity",
+                "20260807_autopilot_retry_backoff",
+                "20260807_autopilot_human_decisions",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
@@ -4151,10 +4305,12 @@ mod tests {
                 "20260719_analysis_content_digest",
                 "20260719_autopilot_user_id_capacity",
                 "20260720_audit_actor_id_capacity",
+                "20260807_autopilot_retry_backoff",
+                "20260807_autopilot_human_decisions",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
-        assert_eq!(plan.rust_executable_pending_sql_step_count, 15);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 18);
         assert!(plan.pending_revisions_all_have_rust_steps);
         assert!(plan.ddl_replay_ready);
     }
@@ -4524,7 +4680,7 @@ mod tests {
         );
         assert_eq!(report.smoke.status, "blocked_by_preflight");
         assert_eq!(report.smoke.live_head, None);
-        assert_eq!(report.smoke.ddl_executed, false);
+        assert!(!report.smoke.ddl_executed);
     }
 
     async fn setup_live_head_db() -> sea_orm::DatabaseConnection {

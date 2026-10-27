@@ -1,7 +1,8 @@
 use chrono::NaiveDate;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Schema, Set, Statement,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection,
+    DbBackend, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Schema, Set,
+    Statement,
 };
 
 use crate::models::{chapter, novel_autopilot_run, novel_autopilot_step_run, outline, project};
@@ -274,6 +275,41 @@ async fn outline_expansion_commit_rejects_stale_epoch_and_task_without_writes() 
     .await
     .expect_err("different task must reject outline expansion");
     assert_eq!(stale_task, NovelAutopilotRepositoryError::InvalidTransition);
+    assert_no_chapters(&db).await;
+}
+
+#[tokio::test]
+async fn outline_expansion_commit_rejects_a_different_step_type_before_writing() {
+    let db = setup_repository_db().await;
+    insert_project_and_outline(&db).await;
+    let claimed = claim_outline_expansion_step(&db).await;
+    let expected = load_snapshot(&db).await;
+
+    novel_autopilot_step_run::Entity::update_many()
+        .col_expr(
+            novel_autopilot_step_run::Column::StepType,
+            Expr::value(NovelAutopilotStepType::WorldBuilding.as_str()),
+        )
+        .filter(novel_autopilot_step_run::Column::Id.eq(&claimed.step.id))
+        .exec(&db)
+        .await
+        .expect("change step type for outline expansion fence test");
+
+    let error = NovelAutopilotRepository::commit_outline_expansion_step(
+        &db,
+        &claimed.step.id,
+        USER_ID,
+        claimed.run.version,
+        claimed.run.epoch,
+        STEP_KEY,
+        Some(TASK_ID),
+        &expected,
+        expansion_commit(),
+    )
+    .await
+    .expect_err("a different step type must reject the outline expansion commit");
+
+    assert_eq!(error, NovelAutopilotRepositoryError::InvalidTransition);
     assert_no_chapters(&db).await;
 }
 

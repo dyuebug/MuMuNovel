@@ -22,7 +22,6 @@ from tests.test_support.story_continuity_ledger_test_support import (
     build_story_generation_packet_with_project_continuity,
 )
 
-pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture

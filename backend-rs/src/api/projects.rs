@@ -42,7 +42,9 @@ use crate::services::novel_workflow_service::{
 use crate::services::project_export_service::{
     build_project_export_artifact, ProjectExportServiceError, PROJECT_EXPORT_FORMAT_TXT,
 };
-use crate::services::project_service::{ProjectAccessQueryError, ProjectService};
+use crate::services::project_service::{
+    ProjectAccessQueryError, ProjectCreateAttributes, ProjectService, ProjectUpdateAttributes,
+};
 use crate::services::runtime_metrics_service::{
     RuntimeMetricsAutopilotAuditSummaryV1, RuntimeMetricsQualitySummaryV1,
     RuntimeMetricsResponseV1, RuntimeMetricsTaskSummaryV1, RuntimeMetricsWorkflowSummaryV1,
@@ -554,7 +556,6 @@ struct CreativeArchiveChapterMetadataV1 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadProjectExportContextError {
     Context(ProjectQueryContextError),
-    ProjectHasNoChapters,
 }
 
 async fn load_project_export_context(
@@ -719,31 +720,6 @@ async fn load_project_export_context(
         project_default_style,
         project_default_style_style,
     })
-}
-
-async fn load_project_export_context_with_non_empty_chapters(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-) -> Result<ProjectExportContext, LoadProjectExportContextError> {
-    let context = load_project_export_context(
-        db,
-        project_id,
-        user_id,
-        &ProjectExportOptions {
-            include_generation_history: false,
-            include_writing_styles: false,
-            include_careers: false,
-            include_memories: false,
-            include_plot_analysis: false,
-        },
-    )
-    .await?;
-    if context.chapters.is_empty() {
-        return Err(LoadProjectExportContextError::ProjectHasNoChapters);
-    }
-
-    Ok(context)
 }
 
 fn map_project_export_internal_error(error: sea_orm::DbErr) -> LoadProjectExportContextError {
@@ -1274,40 +1250,6 @@ fn parse_json_text(raw: Option<&str>) -> Option<Value> {
     serde_json::from_str(raw).ok()
 }
 
-fn build_project_export_txt_content(
-    project: &crate::models::project::Model,
-    chapters: &[crate::models::chapter::Model],
-) -> String {
-    let mut text = String::new();
-    text.push_str(&format!("项目：{}\n", project.title));
-    if let Some(ref desc) = project.description {
-        if !desc.is_empty() {
-            text.push_str(&format!("简介：{}\n", desc));
-        }
-    }
-    if let Some(ref theme) = project.theme {
-        if !theme.is_empty() {
-            text.push_str(&format!("主题：{}\n", theme));
-        }
-    }
-    if let Some(ref genre) = project.genre {
-        if !genre.is_empty() {
-            text.push_str(&format!("类型：{}\n", genre));
-        }
-    }
-    text.push_str("\n\n");
-
-    for ch in chapters {
-        text.push_str(&format!("第 {} 章：{}\n\n", ch.chapter_number, ch.title));
-        if let Some(ref content) = ch.content {
-            text.push_str(content);
-        }
-        text.push_str("\n\n---\n\n");
-    }
-
-    text
-}
-
 fn build_safe_project_export_json_filename(title: &str) -> String {
     let safe_title: String = title
         .chars()
@@ -1320,20 +1262,6 @@ fn build_safe_project_export_json_filename(title: &str) -> String {
         })
         .collect();
     format!("project_{}.json", safe_title.trim().replace(' ', "_"))
-}
-
-fn build_safe_project_export_txt_filename(title: &str) -> String {
-    let safe_title: String = title
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("{}.txt", safe_title)
 }
 
 #[derive(Deserialize)]
@@ -1361,6 +1289,37 @@ struct CreateRequest {
     default_quality_preset: Option<QualityPresetPreference>,
     #[serde(default, deserialize_with = "deserialize_optional_quality_notes")]
     default_quality_notes: Option<String>,
+}
+
+impl CreateRequest {
+    fn attributes(&self) -> ProjectCreateAttributes<'_> {
+        ProjectCreateAttributes {
+            title: &self.title,
+            description: self.description.as_deref(),
+            theme: self.theme.as_deref(),
+            genre: self.genre.as_deref(),
+            outline_mode: self.outline_mode.as_ref().map(ProjectOutlineMode::as_str),
+            target_words: self.target_words,
+            default_creative_mode: self
+                .default_creative_mode
+                .as_ref()
+                .map(CreativeModePreference::as_str),
+            default_story_focus: self
+                .default_story_focus
+                .as_ref()
+                .map(StoryFocusPreference::as_str),
+            default_plot_stage: self
+                .default_plot_stage
+                .as_ref()
+                .map(PlotStagePreference::as_str),
+            default_story_creation_brief: self.default_story_creation_brief.as_deref(),
+            default_quality_preset: self
+                .default_quality_preset
+                .as_ref()
+                .map(QualityPresetPreference::as_str),
+            default_quality_notes: self.default_quality_notes.as_deref(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1396,6 +1355,46 @@ struct UpdateRequest {
     default_quality_preset: Option<QualityPresetPreference>,
     #[serde(default, deserialize_with = "deserialize_optional_quality_notes")]
     default_quality_notes: Option<String>,
+}
+
+impl UpdateRequest {
+    fn attributes(&self) -> ProjectUpdateAttributes<'_> {
+        ProjectUpdateAttributes {
+            title: self.title.as_deref(),
+            description: self.description.as_deref(),
+            theme: self.theme.as_deref(),
+            genre: self.genre.as_deref(),
+            status: self.status.as_deref(),
+            workflow_reason: self.workflow_reason.as_deref(),
+            workflow_related_task_id: self.workflow_related_task_id.as_deref(),
+            target_words: self.target_words,
+            world_time_period: self.world_time_period.as_deref(),
+            world_location: self.world_location.as_deref(),
+            world_atmosphere: self.world_atmosphere.as_deref(),
+            world_rules: self.world_rules.as_deref(),
+            chapter_count: self.chapter_count,
+            narrative_perspective: self.narrative_perspective.as_deref(),
+            character_count: self.character_count,
+            default_creative_mode: self
+                .default_creative_mode
+                .as_ref()
+                .map(CreativeModePreference::as_str),
+            default_story_focus: self
+                .default_story_focus
+                .as_ref()
+                .map(StoryFocusPreference::as_str),
+            default_plot_stage: self
+                .default_plot_stage
+                .as_ref()
+                .map(PlotStagePreference::as_str),
+            default_story_creation_brief: self.default_story_creation_brief.as_deref(),
+            default_quality_preset: self
+                .default_quality_preset
+                .as_ref()
+                .map(QualityPresetPreference::as_str),
+            default_quality_notes: self.default_quality_notes.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1737,10 +1736,6 @@ fn map_creative_archive_context_error(
                 Json(json!({"detail": "Internal server error"})),
             )
         }
-        LoadProjectExportContextError::ProjectHasNoChapters => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"detail": "Project has no chapters"})),
-        ),
     }
 }
 
@@ -1792,13 +1787,8 @@ fn map_project_export_service_error(error: ProjectExportServiceError) -> (Status
 fn map_project_export_context_error(
     error: LoadProjectExportContextError,
 ) -> (StatusCode, Json<Value>) {
-    match error {
-        LoadProjectExportContextError::Context(error) => map_project_query_context_error(error),
-        LoadProjectExportContextError::ProjectHasNoChapters => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"detail": "Project has no chapters"})),
-        ),
-    }
+    let LoadProjectExportContextError::Context(error) = error;
+    map_project_query_context_error(error)
 }
 
 fn map_project_query_context_error(
@@ -1944,32 +1934,7 @@ async fn create_project(
     Extension(claims): Extension<Claims>,
     Json(body): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    match ProjectService::create(
-        &db,
-        &claims.sub,
-        &body.title,
-        body.description.as_deref(),
-        body.theme.as_deref(),
-        body.genre.as_deref(),
-        body.outline_mode.as_ref().map(ProjectOutlineMode::as_str),
-        body.target_words,
-        body.default_creative_mode
-            .as_ref()
-            .map(CreativeModePreference::as_str),
-        body.default_story_focus
-            .as_ref()
-            .map(StoryFocusPreference::as_str),
-        body.default_plot_stage
-            .as_ref()
-            .map(PlotStagePreference::as_str),
-        body.default_story_creation_brief.as_deref(),
-        body.default_quality_preset
-            .as_ref()
-            .map(QualityPresetPreference::as_str),
-        body.default_quality_notes.as_deref(),
-    )
-    .await
-    {
+    match ProjectService::create(&db, &claims.sub, body.attributes()).await {
         Ok(project) => Ok((StatusCode::CREATED, Json(json!(project)))),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2049,42 +2014,7 @@ async fn update_project(
     Path(project_id): Path<String>,
     Json(body): Json<UpdateRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match ProjectService::update(
-        &db,
-        &project_id,
-        &claims.sub,
-        body.title.as_deref(),
-        body.description.as_deref(),
-        body.theme.as_deref(),
-        body.genre.as_deref(),
-        body.status.as_deref(),
-        body.workflow_reason.as_deref(),
-        body.workflow_related_task_id.as_deref(),
-        body.target_words,
-        body.world_time_period.as_deref(),
-        body.world_location.as_deref(),
-        body.world_atmosphere.as_deref(),
-        body.world_rules.as_deref(),
-        body.chapter_count,
-        body.narrative_perspective.as_deref(),
-        body.character_count,
-        body.default_creative_mode
-            .as_ref()
-            .map(CreativeModePreference::as_str),
-        body.default_story_focus
-            .as_ref()
-            .map(StoryFocusPreference::as_str),
-        body.default_plot_stage
-            .as_ref()
-            .map(PlotStagePreference::as_str),
-        body.default_story_creation_brief.as_deref(),
-        body.default_quality_preset
-            .as_ref()
-            .map(QualityPresetPreference::as_str),
-        body.default_quality_notes.as_deref(),
-    )
-    .await
-    {
+    match ProjectService::update(&db, &project_id, &claims.sub, body.attributes()).await {
         Ok(Some(project)) => Ok(Json(json!(project))),
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
@@ -2383,17 +2313,17 @@ pub fn routes() -> Router {
 mod tests {
     use super::{
         build_project_creative_archive_payload, build_project_export_data_payload,
-        build_project_export_txt_content, build_project_list_payload,
-        build_projects_route_owner_contract, build_safe_project_export_json_filename,
-        build_safe_project_export_txt_filename, map_creative_archive_context_error,
+        build_project_list_payload, build_projects_route_owner_contract,
+        build_safe_project_export_json_filename, map_creative_archive_context_error,
         map_import_project_write_workflow_error, map_novel_workflow_error,
         map_project_consistency_write_workflow_error, map_project_export_context_error,
-        map_runtime_metrics_access_error, map_validate_project_import_payload_error,
-        validate_project_import_filename, CreateRequest, CreativeModePreference, ExportOptions,
-        ListQuery, LoadProjectConsistencyContextError, LoadProjectExportContextError,
-        NovelWorkflowTransitionRequest, PlotStagePreference, ProjectConsistencyWriteWorkflowError,
-        ProjectExportContext, ProjectExportOptions, ProjectListQueryRequest,
-        ProjectQueryContextError, QualityPresetPreference, StoryFocusPreference, UpdateRequest,
+        map_project_export_service_error, map_runtime_metrics_access_error,
+        map_validate_project_import_payload_error, validate_project_import_filename, CreateRequest,
+        CreativeModePreference, ExportOptions, ListQuery, LoadProjectConsistencyContextError,
+        LoadProjectExportContextError, NovelWorkflowTransitionRequest, PlotStagePreference,
+        ProjectConsistencyWriteWorkflowError, ProjectExportContext, ProjectExportOptions,
+        ProjectExportServiceError, ProjectListQueryRequest, ProjectQueryContextError,
+        QualityPresetPreference, StoryFocusPreference, UpdateRequest,
         PROJECTS_CHECK_CONSISTENCY_ROUTE, PROJECTS_CREATIVE_ARCHIVE_ROUTE, PROJECTS_DETAIL_ROUTE,
         PROJECTS_EXPORT_DATA_ROUTE, PROJECTS_EXPORT_TXT_ROUTE, PROJECTS_FIX_MEMBER_COUNTS_ROUTE,
         PROJECTS_FIX_ORGANIZATIONS_ROUTE, PROJECTS_IMPORT_ROUTE, PROJECTS_LIST_CREATE_ROUTE,
@@ -2408,7 +2338,9 @@ mod tests {
         NovelWorkflowError, NovelWorkflowPhase, NovelWorkflowStateView,
         NovelWorkflowTransitionReceipt,
     };
-    use crate::services::project_service::ProjectAccessQueryError;
+    use crate::services::project_service::{
+        ProjectAccessQueryError, ProjectCreateAttributes, ProjectUpdateAttributes,
+    };
     use axum::http::StatusCode;
     use chrono::NaiveDateTime;
     use serde_json::json;
@@ -3186,30 +3118,10 @@ mod tests {
     }
 
     #[test]
-    fn build_project_export_txt_content_keeps_existing_text_format() {
-        let project = export_context().project;
-        let chapters = vec![chapter_model()];
-
-        let text = build_project_export_txt_content(&project, &chapters);
-
-        assert!(text.contains("项目：测试 项目/Title"));
-        assert!(text.contains("简介：项目简介"));
-        assert!(text.contains("主题：主题测试"));
-        assert!(text.contains("类型：奇幻"));
-        assert!(text.contains("第 1 章：第一章"));
-        assert!(text.contains("这里是正文"));
-        assert!(text.contains("\n\n---\n\n"));
-    }
-
-    #[test]
-    fn build_safe_project_export_filenames_keep_existing_normalization() {
+    fn build_safe_project_export_json_filename_keeps_existing_normalization() {
         assert_eq!(
             build_safe_project_export_json_filename("测试 项目/Title"),
             "project_______Title.json"
-        );
-        assert_eq!(
-            build_safe_project_export_txt_filename("测试 项目/Title"),
-            "______Title.txt"
         );
     }
 
@@ -3366,6 +3278,23 @@ mod tests {
             Some("balanced")
         );
         assert_eq!(request.default_quality_notes.as_deref(), Some("偏重节奏"));
+        assert_eq!(
+            request.attributes(),
+            ProjectCreateAttributes {
+                title: "项目",
+                description: Some("描述"),
+                theme: Some("主题"),
+                genre: Some("奇幻"),
+                outline_mode: Some("one-to-many"),
+                target_words: Some(100_000),
+                default_creative_mode: Some("balanced"),
+                default_story_focus: Some("advance_plot"),
+                default_plot_stage: Some("development"),
+                default_story_creation_brief: Some("保持主线推进"),
+                default_quality_preset: Some("balanced"),
+                default_quality_notes: Some("偏重节奏"),
+            }
+        );
     }
 
     #[test]
@@ -3561,6 +3490,15 @@ mod tests {
             request.default_quality_notes.as_deref(),
             Some("减少解释性旁白")
         );
+        assert_eq!(
+            request.attributes(),
+            ProjectUpdateAttributes {
+                default_story_focus: Some("relationship_shift"),
+                default_quality_preset: Some("clean_prose"),
+                default_quality_notes: Some("减少解释性旁白"),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -3648,9 +3586,9 @@ mod tests {
     }
 
     #[test]
-    fn export_project_context_no_chapters_keeps_specific_transport_detail() {
+    fn export_project_service_no_chapters_keeps_specific_transport_detail() {
         let response =
-            map_project_export_context_error(LoadProjectExportContextError::ProjectHasNoChapters);
+            map_project_export_service_error(ProjectExportServiceError::ProjectHasNoChapters);
 
         assert_eq!(response.0, StatusCode::NOT_FOUND);
         assert_eq!(

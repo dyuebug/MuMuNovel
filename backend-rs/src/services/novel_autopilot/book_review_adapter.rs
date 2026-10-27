@@ -42,7 +42,7 @@ impl BookReviewAdapterError {
 pub(crate) enum BookReviewAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -104,7 +104,7 @@ pub(crate) async fn execute_book_review_step(
 
     Ok(BookReviewAdapterOutcome::StepCompleted {
         result: summary_result(&committed.run, &summary, "completed", None),
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 
@@ -118,12 +118,7 @@ async fn finish_waiting_human(
 ) -> Result<BookReviewAdapterOutcome, BookReviewAdapterError> {
     let terminal = NovelAutopilotRepository::complete_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         NovelAutopilotStepStatus::Skipped,
         NovelAutopilotStepTerminalPatch {
             result_digest: summary.map(|summary| summary.result_digest.clone()),

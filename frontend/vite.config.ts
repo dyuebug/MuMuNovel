@@ -263,10 +263,11 @@ const bundleReportPlugin = (): PluginOption => ({
 
 export default defineConfig(({ mode }) => {
   const repoEnv = loadEnv(mode, resolve(__dirname, '..'), '')
+  const e2eApiBaseUrl = process.env.E2E_API_BASE_URL?.trim()
   const apiProxyPort = repoEnv.APP_PORT?.trim() || process.env.APP_PORT?.trim() || '8000'
   const apiProxyHost = repoEnv.APP_HOST?.trim() || process.env.APP_HOST?.trim() || 'localhost'
   const apiProxyProtocol = apiProxyHost === '0.0.0.0' ? 'http' : 'http'
-  const apiProxyTarget = `${apiProxyProtocol}://${apiProxyHost === '0.0.0.0' ? '127.0.0.1' : apiProxyHost}:${apiProxyPort}`
+  const apiProxyTarget = e2eApiBaseUrl || `${apiProxyProtocol}://${apiProxyHost === '0.0.0.0' ? '127.0.0.1' : apiProxyHost}:${apiProxyPort}`
 
   return {
   plugins: [react(), bundleReportPlugin()],

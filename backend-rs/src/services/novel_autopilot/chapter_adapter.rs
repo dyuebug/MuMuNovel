@@ -10,8 +10,8 @@ use crate::{
             DEFAULT_CHAPTER_GENERATION_TARGET_WORD_COUNT,
         },
         chapter_generation_service::{
-            generate_chapter_candidate_for_autopilot, ChapterGeneratedDraft,
-            ChapterGenerationError, ChapterGenerationRetryScope,
+            generate_chapter_candidate_for_autopilot, AutopilotChapterGenerationRequest,
+            ChapterGeneratedDraft, ChapterGenerationError, ChapterGenerationRetryScope,
         },
         cooperative_cancellation_service::CooperativeCancellationToken,
         generation_contract_service::GenerationIntentKind,
@@ -52,20 +52,11 @@ pub(crate) enum ChapterAdapterError {
     Repository(NovelAutopilotRepositoryError),
 }
 
-impl ChapterAdapterError {
-    pub(crate) const fn code(&self) -> &'static str {
-        match self {
-            Self::Cancelled => "chapter_generation_cancelled",
-            Self::Repository(error) => error.code(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum ChapterAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -77,6 +68,19 @@ enum ChapterQualityRoute {
     Accept,
     Retry(NovelAutopilotQualityDecision),
     ManualReview,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChapterGenerationFailureFacts<'a> {
+    error_code: &'a str,
+    quality_decision: Option<NovelAutopilotQualityDecision>,
+}
+
+#[derive(Clone, Copy)]
+struct ChapterStepContext<'a> {
+    db: &'a DatabaseConnection,
+    record: &'a TaskRecord,
+    step: &'a AutopilotStepPlan,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -92,12 +96,11 @@ pub(crate) async fn execute_chapter_generate_step(
     cancellation_token: &CooperativeCancellationToken,
 ) -> Result<ChapterAdapterOutcome, ChapterAdapterError> {
     ensure_not_cancelled(cancellation_token)?;
+    let context = ChapterStepContext { db, record, step };
     let Some(chapter_id) = step.chapter_id.as_deref() else {
         return finish_waiting_human(
-            db,
-            record,
+            context,
             claimed,
-            step,
             NovelAutopilotStepStatus::Failed,
             CHAPTER_STEP_FACTS_INVALID,
             None,
@@ -107,10 +110,8 @@ pub(crate) async fn execute_chapter_generate_step(
     };
     let Some(chapter_number) = step.chapter_number else {
         return finish_waiting_human(
-            db,
-            record,
+            context,
             claimed,
-            step,
             NovelAutopilotStepStatus::Failed,
             CHAPTER_STEP_FACTS_INVALID,
             None,
@@ -122,15 +123,13 @@ pub(crate) async fn execute_chapter_generate_step(
     let expected_chapter = ChapterBusinessSnapshot::load(db, &claimed.run.project_id, chapter_id)
         .await
         .map_err(ChapterAdapterError::Repository)?;
-    if expected_chapter.chapter_number != i32::try_from(chapter_number).unwrap_or_default()
+    if !expected_chapter.matches_chapter_reference(chapter_id, chapter_number)
         || claimed.step.chapter_id.as_deref() != Some(chapter_id)
         || claimed.step.chapter_number != Some(expected_chapter.chapter_number)
     {
         return finish_waiting_human(
-            db,
-            record,
+            context,
             claimed,
-            step,
             NovelAutopilotStepStatus::Failed,
             CHAPTER_STEP_FACTS_INVALID,
             None,
@@ -150,10 +149,8 @@ pub(crate) async fn execute_chapter_generate_step(
         Ok(execution_config) => execution_config,
         Err(_) => {
             return finish_generation_failure(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 config,
                 CHAPTER_EXECUTION_CONFIG_FAILED,
             )
@@ -164,21 +161,23 @@ pub(crate) async fn execute_chapter_generate_step(
 
     let generated = match generate_chapter_candidate_for_autopilot(
         db,
-        &record.user_id,
-        chapter_id,
-        DEFAULT_CHAPTER_GENERATION_TARGET_WORD_COUNT,
-        &SingleChapterGenerationCompatOptions::default(),
-        &ChapterGenerationRetryScope {
-            run_id: claimed.run.id.clone(),
-            run_epoch: claimed.run.epoch,
-            current_step_attempt: claimed.step.attempt,
-            step_key: step.step_key.clone(),
-            source_chapter_snapshot_digest: expected_chapter.snapshot_digest(),
+        AutopilotChapterGenerationRequest {
+            user_id: &record.user_id,
+            chapter_id,
+            target_word_count: DEFAULT_CHAPTER_GENERATION_TARGET_WORD_COUNT,
+            compat_options: SingleChapterGenerationCompatOptions::default(),
+            retry_scope: ChapterGenerationRetryScope {
+                run_id: claimed.run.id.clone(),
+                run_epoch: claimed.run.epoch,
+                current_step_attempt: claimed.step.attempt,
+                step_key: step.step_key.clone(),
+                source_chapter_snapshot_digest: expected_chapter.snapshot_digest(),
+            },
+            execution_config,
+            additional_guidance,
+            gateway_config: gateway_config.clone(),
+            cancellation_token: Some(cancellation_token),
         },
-        execution_config,
-        additional_guidance,
-        gateway_config.clone(),
-        Some(cancellation_token),
     )
     .await
     {
@@ -194,8 +193,7 @@ pub(crate) async fn execute_chapter_generate_step(
                 chapter_number,
                 "durable chapter generation failed before business commit"
             );
-            return finish_generation_failure(db, record, claimed, step, config, error.code())
-                .await;
+            return finish_generation_failure(context, claimed, config, error.code()).await;
         }
     };
     ensure_not_cancelled(cancellation_token)?;
@@ -203,23 +201,12 @@ pub(crate) async fn execute_chapter_generate_step(
 
     match route_quality_action(generated.quality_gate_action.as_deref()) {
         ChapterQualityRoute::Accept => {
-            commit_accepted_chapter(
-                db,
-                record,
-                claimed,
-                step,
-                config,
-                expected_chapter,
-                generated,
-            )
-            .await
+            commit_accepted_chapter(context, claimed, config, expected_chapter, generated).await
         }
         ChapterQualityRoute::Retry(decision) => {
             finish_quality_retry(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 config,
                 &expected_chapter,
                 generated,
@@ -229,10 +216,8 @@ pub(crate) async fn execute_chapter_generate_step(
         }
         ChapterQualityRoute::ManualReview => {
             persist_manual_review_candidate(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 &expected_chapter,
                 generated,
                 CHAPTER_QUALITY_MANUAL_REVIEW,
@@ -243,10 +228,8 @@ pub(crate) async fn execute_chapter_generate_step(
 }
 
 async fn persist_manual_review_candidate(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     expected_chapter: &ChapterBusinessSnapshot,
     generated: ChapterGeneratedDraft,
     error_code: &str,
@@ -256,14 +239,14 @@ async fn persist_manual_review_candidate(
     let quality_gate_action = generated.quality_gate_action.clone();
     let quality_gate_message = generated.quality_gate_message.clone();
     let terminal = NovelAutopilotRepository::persist_chapter_manual_review_candidate(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
+        &context.step.step_key,
         NovelAutopilotStepType::ChapterGenerate,
-        Some(&record.task_id),
+        Some(&context.record.task_id),
         expected_chapter,
         NovelAutopilotStepStatus::Skipped,
         error_code,
@@ -294,7 +277,7 @@ async fn persist_manual_review_candidate(
             "reason_code": error_code,
             "step_id": terminal.step.id,
             "candidate_id": terminal.step.id,
-            "step_type": step.step_type,
+            "step_type": context.step.step_type,
             "step_status": terminal.step.status,
             "chapter_id": expected_chapter.chapter_id,
             "chapter_number": expected_chapter.chapter_number,
@@ -308,10 +291,8 @@ async fn persist_manual_review_candidate(
 }
 
 async fn commit_accepted_chapter(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     expected_chapter: ChapterBusinessSnapshot,
     generated: ChapterGeneratedDraft,
@@ -332,13 +313,13 @@ async fn commit_accepted_chapter(
         NovelAutopilotRunStatus::Running
     };
     let committed = match NovelAutopilotRepository::commit_chapter_generate_step(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        &context.step.step_key,
+        Some(&context.record.task_id),
         &expected_chapter,
         target_run_status,
         NovelAutopilotChapterGenerateCommit {
@@ -347,6 +328,7 @@ async fn commit_accepted_chapter(
             status: generated.chapter_status,
             result_digest: generated.content_digest,
             quality_decision: NovelAutopilotQualityDecision::Accept.as_str().to_string(),
+            quality_metrics,
         },
     )
     .await
@@ -354,10 +336,8 @@ async fn commit_accepted_chapter(
         Ok(committed) => committed,
         Err(NovelAutopilotRepositoryError::BusinessDataChanged) => {
             return finish_waiting_human(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 NovelAutopilotStepStatus::Skipped,
                 CHAPTER_BUSINESS_DATA_CHANGED,
                 None,
@@ -377,7 +357,7 @@ async fn commit_accepted_chapter(
         "dispatch_status": if waiting_human { "waiting_human" } else { "step_completed" },
         "reason_code": human_gate_reason,
         "step_id": committed.step.id,
-        "step_type": step.step_type,
+        "step_type": context.step.step_type,
         "step_status": committed.step.status,
         "chapter_id": expected_chapter.chapter_id,
         "chapter_number": expected_chapter.chapter_number,
@@ -392,11 +372,12 @@ async fn commit_accepted_chapter(
     } else {
         Ok(ChapterAdapterOutcome::StepCompleted {
             result,
-            run: committed.run,
+            run: Box::new(committed.run),
         })
     }
 }
 
+#[cfg(test)]
 pub(crate) fn accepted_chapter_target_status(
     config: &NovelAutopilotRunConfig,
     completed_chapters_before_commit: i32,
@@ -432,10 +413,8 @@ fn accepted_chapter_human_gate_reason(
 }
 
 async fn finish_quality_retry(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     expected_chapter: &ChapterBusinessSnapshot,
     generated: ChapterGeneratedDraft,
@@ -454,13 +433,13 @@ async fn finish_quality_retry(
         let word_count = generated.word_count;
         let quality_gate_action = generated.quality_gate_action.clone();
         let terminal = NovelAutopilotRepository::persist_chapter_generate_retry_candidate(
-            db,
+            context.db,
             &claimed.step.id,
-            &record.user_id,
+            &context.record.user_id,
             claimed.run.version,
             claimed.run.epoch,
-            &step.step_key,
-            Some(&record.task_id),
+            &context.step.step_key,
+            Some(&context.record.task_id),
             expected_chapter,
             decision,
             reason_code,
@@ -484,10 +463,10 @@ async fn finish_quality_retry(
                 "dispatch_status": "retry_scheduled",
                 "reason_code": reason_code,
                 "step_id": terminal.step.id,
-                "step_type": step.step_type,
+                "step_type": context.step.step_type,
                 "step_status": terminal.step.status,
-                "chapter_id": step.chapter_id,
-                "chapter_number": step.chapter_number,
+                "chapter_id": context.step.chapter_id,
+                "chapter_number": context.step.chapter_number,
                 "attempt": terminal.step.attempt,
                 "max_step_attempts": config.max_step_attempts,
                 "quality_decision": decision,
@@ -495,15 +474,13 @@ async fn finish_quality_retry(
                 "quality_diagnostics": quality_diagnostics,
                 "result_digest": terminal.step.result_digest,
             }),
-            run: terminal.run,
+            run: Box::new(terminal.run),
         });
     }
 
     persist_manual_review_candidate(
-        db,
-        record,
+        context,
         claimed,
-        step,
         expected_chapter,
         generated,
         CHAPTER_GENERATION_ATTEMPTS_EXHAUSTED,
@@ -512,27 +489,28 @@ async fn finish_quality_retry(
 }
 
 async fn finish_generation_failure(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     reason_code: &str,
 ) -> Result<ChapterAdapterOutcome, ChapterAdapterError> {
+    let failure = chapter_generation_failure_facts(reason_code);
     if attempt_available(&claimed, config) {
         let terminal = NovelAutopilotRepository::complete_step(
-            db,
-            &claimed.step.id,
-            &record.user_id,
-            claimed.run.version,
-            claimed.run.epoch,
-            &step.step_key,
-            Some(&record.task_id),
+            context.db,
+            claimed.execution_fence(
+                &context.record.user_id,
+                &context.step.step_key,
+                Some(&context.record.task_id),
+            ),
             NovelAutopilotStepStatus::Failed,
             NovelAutopilotStepTerminalPatch {
                 result_digest: None,
-                quality_decision: Some(NovelAutopilotQualityDecision::Retry.as_str().to_string()),
-                error_code: Some(reason_code.to_string()),
+                quality_decision: failure
+                    .quality_decision
+                    .as_ref()
+                    .map(|decision| decision.as_str().to_string()),
+                error_code: Some(failure.error_code.to_string()),
             },
         )
         .await
@@ -544,52 +522,53 @@ async fn finish_generation_failure(
                 "run_epoch": terminal.run.epoch,
                 "run_version": terminal.run.version,
                 "dispatch_status": "retry_scheduled",
-                "reason_code": reason_code,
+                "reason_code": failure.error_code,
                 "step_id": terminal.step.id,
-                "step_type": step.step_type,
+                "step_type": context.step.step_type,
                 "step_status": terminal.step.status,
-                "chapter_id": step.chapter_id,
-                "chapter_number": step.chapter_number,
+                "chapter_id": context.step.chapter_id,
+                "chapter_number": context.step.chapter_number,
                 "attempt": terminal.step.attempt,
                 "max_step_attempts": config.max_step_attempts,
-                "quality_decision": NovelAutopilotQualityDecision::Retry,
+                "quality_decision": terminal.step.quality_decision,
             }),
-            run: terminal.run,
+            run: Box::new(terminal.run),
         });
     }
 
     finish_waiting_human(
-        db,
-        record,
+        context,
         claimed,
-        step,
         NovelAutopilotStepStatus::Failed,
-        CHAPTER_GENERATION_ATTEMPTS_EXHAUSTED,
+        failure.error_code,
         None,
-        Some(NovelAutopilotQualityDecision::Retry),
+        failure.quality_decision,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+fn chapter_generation_failure_facts(reason_code: &str) -> ChapterGenerationFailureFacts<'_> {
+    ChapterGenerationFailureFacts {
+        error_code: reason_code,
+        quality_decision: None,
+    }
+}
+
 async fn finish_waiting_human(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     terminal_status: NovelAutopilotStepStatus,
     reason_code: &str,
     result_digest: Option<String>,
     quality_decision: Option<NovelAutopilotQualityDecision>,
 ) -> Result<ChapterAdapterOutcome, ChapterAdapterError> {
     let terminal = NovelAutopilotRepository::complete_step(
-        db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        context.db,
+        claimed.execution_fence(
+            &context.record.user_id,
+            &context.step.step_key,
+            Some(&context.record.task_id),
+        ),
         terminal_status,
         NovelAutopilotStepTerminalPatch {
             result_digest,
@@ -600,9 +579,9 @@ async fn finish_waiting_human(
     .await
     .map_err(ChapterAdapterError::Repository)?;
     let waiting = NovelAutopilotRepository::transition_owned(
-        db,
+        context.db,
         &terminal.run.id,
-        &record.user_id,
+        &context.record.user_id,
         terminal.run.version,
         NovelAutopilotRunStatus::WaitingHuman,
     )
@@ -618,10 +597,10 @@ async fn finish_waiting_human(
             "dispatch_status": "waiting_human",
             "reason_code": reason_code,
             "step_id": terminal.step.id,
-            "step_type": step.step_type,
+            "step_type": context.step.step_type,
             "step_status": terminal.step.status,
-            "chapter_id": step.chapter_id,
-            "chapter_number": step.chapter_number,
+            "chapter_id": context.step.chapter_id,
+            "chapter_number": context.step.chapter_number,
             "quality_decision": terminal.step.quality_decision,
             "result_digest": terminal.step.result_digest,
         }),
@@ -660,7 +639,10 @@ fn ensure_not_cancelled(
 
 #[cfg(test)]
 mod tests {
-    use super::{attempt_available, route_quality_action, ChapterQualityRoute};
+    use super::{
+        attempt_available, chapter_generation_failure_facts, route_quality_action,
+        ChapterAdapterOutcome, ChapterQualityRoute,
+    };
     use crate::{
         models::{novel_autopilot_run, novel_autopilot_step_run},
         services::novel_autopilot::{
@@ -693,12 +675,30 @@ mod tests {
 
     #[test]
     fn retry_budget_uses_one_based_step_attempt() {
-        let mut config = NovelAutopilotRunConfig::default();
-        config.max_step_attempts = 3;
+        let config = NovelAutopilotRunConfig {
+            max_step_attempts: 3,
+            ..Default::default()
+        };
         let claimed = claimed_step(2);
         assert!(attempt_available(&claimed, &config));
         let claimed = claimed_step(3);
         assert!(!attempt_available(&claimed, &config));
+    }
+
+    #[test]
+    fn chapter_adapter_outcome_keeps_large_run_model_off_stack() {
+        assert!(
+            std::mem::size_of::<ChapterAdapterOutcome>()
+                < std::mem::size_of::<novel_autopilot_run::Model>()
+        );
+    }
+
+    #[test]
+    fn generation_failure_preserves_error_without_fabricating_quality_decision() {
+        let facts = chapter_generation_failure_facts("chapter_generation_provider_failed");
+
+        assert_eq!(facts.error_code, "chapter_generation_provider_failed");
+        assert_eq!(facts.quality_decision, None);
     }
 
     fn claimed_step(attempt: i32) -> ClaimedNovelAutopilotStep {

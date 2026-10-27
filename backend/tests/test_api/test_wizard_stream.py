@@ -12,7 +12,6 @@ from tests.test_support import outlines_route_test_adapter as outlines_test_adap
 from tests.test_support import wizard_generation_test_support as wizard_generation_test_support
 
 
-pytestmark = pytest.mark.asyncio
 
 
 class FakeAIService:

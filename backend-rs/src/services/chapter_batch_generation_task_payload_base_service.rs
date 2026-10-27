@@ -30,6 +30,7 @@ pub(crate) use self::task_view_payload_owner::{
     build_batch_generation_task_view_payload_from_task_state,
     build_batch_generation_task_view_payload_owner_contract,
     build_batch_generation_task_view_payload_with_quality_context,
+    BatchGenerationTaskRuntimePayloadContext,
 };
 
 use crate::services::chapter_generation_runtime_service::quality_runtime_context_owner::{
@@ -203,7 +204,8 @@ mod tests {
         task_execution_mode, task_kind, task_type, BatchGenerationCommandProgressSummary,
         BatchGenerationFailedTerminalKind, BatchGenerationQualityStatusContext,
         BatchGenerationTaskKind, BatchGenerationTaskResponsePayloadOptions,
-        BatchGenerationTaskResponseQualityPayload, BatchGenerationTaskViewPayloadVariant,
+        BatchGenerationTaskResponseQualityPayload, BatchGenerationTaskRuntimePayloadContext,
+        BatchGenerationTaskViewPayloadVariant,
     };
     use crate::models::{batch_generation_snapshot, batch_generation_task};
     use crate::services::chapter_generation_execution_contract_service::active_story_repair_payload_from_runtime_state;
@@ -937,12 +939,14 @@ mod tests {
         );
 
         let payload = build_batch_generation_task_runtime_payload(
-            &task.id,
-            task_type(&task),
-            &task.project_id,
-            &task.status,
-            task.current_chapter_id.as_deref(),
-            task.created_at,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                &task.id,
+                task_type(&task),
+                &task.project_id,
+                &task.status,
+                task.current_chapter_id.as_deref(),
+                task.created_at,
+            ),
             checkpoint,
             "6.writing.generating",
             "interactive",
@@ -969,12 +973,14 @@ mod tests {
         );
 
         let payload = build_batch_generation_task_runtime_payload(
-            "task-9",
-            "chapters_batch_generate",
-            "project-9",
-            "pending",
-            Some("chapter-7"),
-            None,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                "task-9",
+                "chapters_batch_generate",
+                "project-9",
+                "pending",
+                Some("chapter-7"),
+                None,
+            ),
             checkpoint,
             "6.writing.pending",
             "interactive",
@@ -992,12 +998,14 @@ mod tests {
     #[test]
     fn should_build_batch_generation_task_response_payload_from_runtime_parts() {
         let payload = build_batch_generation_task_response_payload_from_runtime_parts(
-            "task-9",
-            "chapters_batch_generate",
-            "project-9",
-            "pending",
-            Some("chapter-7"),
-            None,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                "task-9",
+                "chapters_batch_generate",
+                "project-9",
+                "pending",
+                Some("chapter-7"),
+                None,
+            ),
             Some(&json!({
                 "progress": 42,
                 "candidate_gateway": {
@@ -1251,12 +1259,14 @@ mod tests {
         let task = build_task("running");
 
         let payload = build_batch_generation_task_response_payload_from_runtime_parts(
-            &task.id,
-            task_type(&task),
-            &task.project_id,
-            &task.status,
-            task.current_chapter_id.as_deref(),
-            task.created_at,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                &task.id,
+                task_type(&task),
+                &task.project_id,
+                &task.status,
+                task.current_chapter_id.as_deref(),
+                task.created_at,
+            ),
             Some(&json!({"progress": 42})),
             BatchGenerationTaskResponsePayloadOptions {
                 checkpoint_override: Some(("chapter_id".to_string(), json!("chapter-9"))),
@@ -1273,12 +1283,14 @@ mod tests {
     #[test]
     fn should_build_batch_generation_task_response_payload_with_shared_owner_fields() {
         let payload = build_batch_generation_task_response_payload_from_runtime_parts(
-            "task-1",
-            "chapters_batch_generate",
-            "project-1",
-            "pending",
-            Some("chapter-1"),
-            None,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                "task-1",
+                "chapters_batch_generate",
+                "project-1",
+                "pending",
+                Some("chapter-1"),
+                None,
+            ),
             Some(&json!({
                 "phase": "pending",
                 "progress": 0
@@ -1320,12 +1332,14 @@ mod tests {
     #[test]
     fn should_apply_shared_loading_stage_fields_for_response_payload() {
         let mut payload = build_batch_generation_task_response_payload_from_runtime_parts(
-            "task-9",
-            "chapters_batch_generate",
-            "project-9",
-            "pending",
-            Some("chapter-7"),
-            None,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                "task-9",
+                "chapters_batch_generate",
+                "project-9",
+                "pending",
+                Some("chapter-7"),
+                None,
+            ),
             Some(&json!({"progress": 42})),
             BatchGenerationTaskResponsePayloadOptions {
                 checkpoint_override: Some(("chapter_id".to_string(), json!("chapter-8"))),

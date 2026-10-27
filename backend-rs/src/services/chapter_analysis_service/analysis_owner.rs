@@ -1,6 +1,6 @@
 use crate::services::chapter_access_service::LoadAccessibleChapterError;
 use chrono::NaiveDateTime;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -79,12 +79,15 @@ pub(crate) enum AnalysisTaskStage {
 }
 
 impl AnalysisTaskStage {
+    pub(crate) const STATE_CHANGED_ERROR: &'static str = "chapter_analysis_task_state_changed";
+
     fn resolve_mutation_plan(self, error_message: Option<String>) -> AnalysisTaskMutationPlan {
         match self {
             AnalysisTaskStage::Created => AnalysisTaskMutationPlan {
                 status: "pending",
                 progress: 0,
                 error_message: None,
+                allowed_predecessors: &[],
                 created_at: AnalysisTaskTimestampUpdate::Now,
                 started_at: AnalysisTaskTimestampUpdate::Clear,
                 completed_at: AnalysisTaskTimestampUpdate::Clear,
@@ -93,6 +96,7 @@ impl AnalysisTaskStage {
                 status: "running",
                 progress: 10,
                 error_message: None,
+                allowed_predecessors: &["pending"],
                 created_at: AnalysisTaskTimestampUpdate::Keep,
                 started_at: AnalysisTaskTimestampUpdate::Now,
                 completed_at: AnalysisTaskTimestampUpdate::Keep,
@@ -101,6 +105,7 @@ impl AnalysisTaskStage {
                 status: "completed",
                 progress: 100,
                 error_message: None,
+                allowed_predecessors: &["running"],
                 created_at: AnalysisTaskTimestampUpdate::Keep,
                 started_at: AnalysisTaskTimestampUpdate::Keep,
                 completed_at: AnalysisTaskTimestampUpdate::Now,
@@ -110,6 +115,7 @@ impl AnalysisTaskStage {
                     status: "failed",
                     progress: 0,
                     error_message,
+                    allowed_predecessors: &["pending", "running"],
                     created_at: AnalysisTaskTimestampUpdate::Keep,
                     started_at: AnalysisTaskTimestampUpdate::Keep,
                     completed_at: AnalysisTaskTimestampUpdate::Now,
@@ -124,6 +130,7 @@ struct AnalysisTaskMutationPlan {
     status: &'static str,
     progress: i32,
     error_message: Option<String>,
+    allowed_predecessors: &'static [&'static str],
     created_at: AnalysisTaskTimestampUpdate,
     started_at: AnalysisTaskTimestampUpdate,
     completed_at: AnalysisTaskTimestampUpdate,
@@ -154,19 +161,33 @@ impl AnalysisTaskMutationPlan {
         }
     }
 
-    async fn persist_for_task(
+    async fn persist_for_task<C>(
         self,
-        db: &DatabaseConnection,
+        db: &C,
         task_id: &str,
         now: NaiveDateTime,
-    ) -> Result<Option<analysis_task::Model>, sea_orm::DbErr> {
-        let Some(existing) = analysis_task::Entity::find_by_id(task_id).one(db).await? else {
+    ) -> Result<Option<analysis_task::Model>, sea_orm::DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        if self.allowed_predecessors.is_empty() {
             return Ok(None);
-        };
+        }
 
-        let mut active: analysis_task::ActiveModel = existing.into();
+        let allowed_predecessors = self.allowed_predecessors;
+        let mut active = analysis_task::ActiveModel::default();
         self.apply_to_active_model(&mut active, now);
-        active.update(db).await.map(Some)
+        let update = analysis_task::Entity::update_many()
+            .set(active)
+            .filter(analysis_task::Column::Id.eq(task_id))
+            .filter(analysis_task::Column::Status.is_in(allowed_predecessors.iter().copied()))
+            .exec(db)
+            .await?;
+        if update.rows_affected != 1 {
+            return Ok(None);
+        }
+
+        analysis_task::Entity::find_by_id(task_id).one(db).await
     }
 }
 
@@ -191,13 +212,16 @@ pub(crate) fn build_analysis_task_active_model(
     }
 }
 
-pub(crate) async fn apply_analysis_task_state_by_id(
-    db: &DatabaseConnection,
+pub(crate) async fn apply_analysis_task_state_by_id<C>(
+    db: &C,
     task_id: &str,
     stage: AnalysisTaskStage,
     error_message: Option<String>,
     now: NaiveDateTime,
-) -> Result<Option<analysis_task::Model>, sea_orm::DbErr> {
+) -> Result<Option<analysis_task::Model>, sea_orm::DbErr>
+where
+    C: ConnectionTrait,
+{
     stage
         .resolve_mutation_plan(error_message)
         .persist_for_task(db, task_id, now)
@@ -261,17 +285,21 @@ pub(crate) fn build_chapter_analysis_service_owner_contract() -> Value {
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
-    use sea_orm::Set;
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
+        Schema, Set,
+    };
 
     use super::{
-        build_analysis_task_active_model, build_chapter_analysis_service_owner_contract,
-        AnalysisTaskStage, AnalysisTaskTimestampUpdate,
+        apply_analysis_task_state_by_id, build_analysis_task_active_model,
+        build_chapter_analysis_service_owner_contract, AnalysisTaskStage,
+        AnalysisTaskTimestampUpdate,
     };
     use crate::models::analysis_task;
 
-    fn build_task(status: &str) -> analysis_task::Model {
+    fn build_task(id: &str, status: &str) -> analysis_task::Model {
         analysis_task::Model {
-            id: "task-1".to_string(),
+            id: id.to_string(),
             chapter_id: "chapter-1".to_string(),
             user_id: "user-1".to_string(),
             project_id: "project-1".to_string(),
@@ -282,6 +310,18 @@ mod tests {
             started_at: None,
             completed_at: None,
         }
+    }
+
+    async fn setup_analysis_task_db() -> DatabaseConnection {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect analysis task SQLite memory database");
+        let builder = DbBackend::Sqlite;
+        let schema = Schema::new(builder);
+        db.execute(builder.build(&schema.create_table_from_entity(analysis_task::Entity)))
+            .await
+            .expect("create analysis tasks table");
+        db
     }
 
     #[test]
@@ -387,7 +427,7 @@ mod tests {
             .expect("valid date")
             .and_hms_opt(1, 12, 0)
             .expect("valid time");
-        let mut active: analysis_task::ActiveModel = build_task("pending").into();
+        let mut active: analysis_task::ActiveModel = build_task("task-1", "pending").into();
 
         AnalysisTaskStage::Completed
             .resolve_mutation_plan(None)
@@ -397,5 +437,111 @@ mod tests {
         assert_eq!(active.progress, Set(100));
         assert_eq!(active.error_message, Set(None));
         assert_eq!(active.completed_at, Set(Some(now)));
+    }
+
+    #[tokio::test]
+    async fn should_apply_only_legal_analysis_task_transitions_atomically() {
+        let db = setup_analysis_task_db().await;
+        let now = NaiveDate::from_ymd_opt(2026, 8, 10)
+            .expect("valid date")
+            .and_hms_opt(10, 0, 0)
+            .expect("valid time");
+
+        let pending: analysis_task::ActiveModel = build_task("task-running", "pending").into();
+        pending.insert(&db).await.expect("insert pending task");
+        let running = apply_analysis_task_state_by_id(
+            &db,
+            "task-running",
+            AnalysisTaskStage::Running,
+            None,
+            now,
+        )
+        .await
+        .expect("mark task running")
+        .expect("pending task should become running");
+        assert_eq!(running.status, "running");
+
+        let completed = apply_analysis_task_state_by_id(
+            &db,
+            "task-running",
+            AnalysisTaskStage::Completed,
+            None,
+            now,
+        )
+        .await
+        .expect("mark task completed")
+        .expect("running task should become completed");
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.progress, 100);
+
+        for terminal_status in ["failed", "cancelled"] {
+            let task_id = format!("task-{terminal_status}");
+            let terminal: analysis_task::ActiveModel = build_task(&task_id, terminal_status).into();
+            terminal.insert(&db).await.expect("insert terminal task");
+            let rejected = apply_analysis_task_state_by_id(
+                &db,
+                &task_id,
+                AnalysisTaskStage::Completed,
+                None,
+                now,
+            )
+            .await
+            .expect("terminal completion check");
+            assert!(rejected.is_none());
+            assert_eq!(
+                analysis_task::Entity::find_by_id(&task_id)
+                    .one(&db)
+                    .await
+                    .expect("load terminal task")
+                    .expect("terminal task exists")
+                    .status,
+                terminal_status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn should_keep_pending_and_running_failure_paths_compatible() {
+        let db = setup_analysis_task_db().await;
+        let now = NaiveDate::from_ymd_opt(2026, 8, 10)
+            .expect("valid date")
+            .and_hms_opt(10, 5, 0)
+            .expect("valid time");
+
+        for (task_id, initial_status, stage, message) in [
+            (
+                "task-provider-failed",
+                "running",
+                AnalysisTaskStage::Failed,
+                "provider failed",
+            ),
+            (
+                "task-start-timeout",
+                "pending",
+                AnalysisTaskStage::AutoRecoveredAsFailed,
+                "start timeout",
+            ),
+            (
+                "task-run-timeout",
+                "running",
+                AnalysisTaskStage::AutoRecoveredAsFailed,
+                "run timeout",
+            ),
+        ] {
+            let active: analysis_task::ActiveModel = build_task(task_id, initial_status).into();
+            active.insert(&db).await.expect("insert active task");
+            let failed = apply_analysis_task_state_by_id(
+                &db,
+                task_id,
+                stage,
+                Some(message.to_string()),
+                now,
+            )
+            .await
+            .expect("mark active task failed")
+            .expect("active task should become failed");
+            assert_eq!(failed.status, "failed");
+            assert_eq!(failed.error_message.as_deref(), Some(message));
+        }
     }
 }

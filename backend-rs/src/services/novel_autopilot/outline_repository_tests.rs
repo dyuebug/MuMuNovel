@@ -1,7 +1,8 @@
 use chrono::NaiveDate;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Schema, Set, Statement,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection,
+    DbBackend, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Schema, Set,
+    Statement,
 };
 
 use crate::models::{chapter, novel_autopilot_run, novel_autopilot_step_run, outline, project};
@@ -574,6 +575,46 @@ async fn outline_commit_rejects_stale_version_epoch_and_task_without_business_wr
         invalid_task,
         NovelAutopilotRepositoryError::InvalidTransition
     );
+    assert_outline_commit_not_applied(&db, &claimed, project_id, user_id).await;
+}
+
+#[tokio::test]
+async fn outline_commit_rejects_a_different_step_type_before_writing() {
+    let db = setup_repository_db().await;
+    let project_id = "project-outline-step-type";
+    let user_id = "owner-1";
+    let task_id = "outline-step-type-task";
+    insert_project(&db, project_id, user_id).await;
+    let claimed = claim_outline_step(&db, project_id, user_id, task_id).await;
+    let expected = NovelAutopilotOutlineSnapshot::load(&db, project_id)
+        .await
+        .expect("load initial outline snapshot");
+
+    novel_autopilot_step_run::Entity::update_many()
+        .col_expr(
+            novel_autopilot_step_run::Column::StepType,
+            Expr::value(NovelAutopilotStepType::WorldBuilding.as_str()),
+        )
+        .filter(novel_autopilot_step_run::Column::Id.eq(&claimed.step.id))
+        .exec(&db)
+        .await
+        .expect("change step type for outline fence test");
+
+    let error = NovelAutopilotRepository::commit_outline_design_step(
+        &db,
+        &claimed.step.id,
+        user_id,
+        claimed.run.version,
+        claimed.run.epoch,
+        STEP_KEY,
+        Some(task_id),
+        &expected,
+        generated_outline_commit(),
+    )
+    .await
+    .expect_err("a different step type must reject the outline commit");
+
+    assert_eq!(error, NovelAutopilotRepositoryError::InvalidTransition);
     assert_outline_commit_not_applied(&db, &claimed, project_id, user_id).await;
 }
 

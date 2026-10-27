@@ -775,7 +775,7 @@ mod tests {
             1
         );
         assert_eq!(launch_parts.task_seed.max_retries, 3);
-        assert_eq!(launch_parts.task_seed.enable_analysis, true);
+        assert!(launch_parts.task_seed.enable_analysis);
     }
 
     #[test]

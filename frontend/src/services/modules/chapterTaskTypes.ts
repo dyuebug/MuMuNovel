@@ -1,13 +1,14 @@
 import type {
   ActiveStoryRepairPayload,
+  BackgroundTaskFailedChapter,
   ChapterLatestQualityMetrics,
   ChapterQualityMetricsSummary,
   ChapterQualityProfileSummary,
 } from '../../types';
-import type {
-  ChapterBatchFailedChapter,
-  ChapterGenerationTaskType,
-} from './chapterTaskState';
+
+export type ChapterGenerationTaskType = 'chapters_batch_generate' | 'chapter_single_generate';
+
+export type ChapterBatchFailedChapter = BackgroundTaskFailedChapter;
 
 export interface ChapterBatchGenerateResponse {
   batch_id: string;
@@ -64,6 +65,28 @@ export interface ChapterBatchActiveTask {
 export interface ChapterBatchActiveResponse {
   has_active_task: boolean;
   task: ChapterBatchActiveTask | null;
+}
+
+export interface ChapterActiveTask {
+  task_type: ChapterGenerationTaskType;
+  stage_code?: string | null;
+  execution_mode?: 'interactive' | 'auto' | null;
+  project_id: string;
+  batch_id: string;
+  status: string;
+  total: number;
+  completed: number;
+  current_chapter_number?: number | null;
+  checkpoint?: Record<string, unknown> | null;
+  active_story_repair_payload?: ActiveStoryRepairPayload | null;
+  error_message?: string | null;
+  created_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface ChapterActiveTasksResponse {
+  total: number;
+  items: ChapterActiveTask[];
 }
 
 export interface ChapterBatchCancelResponse {

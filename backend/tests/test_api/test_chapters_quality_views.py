@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -18,7 +18,6 @@ from tests.test_api.chapters_test_support import (
     reset_chapters_runtime_caches,
 )
 
-pytestmark = pytest.mark.asyncio
 
 async def test_should_include_latest_chapter_quality_metrics_in_project_quality_trend(
     chapters_client,
@@ -35,7 +34,7 @@ async def test_should_include_latest_chapter_quality_metrics_in_project_quality_
         status="completed",
     )
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with chapters_session_factory() as session:
         session.add(
             GenerationHistory(
@@ -117,7 +116,7 @@ async def test_should_get_project_chapter_quality_trend(
         content="Chapter 3 body",
     )
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with chapters_session_factory() as session:
         session.add_all(
             [
@@ -231,7 +230,7 @@ async def test_should_reuse_project_quality_trend_cached_summary_state(
         content="Chapter 2 body",
     )
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with chapters_session_factory() as session:
         session.add_all(
             [
@@ -338,7 +337,7 @@ async def test_should_incrementally_slide_project_quality_trend_cache_when_windo
         content="Chapter 3 body",
     )
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with chapters_session_factory() as session:
         session.add_all(
             [
@@ -478,7 +477,7 @@ async def test_should_return_chapter_annotations_with_analysis_metadata(
         engagement_score=8.3,
         coherence_score=8.1,
         word_count=len(chapter_content),
-        created_at=datetime.utcnow(),
+        created_at=datetime.now(UTC).replace(tzinfo=None),
     )
 
     async with chapters_session_factory() as session:
@@ -575,7 +574,7 @@ async def test_should_restore_project_quality_trend_from_persisted_snapshot_afte
         content="Trend B body",
     )
 
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with chapters_session_factory() as session:
         session.add_all(
             [

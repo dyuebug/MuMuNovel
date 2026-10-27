@@ -45,6 +45,8 @@ export interface RequestConfigWithToastControl extends AxiosRequestConfig {
   suppressErrorToast?: boolean;
   suppressErrorLog?: boolean;
   suppressAuthRedirect?: boolean;
+  /** 返回完整 Axios 响应，用于需要读取响应头的文件下载。 */
+  preserveResponse?: boolean;
 }
 
 /** 构建抑制 401 自动重定向的请求配置 */
@@ -89,6 +91,12 @@ export const api = axios.create({
   },
   withCredentials: true,
 });
+
+export const buildApiUrl = (path: string) => {
+  const baseUrl = String(api.defaults.baseURL || '/api').replace(/\/+$/, '');
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${baseUrl}${normalizedPath}`;
+};
 
 export const getAxiosErrorStatus = (error: unknown): number | null => {
   if (!axios.isAxiosError(error)) {
@@ -138,7 +146,8 @@ api.interceptors.request.use(
 
 api.interceptors.response.use(
   (response) => {
-    return response.data;
+    const requestConfig = response.config as RequestConfigWithToastControl;
+    return requestConfig.preserveResponse ? response : response.data;
   },
   (error) => {
     const requestConfig = (error?.config || {}) as RequestConfigWithToastControl;

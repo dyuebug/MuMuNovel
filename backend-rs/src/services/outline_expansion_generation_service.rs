@@ -20,6 +20,14 @@ use crate::{
 const DEFAULT_ESTIMATED_WORDS: i32 = 3000;
 const MAX_CHAPTERS_PER_OUTLINE_EXPANSION: usize = 20;
 
+pub(crate) fn default_outline_plan_ending_type(narrative_goal: &str, index: usize) -> String {
+    if narrative_goal.trim().is_empty() {
+        format!("章节收束-{index}")
+    } else {
+        "悬念推进".to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct GenerateOutlineExpansion<'a> {
     pub user_id: &'a str,
@@ -484,13 +492,8 @@ fn normalize_plan_value(
     );
     plan.entry("conflict_type".to_string())
         .or_insert_with(|| Value::String("未知".to_string()));
-    plan.entry("ending_type".to_string()).or_insert_with(|| {
-        Value::String(if narrative_goal.is_empty() {
-            format!("章节收束-{index}")
-        } else {
-            "悬念推进".to_string()
-        })
-    });
+    plan.entry("ending_type".to_string())
+        .or_insert_with(|| Value::String(default_outline_plan_ending_type(&narrative_goal, index)));
     plan.insert(
         "estimated_words".to_string(),
         Value::Number(estimated_words.into()),
@@ -501,4 +504,18 @@ fn normalize_plan_value(
 
 fn truncate_text(text: &str, limit: usize) -> String {
     text.trim().chars().take(limit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_outline_plan_ending_type;
+
+    #[test]
+    fn default_ending_type_distinguishes_empty_and_present_narrative_goals() {
+        assert_eq!(default_outline_plan_ending_type("", 3), "章节收束-3");
+        assert_eq!(
+            default_outline_plan_ending_type("  推进主线冲突  ", 3),
+            "悬念推进"
+        );
+    }
 }

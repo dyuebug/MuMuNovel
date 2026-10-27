@@ -22,29 +22,6 @@ pub(crate) struct PreparedGenerationExecutionConfig {
     pub(crate) role_policy_context: Option<PreparedRoleModelPolicyContext>,
 }
 
-async fn build_user_ai_config(
-    db: &DatabaseConnection,
-    user_id: &str,
-    model_override: Option<&str>,
-) -> Result<AIConfig, String> {
-    SettingsService::build_ai_config(db, user_id, None, model_override, None).await
-}
-
-pub(crate) async fn prepare_generation_execution_config_with_provider_payload(
-    db: &DatabaseConnection,
-    user_id: &str,
-    model_override: Option<&str>,
-    provider_payload: PromptContextProviderPayload,
-) -> Result<PreparedGenerationExecutionConfig, String> {
-    let ai_config = build_user_ai_config(db, user_id, model_override).await?;
-
-    Ok(PreparedGenerationExecutionConfig {
-        ai_config,
-        provider_payload,
-        role_policy_context: None,
-    })
-}
-
 pub(crate) async fn prepare_role_aware_generation_execution_config_with_provider_payload(
     db: &DatabaseConnection,
     user_id: &str,
@@ -88,20 +65,6 @@ pub(crate) async fn prepare_role_aware_generation_execution_config(
     .await
 }
 
-pub(crate) async fn prepare_generation_execution_config(
-    db: &DatabaseConnection,
-    user_id: &str,
-    model_override: Option<&str>,
-) -> Result<PreparedGenerationExecutionConfig, String> {
-    prepare_generation_execution_config_with_provider_payload(
-        db,
-        user_id,
-        model_override,
-        build_placeholder_prompt_context_provider_payload(),
-    )
-    .await
-}
-
 pub(crate) fn build_generation_execution_config_owner_contract() -> Value {
     json!({
         "owner": "chapter_generation_execution_contract_service::execution_config",
@@ -122,15 +85,13 @@ pub(crate) fn build_generation_execution_config_owner_contract() -> Value {
             "backend-rs/src/api/health.rs"
         ],
         "rust_owner_functions": [
-            "prepare_generation_execution_config",
-            "prepare_generation_execution_config_with_provider_payload",
             "prepare_role_aware_generation_execution_config",
             "prepare_role_aware_generation_execution_config_with_provider_payload",
-            "build_user_ai_config",
-            "PreparedGenerationExecutionConfig"
+            "PreparedGenerationExecutionConfig",
+            "PreparedRoleModelPolicyContext"
         ],
         "behavior_contract": {
-            "ai_config_owner": "SettingsService::build_ai_config",
+            "ai_config_owner": "SettingsService::build_role_aware_ai_config",
             "role_aware_ai_config_owner": "SettingsService::build_role_aware_ai_config",
             "role_policy_owner": "role_model_policy_service",
             "model_override_forwarded": true,
@@ -138,7 +99,7 @@ pub(crate) fn build_generation_execution_config_owner_contract() -> Value {
             "role_policy_context_forwarded": true,
             "default_provider_payload": "build_placeholder_prompt_context_provider_payload",
             "prepared_fields": ["ai_config", "provider_payload", "role_policy_context"],
-            "legacy_entrypoints_remain_compatible": true,
+            "role_aware_entrypoints_are_the_only_active_config_path": true,
             "error_boundary": "SettingsService AI config builder string error",
             "route_payload_shape_changed": false
         },
@@ -168,7 +129,7 @@ pub(crate) fn build_generation_execution_config_owner_contract() -> Value {
             "batch_generation_manifest_probe_count": 11,
             "rust_manifest_probe_count": 17,
             "python_fallback_probe_count": 0,
-            "execution_config_owner": "prepare_generation_execution_config_with_provider_payload",
+            "execution_config_owner": "prepare_role_aware_generation_execution_config_with_provider_payload",
             "provider_payload_owner": "PreparedGenerationExecutionConfig",
             "source_map_closeout_ready": true,
             "remaining_cutover_gate": "none_python_ai_gateway_source_map_deleted",

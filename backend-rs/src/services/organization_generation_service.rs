@@ -97,21 +97,6 @@ impl OrganizationGenerationError {
             Self::InvalidResponse => "organization_generation_invalid_response",
         }
     }
-
-    pub(crate) const fn user_message(self) -> &'static str {
-        match self {
-            Self::Cancelled => "组织生成已取消",
-            Self::ProjectNotFoundOrAccessDenied => "项目不存在或无权访问",
-            Self::ProjectRead => "加载项目失败",
-            Self::ContextRead => "加载组织生成上下文失败",
-            Self::TemplateRead | Self::TemplateMissing => "组织生成提示词模板不可用",
-            Self::PromptFormat => "组织生成提示词格式化失败",
-            Self::AiConfig => "AI配置失败",
-            Self::Provider => "组织模型调用失败",
-            Self::EmptyResponse => "组织模型返回为空",
-            Self::InvalidResponse => "组织模型返回了无效数据",
-        }
-    }
 }
 
 impl fmt::Display for OrganizationGenerationError {
@@ -127,15 +112,6 @@ impl std::error::Error for OrganizationGenerationError {}
 /// The durable orchestrator owns the later fenced persistence transaction. This function never
 /// stores a prompt, reasoning, raw provider response, organization row, character row, or
 /// generation-history row.
-pub(crate) async fn generate_organization_plan_for_project(
-    db: &DatabaseConnection,
-    request: GenerateOrganizationPlanForProject<'_>,
-    cancellation_token: Option<&CooperativeCancellationToken>,
-) -> Result<GeneratedOrganizationPlan, OrganizationGenerationError> {
-    generate_organization_plan_for_project_with_guidance(db, request, None, cancellation_token)
-        .await
-}
-
 pub(crate) async fn generate_organization_plan_for_project_with_guidance(
     db: &DatabaseConnection,
     request: GenerateOrganizationPlanForProject<'_>,

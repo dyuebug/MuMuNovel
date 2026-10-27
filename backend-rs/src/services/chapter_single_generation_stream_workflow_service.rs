@@ -173,7 +173,7 @@ mod tests {
     use crate::ai::AIConfig;
     use crate::models::{chapter, chapter_draft_attempt};
     use crate::services::chapter_access_service::LoadAccessibleChapterForGenerationError;
-    use crate::services::chapter_batch_generation_write_workflow_service::build_batch_generation_task_active_model;
+    use crate::services::chapter_batch_generation_write_workflow_service::BatchGenerationTaskPersistenceSeed;
     use crate::services::chapter_candidate_route_gateway_service::ChapterCandidateRouteGatewayConfig;
     use crate::services::chapter_generation_execution_contract_service::{
         SingleChapterGenerationCompatOptions, SingleChapterGenerationExecutionInput,
@@ -360,26 +360,26 @@ mod tests {
 
     #[test]
     fn should_build_single_generation_task_chapter_payload_from_parts() {
-        let payload = build_batch_generation_task_active_model(
-            "task-2".to_string(),
-            "project-2".to_string(),
-            "user-2".to_string(),
-            8,
-            1,
-            json!([{
+        let payload = BatchGenerationTaskPersistenceSeed {
+            id: "task-2".to_string(),
+            project_id: "project-2".to_string(),
+            user_id: "user-2".to_string(),
+            start_chapter_number: 8,
+            chapter_count: 1,
+            chapter_ids: json!([{
                 "id": "chapter-2",
                 "chapter_number": 8,
                 "title": "第八章",
             }]),
-            None,
-            2100,
-            false,
-            1,
-            Some("chapter-2".to_string()),
-            Some(8),
-            0,
-            chrono::NaiveDateTime::default(),
-        );
+            style_id: None,
+            target_word_count: 2100,
+            enable_analysis: false,
+            total_chapters: 1,
+            current_chapter_id: Some("chapter-2".to_string()),
+            current_chapter_number: Some(8),
+            max_retries: 0,
+        }
+        .into_active_model(chrono::NaiveDateTime::default());
 
         assert_eq!(
             payload.chapter_ids,
@@ -516,17 +516,6 @@ mod tests {
             );
 
         assert_eq!(lifecycle.candidate_gateway_config, gateway_config);
-    }
-
-    #[test]
-    fn should_build_single_generation_stream_terminal_failure_event() {
-        let error = Err::<
-            crate::services::chapter_generation_runtime_service::GeneratedChapterResult,
-            _,
-        >("generation failed".to_string())
-        .expect_err("expected failure");
-
-        assert_eq!(error, "generation failed");
     }
 
     #[tokio::test]
@@ -1094,7 +1083,6 @@ mod tests {
             expansion_plan: Set(None),
             created_at: Set(chrono::Utc::now().naive_utc()),
             updated_at: Set(Some(chrono::Utc::now().naive_utc())),
-            ..Default::default()
         }
         .insert(&db)
         .await

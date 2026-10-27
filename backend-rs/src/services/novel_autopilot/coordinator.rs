@@ -23,9 +23,11 @@ use super::{
     chapter_adapter::{execute_chapter_generate_step, ChapterAdapterError, ChapterAdapterOutcome},
     chapter_analysis_adapter::{
         execute_chapter_analysis_step, ChapterAnalysisAdapterError, ChapterAnalysisAdapterOutcome,
+        ChapterAnalysisStepContext,
     },
     chapter_repair_adapter::{
         execute_chapter_repair_step, ChapterRepairAdapterError, ChapterRepairAdapterOutcome,
+        ChapterRepairStepContext,
     },
     character_adapter::{
         execute_character_design_step, CharacterAdapterError, CharacterAdapterOutcome,
@@ -327,15 +329,17 @@ pub(crate) async fn execute_novel_book_autopilot_tick(
                 return wait_for_budget(db, record, &run, violation, Some(&step)).await;
             }
             execute_deferred_step(
-                db,
-                record,
+                DeferredStepExecutionContext {
+                    db,
+                    record,
+                    config: &config,
+                    additional_guidance: guidance.as_deref(),
+                    candidate_gateway_config,
+                    output_observer,
+                    cancellation_token: &cancellation_token,
+                },
                 run,
                 step,
-                &config,
-                guidance.as_deref(),
-                candidate_gateway_config,
-                output_observer,
-                &cancellation_token,
             )
             .await
         }
@@ -471,55 +475,52 @@ pub(crate) fn is_novel_autopilot_execution_cancelled(error: &str) -> bool {
     error == EXECUTION_CANCELLED
 }
 
+#[derive(Clone, Copy)]
+struct DeferredStepExecutionContext<'a> {
+    db: &'a DatabaseConnection,
+    record: &'a TaskRecord,
+    config: &'a NovelAutopilotRunConfig,
+    additional_guidance: Option<&'a str>,
+    candidate_gateway_config: &'a ChapterCandidateRouteGatewayConfig,
+    output_observer: &'a NovelAutopilotOutputObserver,
+    cancellation_token: &'a CooperativeCancellationToken,
+}
+
 async fn execute_deferred_step(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: DeferredStepExecutionContext<'_>,
     run: crate::models::novel_autopilot_run::Model,
     step: AutopilotStepPlan,
-    config: &NovelAutopilotRunConfig,
-    additional_guidance: Option<&str>,
-    candidate_gateway_config: &ChapterCandidateRouteGatewayConfig,
-    output_observer: &NovelAutopilotOutputObserver,
-    cancellation_token: &CooperativeCancellationToken,
 ) -> Result<NovelAutopilotTickOutcome, String> {
     let run_id = run.id.clone();
     let run_epoch = run.epoch;
-    output_observer.reset_estimated_tokens();
-    let outcome = execute_deferred_step_unmetered(
-        db,
-        record,
-        run,
-        step,
-        config,
-        additional_guidance,
-        candidate_gateway_config,
-        output_observer,
-        cancellation_token,
-    )
-    .await?;
+    context.output_observer.reset_estimated_tokens();
+    let outcome = execute_deferred_step_unmetered(context, run, step).await?;
     persist_observed_usage(
-        db,
-        record,
+        context.db,
+        context.record,
         &run_id,
         run_epoch,
-        config,
-        output_observer,
+        context.config,
+        context.output_observer,
         outcome,
     )
     .await
 }
 
 async fn execute_deferred_step_unmetered(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: DeferredStepExecutionContext<'_>,
     run: crate::models::novel_autopilot_run::Model,
     step: AutopilotStepPlan,
-    config: &NovelAutopilotRunConfig,
-    additional_guidance: Option<&str>,
-    candidate_gateway_config: &ChapterCandidateRouteGatewayConfig,
-    output_observer: &NovelAutopilotOutputObserver,
-    cancellation_token: &CooperativeCancellationToken,
 ) -> Result<NovelAutopilotTickOutcome, String> {
+    let DeferredStepExecutionContext {
+        db,
+        record,
+        config,
+        additional_guidance,
+        candidate_gateway_config,
+        output_observer,
+        cancellation_token,
+    } = context;
     let input_digest = step_input_digest(&run, &step);
     let claimed = NovelAutopilotRepository::prepare_and_claim_step(
         db,
@@ -756,10 +757,8 @@ async fn execute_deferred_step_unmetered(
     }
     if step.step_type == NovelAutopilotStepType::ChapterAnalyze {
         return match execute_chapter_analysis_step(
-            db,
-            record,
+            ChapterAnalysisStepContext::new(db, record, &step),
             claimed,
-            &step,
             config,
             additional_guidance,
             output_observer,
@@ -783,10 +782,8 @@ async fn execute_deferred_step_unmetered(
     }
     if step.step_type == NovelAutopilotStepType::ChapterRepair {
         return match execute_chapter_repair_step(
-            db,
-            record,
+            ChapterRepairStepContext::new(db, record, &step),
             claimed,
-            &step,
             config,
             additional_guidance,
             candidate_gateway_config,
@@ -881,12 +878,7 @@ async fn execute_deferred_step_unmetered(
     // human gate until each typed adapter is implemented.
     let terminal = NovelAutopilotRepository::complete_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         NovelAutopilotStepStatus::Skipped,
         NovelAutopilotStepTerminalPatch {
             result_digest: Some(deferred_step_result_digest(&claimed.step.id, &step)),

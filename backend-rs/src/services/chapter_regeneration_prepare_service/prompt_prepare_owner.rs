@@ -1,5 +1,3 @@
-use std::cmp::{max, min};
-
 use serde_json::Value;
 
 use crate::ai::service::AIService;
@@ -33,11 +31,8 @@ use super::request_prepare_owner::{
 };
 
 pub struct FullChapterRegenerationStreamInput {
-    pub chapter: chapter::Model,
-    pub user_id: String,
     pub request: FullChapterRegenerationStreamRequest,
     pub resolved_style_id: Option<i32>,
-    pub chapter_id: String,
     pub chapter_word_count: usize,
     pub prompt: String,
     pub ai_service: AIService,
@@ -62,6 +57,34 @@ pub struct PreparedPartialRegenerationInput {
     pub max_tokens: u32,
     pub selected_text: String,
     pub prompt: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PartialRegenerationSelection<'a> {
+    pub(crate) selected_text_override: &'a str,
+    pub(crate) start_position: usize,
+    pub(crate) end_position: usize,
+    pub(crate) context_chars: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PartialRegenerationPromptOptions<'a> {
+    pub(crate) user_instructions: &'a str,
+    pub(crate) length_mode: Option<&'a str>,
+    pub(crate) target_word_count: Option<usize>,
+    pub(crate) style_content: Option<&'a str>,
+    pub(crate) provider_payload: &'a PromptContextProviderPayload,
+    pub(crate) web_research_note: Option<&'a str>,
+    pub(crate) external_assets: Option<&'a str>,
+    pub(crate) reference_assets: Option<&'a str>,
+}
+
+struct PartialRegenerationPromptInput<'a> {
+    selected_text: &'a str,
+    context_before: &'a str,
+    context_after: &'a str,
+    length_requirement: &'a str,
+    options: PartialRegenerationPromptOptions<'a>,
 }
 
 fn join_regeneration_prompt_items(items: &[String], separator: &str) -> String {
@@ -170,19 +193,26 @@ pub fn build_regeneration_prompt(
     )
 }
 
-pub fn build_partial_regeneration_prompt(
+fn build_partial_regeneration_prompt(
     chapter: &chapter::Model,
-    selected_text: &str,
-    context_before: &str,
-    context_after: &str,
-    user_instructions: &str,
-    length_requirement: &str,
-    style_content: Option<&str>,
-    provider_payload: &PromptContextProviderPayload,
-    web_research_note: Option<&str>,
-    external_assets: Option<&str>,
-    reference_assets: Option<&str>,
+    input: PartialRegenerationPromptInput<'_>,
 ) -> String {
+    let PartialRegenerationPromptInput {
+        selected_text,
+        context_before,
+        context_after,
+        length_requirement,
+        options,
+    } = input;
+    let PartialRegenerationPromptOptions {
+        user_instructions,
+        style_content,
+        provider_payload,
+        web_research_note,
+        external_assets,
+        reference_assets,
+        ..
+    } = options;
     let style_content = style_content.unwrap_or("（未提供风格约束）");
     let web_research_note = web_research_note.unwrap_or("（未启用）");
     let external_assets_block =
@@ -250,19 +280,15 @@ pub fn build_partial_regeneration_prompt(
 
 pub fn prepare_partial_regeneration_input(
     chapter: &chapter::Model,
-    selected_text_override: &str,
-    start_position: usize,
-    end_position: usize,
-    context_chars: usize,
-    user_instructions: &str,
-    length_mode: Option<&str>,
-    target_word_count: Option<usize>,
-    style_content: Option<&str>,
-    provider_payload: &PromptContextProviderPayload,
-    web_research_note: Option<&str>,
-    external_assets: Option<&str>,
-    reference_assets: Option<&str>,
+    selection: PartialRegenerationSelection<'_>,
+    options: PartialRegenerationPromptOptions<'_>,
 ) -> Result<PreparedPartialRegenerationInput, PreparePartialRegenerationError> {
+    let PartialRegenerationSelection {
+        selected_text_override,
+        start_position,
+        end_position,
+        context_chars,
+    } = selection;
     let current_content = chapter.content.clone().unwrap_or_default();
     let content_chars: Vec<char> = current_content.chars().collect();
     let content_length = content_chars.len();
@@ -296,23 +322,26 @@ pub fn prepare_partial_regeneration_input(
         .collect();
 
     let original_word_count = selected_text.chars().count();
-    let length_requirement =
-        build_partial_length_requirement(length_mode, target_word_count, original_word_count);
-    let target_words =
-        calculate_partial_target_words(length_mode, target_word_count, original_word_count);
-    let max_tokens = max(500, min(target_words.saturating_mul(3), 8000)) as u32;
+    let length_requirement = build_partial_length_requirement(
+        options.length_mode,
+        options.target_word_count,
+        original_word_count,
+    );
+    let target_words = calculate_partial_target_words(
+        options.length_mode,
+        options.target_word_count,
+        original_word_count,
+    );
+    let max_tokens = target_words.saturating_mul(3).clamp(500, 8000) as u32;
     let prompt = build_partial_regeneration_prompt(
         chapter,
-        &selected_text,
-        &context_before,
-        &context_after,
-        user_instructions,
-        &length_requirement,
-        style_content,
-        provider_payload,
-        web_research_note,
-        external_assets,
-        reference_assets,
+        PartialRegenerationPromptInput {
+            selected_text: &selected_text,
+            context_before: &context_before,
+            context_after: &context_after,
+            length_requirement: &length_requirement,
+            options,
+        },
     );
 
     Ok(PreparedPartialRegenerationInput {
@@ -322,20 +351,6 @@ pub fn prepare_partial_regeneration_input(
         selected_text,
         prompt,
     })
-}
-
-pub async fn build_regeneration_ai_service(
-    db: &sea_orm::DatabaseConnection,
-    user_id: &str,
-    max_tokens_override: Option<u32>,
-) -> Result<AIService, BuildRegenerationAiServiceError> {
-    let mut ai_config = SettingsService::build_ai_config(db, user_id, None, None, None)
-        .await
-        .map_err(BuildRegenerationAiServiceError::InvalidConfig)?;
-    if let Some(max_tokens) = max_tokens_override {
-        ai_config.max_tokens = max_tokens;
-    }
-    Ok(AIService::new(ai_config))
 }
 
 async fn build_role_aware_regeneration_execution_config(
@@ -454,11 +469,8 @@ pub async fn prepare_chapter_regeneration_stream(
     let ai_service = AIService::new(prepared_execution.ai_config);
 
     Ok(FullChapterRegenerationStreamInput {
-        chapter: chapter.clone(),
-        user_id: user_id.to_string(),
         request: request.clone(),
         resolved_style_id: request.style_id(),
-        chapter_id: chapter.id.clone(),
         chapter_word_count: chapter.word_count as usize,
         prompt,
         ai_service,
@@ -526,18 +538,22 @@ pub async fn prepare_partial_regeneration_stream(
 
     let prepared = prepare_partial_regeneration_input(
         chapter,
-        request.selected_text(),
-        request.start_position(),
-        request.end_position(),
-        request.context_chars(),
-        request.user_instructions(),
-        request.length_mode(),
-        request.target_word_count(),
-        style_content.as_deref(),
-        &provider_payload,
-        web_research_note.as_deref(),
-        Some(&provider_payload.external_assets),
-        Some(&provider_payload.reference_assets),
+        PartialRegenerationSelection {
+            selected_text_override: request.selected_text(),
+            start_position: request.start_position(),
+            end_position: request.end_position(),
+            context_chars: request.context_chars(),
+        },
+        PartialRegenerationPromptOptions {
+            user_instructions: request.user_instructions(),
+            length_mode: request.length_mode(),
+            target_word_count: request.target_word_count(),
+            style_content: style_content.as_deref(),
+            provider_payload: &provider_payload,
+            web_research_note: web_research_note.as_deref(),
+            external_assets: Some(&provider_payload.external_assets),
+            reference_assets: Some(&provider_payload.reference_assets),
+        },
     )
     .map_err(PreparePartialRegenerationStreamError::Input)?;
 

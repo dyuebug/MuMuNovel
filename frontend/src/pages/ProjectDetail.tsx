@@ -23,15 +23,16 @@ import {
 } from '@ant-design/icons';
 import { useStore } from '../store';
 import type { Project } from '../types';
-import { invalidateAllProjectCollectionFreshness } from '../store/projectCollectionRefresh';
+import { invalidateAllProjectCollectionFreshness } from '../features/projects/collectionRefresh';
 import { preloadProjectPage } from '../routes/projectPageLoaders';
 import { preloadProjectNavigationPages, shouldSkipProjectNavigationPreload } from '../routes/projectPageLoaders';
 import type { ProjectNavigationPageKey } from '../routes/projectPageLoaders';
-import { projectApi } from '../services/modularApi';
+import { projectApi } from '../services/modules/projects';
 import { isRequestCancelledError } from '../services/core/httpClient';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { ProjectWorkflowStatePanel } from '../features/projects/workflow';
 import { ProjectRuntimeMetricsPanel } from '../features/projects/metrics';
+import { useNovelAutopilotProjectDataSync } from '../features/novel-autopilot/useNovelAutopilotProjectDataSync';
 import ThemeSwitch from '../components/ThemeSwitch';
 import { useThemeMode } from '../theme/useThemeMode';
 import { designDisplayFont } from '../theme/themeConfig';
@@ -189,6 +190,8 @@ export default function ProjectDetail() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const location = useLocation();
+  const isAutopilotPage = location.pathname.includes('/autopilot');
+  useNovelAutopilotProjectDataSync(projectId, !isAutopilotPage);
   const [collapsed, setCollapsed] = useState<boolean>(() => getStoredSidebarCollapsed());
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [runtimeMetricsVisible, setRuntimeMetricsVisible] = useState(false);

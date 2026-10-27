@@ -415,22 +415,16 @@ mod tests {
             contract["validation_boundary"][0],
             "cargo test chapter_batch_generation_read_context_service"
         );
-        assert_eq!(
-            contract["behavior_contract"]["entrypoints"]
-                .as_array()
-                .expect("entrypoints")
-                .iter()
-                .any(|entry| entry == "recover_generation_task_if_needed_with_snapshot"),
-            true
-        );
-        assert_eq!(
-            contract["behavior_contract"]["entrypoints"]
-                .as_array()
-                .expect("entrypoints")
-                .iter()
-                .any(|entry| entry == "recover_generation_task_if_needed"),
-            true
-        );
+        assert!(contract["behavior_contract"]["entrypoints"]
+            .as_array()
+            .expect("entrypoints")
+            .iter()
+            .any(|entry| entry == "recover_generation_task_if_needed_with_snapshot"));
+        assert!(contract["behavior_contract"]["entrypoints"]
+            .as_array()
+            .expect("entrypoints")
+            .iter()
+            .any(|entry| entry == "recover_generation_task_if_needed"));
         assert_eq!(
             contract["behavior_contract"]["running_timeout_basis"],
             "latest snapshot/runtime heartbeat, falling back to task.started_at"

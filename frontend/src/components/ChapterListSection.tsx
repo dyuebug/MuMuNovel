@@ -2,24 +2,15 @@ import { memo } from 'react';
 import { Collapse, Empty, List, Tag, Typography, theme } from 'antd';
 import { CaretRightOutlined } from '@ant-design/icons';
 import type { Chapter } from '../types';
+import {
+  areChapterReferenceArraysEqual,
+  type GroupedChapterViewModel,
+} from '../features/chapters/listViewModel';
+import type { ChapterGenerationStateMap } from '../features/chapters/generationAvailability';
 import ChapterListItem from './ChapterListItem';
 import { designDisplayFont } from '../theme/themeConfig';
 
 const { Paragraph, Text, Title } = Typography;
-
-type GroupedChapterViewModel = {
-  key: string;
-  outlineId: string | null;
-  outlineTitle: string;
-  outlineOrder: number;
-  chapters: Chapter[];
-  totalWordCount: number;
-};
-
-type ChapterGenerationStateMap = Record<string, {
-  canGenerate?: boolean;
-  disabledReason?: string;
-} | undefined>;
 
 type ChapterListSectionProps = {
   sortedChapters: Chapter[];
@@ -54,11 +45,6 @@ const areVisibleGenerationStatesEqualForGroups = (
 ) => groups.every((group) => (
   group.chapters.every((chapter) => leftMap[chapter.id] === rightMap[chapter.id])
 ));
-
-const areChapterReferenceArraysEqual = (left: Chapter[], right: Chapter[]) => (
-  left.length === right.length
-  && left.every((chapter, index) => chapter === right[index])
-);
 
 type ChapterListItemActionProps = Pick<
   ChapterListSectionProps,

@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-import { backgroundTaskApi, type BackgroundTaskStatus } from '../services/modularApi';
-import { useBackgroundTaskStore } from '../store/backgroundTasks';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
+import { removeBackgroundTaskFromStore } from '../features/background-tasks/storeSync';
+import {
+  createRestorableBackgroundTaskPollingRuntime,
+  type RestoreTaskPayload,
+} from '../features/background-tasks/restorablePollingRuntime';
+import type { BackgroundTaskStatus } from '../services/modules/backgroundTasks';
 import type { TrackedBackgroundTask } from '../store/backgroundTasks';
 import {
   startBackgroundTaskPolling,
   type PollableBackgroundTask,
 } from '../utils/taskPolling';
-
-type RestoreTaskPayload = {
-  taskId: string;
-  progress?: number | null;
-  message?: string | null;
-};
 
 type UseRestorableBackgroundTaskPollingOptions<TTask extends PollableBackgroundTask = BackgroundTaskStatus> = {
   projectId?: string | null;
@@ -42,117 +41,87 @@ export const useRestorableBackgroundTaskPolling = <TTask extends PollableBackgro
   onRestoreTask,
   createPollingOptions,
 }: UseRestorableBackgroundTaskPollingOptions<TTask>) => {
-  const taskPollStopRef = useRef<(() => void) | null>(null);
-  const currentTaskIdRef = useRef<string | null>(null);
-
-  const stopTaskPolling = useCallback(() => {
-    taskPollStopRef.current?.();
-    taskPollStopRef.current = null;
-  }, []);
-
-  const startTaskPolling = useCallback((taskId: string) => {
-    stopTaskPolling();
-    currentTaskIdRef.current = taskId;
-    taskPollStopRef.current = startBackgroundTaskPolling(taskId, createPollingOptions(taskId));
-  }, [createPollingOptions, stopTaskPolling]);
-
-  useEffect(() => {
-    return () => {
-      stopTaskPolling();
-      currentTaskIdRef.current = null;
-    };
-  }, [stopTaskPolling]);
-
-  useEffect(() => {
-    if (!projectId || currentTaskIdRef.current || taskPollStopRef.current || !canRestore) {
-      return;
-    }
-
-    let disposed = false;
-
-    const restoreLocalTask = (payload: RestoreTaskPayload) => {
-      if (currentTaskIdRef.current === payload.taskId || taskPollStopRef.current) {
-        return;
-      }
-
-      onRestoreTask(payload);
-      startTaskPolling(payload.taskId);
-    };
-
-    const removeStaleTrackedTask = () => {
-      const resolvedTrackedTask = getActiveTrackedTask?.() ?? activeTrackedTask;
-      if (!resolvedTrackedTask?.taskId) {
-        return;
-      }
-
-      useBackgroundTaskStore.getState().removeTask(resolvedTrackedTask.taskId);
-    };
-
-    const restoreTaskPolling = async () => {
-      let remoteActiveTasksLoaded = false;
-
-      try {
-        const { items } = await backgroundTaskApi.listTasks({
-          project_id: projectId,
-          active_only: true,
-          limit: restoreListLimit,
-        });
-
-        remoteActiveTasksLoaded = true;
-
-        if (disposed) {
-          return;
-        }
-
-        const activeTask = [...(items || [])]
-          .filter(isMatchingTask)
-          .sort(
-            (left, right) =>
-              new Date(right.updated_at || right.created_at || 0).getTime()
-              - new Date(left.updated_at || left.created_at || 0).getTime(),
-          )[0];
-
-        if (activeTask) {
-          restoreLocalTask({
-            taskId: activeTask.task_id,
-            progress: activeTask.progress,
-            message: activeTask.message,
-          });
-        }
-        else if (!disposed) {
-          removeStaleTrackedTask();
-        }
-
-        return;
-      } catch (error) {
-        console.error('恢复后台任务失败:', error);
-      }
-
-      const resolvedTrackedTask = getActiveTrackedTask?.() ?? activeTrackedTask;
-
-      if (!disposed && !remoteActiveTasksLoaded && resolvedTrackedTask) {
-        restoreLocalTask({
-          taskId: resolvedTrackedTask.taskId,
-          progress: resolvedTrackedTask.progress,
-          message: resolvedTrackedTask.message,
-        });
-      }
-    };
-
-    void restoreTaskPolling();
-
-    return () => {
-      disposed = true;
-    };
-  }, [
+  const latestOptionsRef = useRef({
     activeTrackedTask,
-    canRestore,
+    createPollingOptions,
     getActiveTrackedTask,
     isMatchingTask,
     onRestoreTask,
+  });
+  const lifecycleGenerationRef = useRef(0);
+  latestOptionsRef.current = {
+    activeTrackedTask,
+    createPollingOptions,
+    getActiveTrackedTask,
+    isMatchingTask,
+    onRestoreTask,
+  };
+
+  const runtimeRef = useRef<ReturnType<typeof createRestorableBackgroundTaskPollingRuntime<BackgroundTaskStatus>> | null>(null);
+  if (!runtimeRef.current) {
+    runtimeRef.current = createRestorableBackgroundTaskPollingRuntime<BackgroundTaskStatus>({
+      listActiveTasks: async (targetProjectId, limit) => {
+        const response = await backgroundTaskApi.listTasks({
+          project_id: targetProjectId,
+          active_only: true,
+          limit,
+        });
+        return response.items || [];
+      },
+      getLocalActiveTask: () => (
+        latestOptionsRef.current.getActiveTrackedTask?.()
+        ?? latestOptionsRef.current.activeTrackedTask
+        ?? null
+      ),
+      isMatchingTask: (task) => latestOptionsRef.current.isMatchingTask(task),
+      onRestoreTask: (payload) => latestOptionsRef.current.onRestoreTask(payload),
+      removeLocalTask: removeBackgroundTaskFromStore,
+      startPolling: (taskId) => startBackgroundTaskPolling(
+        taskId,
+        latestOptionsRef.current.createPollingOptions(taskId),
+      ),
+      reportRestoreError: (error) => console.error('恢复后台任务失败:', error),
+    });
+  }
+  const runtime = runtimeRef.current;
+  const currentTaskIdRef = runtime.currentTaskIdRef;
+  const resolvedTrackedTask = getActiveTrackedTask?.() ?? activeTrackedTask;
+  const localRestoreRevision = resolvedTrackedTask
+    ? `${resolvedTrackedTask.taskId}:${resolvedTrackedTask.updatedAt}`
+    : '';
+
+  const stopTaskPolling = useCallback(() => {
+    runtime.stopTaskPolling();
+  }, [runtime]);
+
+  const startTaskPolling = useCallback((taskId: string) => {
+    runtime.startTaskPolling(taskId);
+  }, [runtime]);
+
+  useEffect(() => {
+    lifecycleGenerationRef.current += 1;
+    return () => {
+      const cleanupGeneration = ++lifecycleGenerationRef.current;
+      queueMicrotask(() => {
+        if (lifecycleGenerationRef.current === cleanupGeneration) {
+          runtime.dispose();
+        }
+      });
+    };
+  }, [runtime]);
+
+  useEffect(() => {
+    void runtime.synchronize({
+      projectId,
+      canRestore,
+      restoreListLimit,
+    });
+  }, [
+    canRestore,
+    localRestoreRevision,
     projectId,
     restoreListLimit,
-    startTaskPolling,
+    runtime,
   ]);
 
   return {

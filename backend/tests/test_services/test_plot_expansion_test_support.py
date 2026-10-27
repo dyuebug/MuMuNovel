@@ -5,7 +5,6 @@ import pytest
 from tests.test_support import plot_expansion_test_support as plot_expansion
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def test_should_resolve_plot_expansion_template_from_module_level_owner_surface(

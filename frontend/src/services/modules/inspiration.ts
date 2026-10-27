@@ -79,28 +79,32 @@ const buildInspirationTaskCheckpoint = (
 };
 
 const runInspirationBackgroundTask = async <T>(
+  taskApi: Pick<typeof backgroundTaskApi, 'createTask' | 'getTaskStatus'>,
   taskType: 'inspiration_generate_options' | 'inspiration_refine_options' | 'inspiration_quick_generate',
   payload: Record<string, unknown>,
 ) => {
-  const createdTask = await backgroundTaskApi.createTask({
+  const createdTask = await taskApi.createTask({
     task_type: taskType,
     payload,
     checkpoint: buildInspirationTaskCheckpoint(taskType, payload),
   });
 
   return waitForBackgroundTaskCompletion<typeof createdTask, T>(createdTask, {
-    pollTask: backgroundTaskApi.getTaskStatus,
+    pollTask: taskApi.getTaskStatus,
     progressMessage: '任务已创建，正在生成中',
     resolveValue: (task) => ((task.result as T) ?? ({} as T)),
   });
 };
 
-export const inspirationApi = {
+export const createInspirationApi = (
+  taskApi: Pick<typeof backgroundTaskApi, 'createTask' | 'getTaskStatus'> = backgroundTaskApi,
+) => ({
   generateOptions: (data: GenerateOptionsPayload) =>
     api.post<unknown, InspirationOptionResponse>('/inspiration/generate-options', data),
 
   generateOptionsInBackground: (data: GenerateOptionsPayload) =>
     runInspirationBackgroundTask<InspirationOptionResponse>(
+      taskApi,
       'inspiration_generate_options',
       data as Record<string, unknown>,
     ),
@@ -110,6 +114,7 @@ export const inspirationApi = {
 
   refineOptionsInBackground: (data: RefineOptionsPayload) =>
     runInspirationBackgroundTask<InspirationOptionResponse>(
+      taskApi,
       'inspiration_refine_options',
       data as Record<string, unknown>,
     ),
@@ -119,7 +124,10 @@ export const inspirationApi = {
 
   quickGenerateInBackground: (data: QuickGeneratePayload) =>
     runInspirationBackgroundTask<InspirationQuickGenerateResponse>(
+      taskApi,
       'inspiration_quick_generate',
       data as Record<string, unknown>,
     ),
-};
+});
+
+export const inspirationApi = createInspirationApi();

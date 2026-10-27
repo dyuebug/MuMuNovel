@@ -3,6 +3,7 @@ import type { Page, Route } from '@playwright/test';
 
 import type {
   CreateNovelAutopilotRunRequest,
+  NovelAutopilotHumanDecisionEvent,
   NovelAutopilotRun,
   NovelAutopilotRunStatus,
   NovelAutopilotStepRun,
@@ -135,22 +136,55 @@ const buildSteps = (): NovelAutopilotStepRun[] => [
   },
 ];
 
+type RecordedAction = 'create' | 'pause' | 'resume' | 'cancel' | 'guidance' | 'decision';
+
 type ApiMockOptions = {
   initialRun?: NovelAutopilotRun | null;
   steps?: NovelAutopilotStepRun[];
+  humanDecisions?: NovelAutopilotHumanDecisionEvent[];
   streamOutput?: boolean;
+  failFirstBusinessRefresh?: keyof BusinessRefreshCounts;
+  delayFirstRunRefreshUntilMutation?: boolean;
+  failMutation?: RecordedAction;
+};
+
+type BusinessRefreshCounts = {
+  careers: number;
+  characters: number;
+  outlines: number;
+  chapters: number;
 };
 
 type RecordedRequest = {
-  action: 'create' | 'pause' | 'resume' | 'cancel' | 'guidance' | 'decision';
+  action: RecordedAction;
   body: Record<string, unknown>;
 };
 
 const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
   let run = options.initialRun === undefined ? buildRun() : options.initialRun;
   const steps = options.steps ?? buildSteps();
+  let humanDecisions = options.humanDecisions ? [...options.humanDecisions] : undefined;
   const requests: RecordedRequest[] = [];
   let streamRequestCount = 0;
+  let runRefreshCount = 0;
+  let resolveFirstRunRefreshStarted: (() => void) | undefined;
+  const firstRunRefreshStarted = new Promise<void>((resolve) => {
+    resolveFirstRunRefreshStarted = resolve;
+  });
+  let resolveFirstRunRefreshCompleted: (() => void) | undefined;
+  const firstRunRefreshCompleted = new Promise<void>((resolve) => {
+    resolveFirstRunRefreshCompleted = resolve;
+  });
+  let resolveMutationCompleted: (() => void) | undefined;
+  const mutationCompleted = new Promise<void>((resolve) => {
+    resolveMutationCompleted = resolve;
+  });
+  const businessRefreshCounts: BusinessRefreshCounts = {
+    careers: 0,
+    characters: 0,
+    outlines: 0,
+    chapters: 0,
+  };
 
   await page.route('**/api/**', async (route) => {
     await fulfillJson(route, {});
@@ -171,6 +205,39 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
       return;
     }
     await fulfillJson(route, { detail: 'unexpected background task request' }, 404);
+  });
+
+  await page.route('**/api/careers**', async (route) => {
+    businessRefreshCounts.careers += 1;
+    if (options.failFirstBusinessRefresh === 'careers' && businessRefreshCounts.careers === 1) {
+      await fulfillJson(route, { detail: 'temporary careers refresh failure' }, 503);
+      return;
+    }
+    await fulfillJson(route, { main_careers: [], sub_careers: [] });
+  });
+  await page.route(`**/api/characters/project/${projectId}`, async (route) => {
+    businessRefreshCounts.characters += 1;
+    if (options.failFirstBusinessRefresh === 'characters' && businessRefreshCounts.characters === 1) {
+      await fulfillJson(route, { detail: 'temporary characters refresh failure' }, 503);
+      return;
+    }
+    await fulfillJson(route, { total: 0, items: [] });
+  });
+  await page.route(`**/api/outlines/project/${projectId}`, async (route) => {
+    businessRefreshCounts.outlines += 1;
+    if (options.failFirstBusinessRefresh === 'outlines' && businessRefreshCounts.outlines === 1) {
+      await fulfillJson(route, { detail: 'temporary outlines refresh failure' }, 503);
+      return;
+    }
+    await fulfillJson(route, { total: 0, items: [] });
+  });
+  await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+    businessRefreshCounts.chapters += 1;
+    if (options.failFirstBusinessRefresh === 'chapters' && businessRefreshCounts.chapters === 1) {
+      await fulfillJson(route, { detail: 'temporary chapters refresh failure' }, 503);
+      return;
+    }
+    await fulfillJson(route, { total: 0, items: [] });
   });
 
   await page.route(`**/api/projects/${projectId}**`, async (route) => {
@@ -260,12 +327,28 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
     }
 
     if (pathname === `${currentRunPath}/steps` && request.method() === 'GET') {
-      await fulfillJson(route, { items: run ? steps : [] });
+      await fulfillJson(route, {
+        items: run ? steps : [],
+        ...(humanDecisions === undefined
+          ? {}
+          : { human_decisions: run ? humanDecisions : [] }),
+      });
       return;
     }
 
     if (pathname === currentRunPath && request.method() === 'GET') {
-      await fulfillJson(route, { run });
+      const responseRun = run;
+      runRefreshCount += 1;
+      if (options.delayFirstRunRefreshUntilMutation && runRefreshCount === 1) {
+        resolveFirstRunRefreshStarted?.();
+        await mutationCompleted;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      await fulfillJson(route, { run: responseRun });
+      if (runRefreshCount === 1) {
+        resolveFirstRunRefreshCompleted?.();
+        resolveFirstRunRefreshCompleted = undefined;
+      }
       return;
     }
 
@@ -276,6 +359,12 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
     ) => {
       const body = request.postDataJSON() as Record<string, unknown>;
       requests.push({ action, body });
+      if (options.failMutation === action) {
+        await fulfillJson(route, { detail: `temporary ${action} failure` }, 503);
+        resolveMutationCompleted?.();
+        resolveMutationCompleted = undefined;
+        return;
+      }
       if (!run) {
         await fulfillJson(route, { detail: 'run not found' }, 404);
         return;
@@ -290,6 +379,8 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
         ...overrides,
       };
       await fulfillJson(route, { run });
+      resolveMutationCompleted?.();
+      resolveMutationCompleted = undefined;
     };
 
     if (pathname === `${currentRunPath}/pause` && request.method() === 'POST') {
@@ -310,6 +401,23 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
     }
     if (pathname === `${currentRunPath}/decision` && request.method() === 'POST') {
       const decision = (request.postDataJSON() as Record<string, unknown>).decision;
+      if (typeof decision === 'string') {
+        const sourceStep = [...steps].reverse().find((step) => step.candidate_id) ?? steps.at(-1);
+        humanDecisions = [
+          ...(humanDecisions ?? []),
+          {
+            id: `decision-after-mutation-${requests.length + 1}`,
+            decision,
+            source_step_id: sourceStep?.id ?? null,
+            run_version_before: run?.version ?? 0,
+            run_version_after: (run?.version ?? 0) + 1,
+            run_epoch_before: run?.epoch ?? 0,
+            run_epoch_after: run?.epoch ?? 0,
+            has_guidance: false,
+            created_at: '2026-08-01T05:41:00Z',
+          },
+        ];
+      }
       await mutation('decision', decision === 'stop' ? 'cancelled' : 'running');
       return;
     }
@@ -342,6 +450,10 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
     requests,
     getRun: () => run,
     streamRequestCount: () => streamRequestCount,
+    runRefreshCount: () => runRefreshCount,
+    waitForFirstRunRefresh: () => firstRunRefreshStarted,
+    waitForFirstRunRefreshCompleted: () => firstRunRefreshCompleted,
+    businessRefreshCounts: () => ({ ...businessRefreshCounts }),
   };
 };
 
@@ -359,6 +471,261 @@ const preferenceSwitch = (page: Page, label: '运行状态' | 'Provider 思考' 
 );
 
 test.describe('durable novel autopilot workbench', () => {
+  test('refreshes shared project data once for an unchanged completed-step revision', async ({ page }) => {
+    await preparePage(page);
+    const api = await installApiMocks(page);
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    await expect.poll(() => api.businessRefreshCounts()).toEqual({
+      careers: 1,
+      characters: 1,
+      outlines: 1,
+      chapters: 1,
+    });
+    await page.waitForTimeout(2_500);
+    expect(api.businessRefreshCounts()).toEqual({
+      careers: 1,
+      characters: 1,
+      outlines: 1,
+      chapters: 1,
+    });
+  });
+
+  test('refreshes only chapter-owned collections for a chapter generation revision', async ({ page }) => {
+    await preparePage(page);
+    const chapterStep = buildSteps()[2];
+    const api = await installApiMocks(page, {
+      steps: [{
+        ...chapterStep,
+        status: 'completed',
+        quality_decision: 'accept',
+        completed_at: '2026-08-01T05:41:00Z',
+        updated_at: '2026-08-01T05:41:00Z',
+      }],
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    await expect.poll(() => api.businessRefreshCounts()).toEqual({
+      careers: 0,
+      characters: 0,
+      outlines: 0,
+      chapters: 1,
+    });
+    await page.waitForTimeout(2_500);
+    expect(api.businessRefreshCounts()).toEqual({
+      careers: 0,
+      characters: 0,
+      outlines: 0,
+      chapters: 1,
+    });
+  });
+
+  test('retries shared project data refresh without failing the workbench state', async ({ page }) => {
+    await preparePage(page);
+    const api = await installApiMocks(page, { failFirstBusinessRefresh: 'chapters' });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    await expect(page.getByRole('heading', { name: '自动创作工作台' })).toBeVisible();
+    await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('项目数据同步延迟', { exact: true })).toBeVisible();
+    await expect.poll(() => api.businessRefreshCounts()).toEqual({
+      careers: 2,
+      characters: 2,
+      outlines: 2,
+      chapters: 2,
+    });
+    await expect(page.getByText('项目数据同步延迟', { exact: true })).toHaveCount(0);
+    await page.waitForTimeout(2_500);
+    expect(api.businessRefreshCounts()).toEqual({
+      careers: 2,
+      characters: 2,
+      outlines: 2,
+      chapters: 2,
+    });
+  });
+
+  test('refreshes the run without redundant project data after a retry mutation', async ({ page }) => {
+    await preparePage(page);
+    const decisionSteps = buildSteps();
+    decisionSteps[2] = {
+      ...decisionSteps[2],
+      status: 'failed',
+      quality_decision: 'manual_review',
+      candidate_id: 'candidate-chapter-3',
+      completed_at: '2026-08-01T05:40:00Z',
+    };
+    const api = await installApiMocks(page, {
+      initialRun: buildRun('waiting_human', {
+        active_background_task_id: null,
+        last_error_code: 'chapter_generation_attempts_exhausted',
+      }),
+      steps: decisionSteps,
+      humanDecisions: [],
+      delayFirstRunRefreshUntilMutation: true,
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+    await api.waitForFirstRunRefresh();
+    await page.getByRole('button', { name: /重试$/ }).click();
+
+    await expect(page.getByText('Run 版本：12 / Epoch 4')).toBeVisible();
+    await expect(page.getByText('运行中', { exact: true }).first()).toBeVisible();
+    await expect.poll(() => api.runRefreshCount()).toBe(2);
+    const decisionRow = page.locator(
+      'tr[data-row-key="human-decision:decision-after-mutation-1"]',
+    );
+    await expect(decisionRow).toContainText('人工决定');
+    await expect(decisionRow).toContainText('重试');
+    await expect.poll(() => api.businessRefreshCounts()).toEqual({
+      careers: 1,
+      characters: 1,
+      outlines: 1,
+      chapters: 1,
+    });
+  });
+
+  test('renders a future human decision without crashing the timeline', async ({ page }) => {
+    await preparePage(page);
+    await installApiMocks(page, {
+      humanDecisions: [{
+        id: 'decision-future-value',
+        decision: 'escalate_to_editor',
+        source_step_id: 'step-chapter-analyze',
+        run_version_before: 11,
+        run_version_after: 12,
+        run_epoch_before: 4,
+        run_epoch_after: 5,
+        has_guidance: false,
+        created_at: '2026-08-01T05:40:30Z',
+      }],
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    const decisionRow = page.locator('tr[data-row-key="human-decision:decision-future-value"]');
+    await expect(decisionRow).toContainText('人工决定');
+    await expect(decisionRow).toContainText('未知决定（escalate_to_editor）');
+  });
+
+  test('consumes a failed mutation without an unhandled rejection', async ({ page }) => {
+    await preparePage(page);
+    await page.addInitScript(() => {
+      const target = window as Window & { __autopilotUnhandledRejections?: string[] };
+      target.__autopilotUnhandledRejections = [];
+      window.addEventListener('unhandledrejection', (event) => {
+        target.__autopilotUnhandledRejections?.push(String(event.reason));
+      });
+    });
+    await installApiMocks(page, { failMutation: 'pause' });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+    await page.getByRole('button', { name: '暂停' }).click();
+
+    await expect(
+      page.getByTestId('novel-autopilot-workbench').getByText('temporary pause failure'),
+    ).toBeVisible();
+    await page.waitForTimeout(2_500);
+    await expect(
+      page.getByTestId('novel-autopilot-workbench').getByText('temporary pause failure'),
+    ).toBeVisible();
+    const unhandledRejections = await page.evaluate(() => (
+      (window as Window & { __autopilotUnhandledRejections?: string[] })
+        .__autopilotUnhandledRejections ?? []
+    ));
+    expect(unhandledRejections).toEqual([]);
+  });
+
+  test('keeps a mutation failure visible after an older poll resolves', async ({ page }) => {
+    await preparePage(page);
+    const api = await installApiMocks(page, {
+      delayFirstRunRefreshUntilMutation: true,
+      failMutation: 'pause',
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+    await api.waitForFirstRunRefresh();
+    await page.getByRole('button', { name: '暂停' }).click();
+
+    const error = page
+      .getByTestId('novel-autopilot-workbench')
+      .getByText('temporary pause failure');
+    await expect(error).toBeVisible();
+    await api.waitForFirstRunRefreshCompleted();
+    await expect(error).toBeVisible();
+  });
+
+  test('runs a trailing project refresh for a newer revision', async ({ page }) => {
+    await preparePage(page);
+    const changingSteps = buildSteps();
+    const api = await installApiMocks(page, { steps: changingSteps });
+    let chapterRefreshCount = 0;
+    let resolveFirstChapterRefreshStarted: (() => void) | undefined;
+    const firstChapterRefreshStarted = new Promise<void>((resolve) => {
+      resolveFirstChapterRefreshStarted = resolve;
+    });
+    let releaseFirstChapterRefresh: (() => void) | undefined;
+    const firstChapterRefreshRelease = new Promise<void>((resolve) => {
+      releaseFirstChapterRefresh = resolve;
+    });
+    await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+      chapterRefreshCount += 1;
+      if (chapterRefreshCount === 1) {
+        resolveFirstChapterRefreshStarted?.();
+        await firstChapterRefreshRelease;
+      }
+      await fulfillJson(route, { total: 0, items: [] });
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+    await firstChapterRefreshStarted;
+    changingSteps[0] = {
+      ...changingSteps[0],
+      updated_at: '2026-08-01T05:42:00Z',
+    };
+    await expect.poll(() => api.runRefreshCount()).toBeGreaterThanOrEqual(1);
+    releaseFirstChapterRefresh?.();
+
+    await expect.poll(() => chapterRefreshCount).toBe(2);
+    await page.waitForTimeout(2_500);
+    expect(chapterRefreshCount).toBe(2);
+  });
+
+  test('refreshes only changed project data sources after a completed baseline', async ({ page }) => {
+    await preparePage(page);
+    const changingSteps = buildSteps();
+    const api = await installApiMocks(page, { steps: changingSteps });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+    await expect.poll(() => api.businessRefreshCounts()).toEqual({
+      careers: 1,
+      characters: 1,
+      outlines: 1,
+      chapters: 1,
+    });
+
+    changingSteps[0] = {
+      ...changingSteps[0],
+      updated_at: '2026-08-01T05:42:00Z',
+    };
+
+    await expect.poll(() => api.businessRefreshCounts()).toEqual({
+      careers: 2,
+      characters: 2,
+      outlines: 1,
+      chapters: 2,
+    });
+    await page.waitForTimeout(2_500);
+    expect(api.businessRefreshCounts()).toEqual({
+      careers: 2,
+      characters: 2,
+      outlines: 1,
+      chapters: 2,
+    });
+  });
+
   test('creates a complete-book Run from the empty state', async ({ page }) => {
     await preparePage(page);
     const api = await installApiMocks(page, { initialRun: null, steps: [] });
@@ -380,6 +747,9 @@ test.describe('durable novel autopilot workbench', () => {
 
     await expect(page.getByText('自动创作 Run 已创建')).toBeVisible();
     await expect(page.getByText('排队中', { exact: true }).first()).toBeVisible();
+    const pauseButton = page.getByRole('button', { name: /暂停$/ });
+    await expect(pauseButton).toBeEnabled();
+    await expect(pauseButton).not.toHaveClass(/ant-btn-loading/);
     expect(api.requests).toHaveLength(1);
     expect(api.requests[0]).toMatchObject({
       action: 'create',
@@ -453,7 +823,7 @@ test.describe('durable novel autopilot workbench', () => {
     await expect(page.getByText('当前 Step 尝试：2 / 3')).toBeVisible();
     await expect(page.getByText('已观察输出 Token（估算）')).toBeVisible();
     await expect(page.getByText('成本预算（需 Provider 计价）')).toBeVisible();
-    await expect(page.getByText('步骤时间线（3）')).toBeVisible();
+    await expect(page.getByText('运行时间线（3）')).toBeVisible();
     await expect(page.getByText('2026/8/1 13:34:58')).toBeVisible();
     await expect(page.getByText('2026/8/1 13:40:00').first()).toBeVisible();
     await expect(page.getByText('章节分析', { exact: true })).toBeVisible();
@@ -461,19 +831,21 @@ test.describe('durable novel autopilot workbench', () => {
     await expect(page.getByText('planning:outline_expand:0001:outline-1')).toBeVisible();
     await expect(page.getByText('chapter:0003:generate', { exact: true })).toHaveCount(0);
 
-    const timelineCard = page.locator('.ant-card').filter({ hasText: '步骤时间线（3）' });
+    const timelineCard = page.locator('.ant-card').filter({ hasText: '运行时间线（3）' });
     await expect(timelineCard.getByText('2026/8/1 13:36:00')).toBeVisible();
     await expect(timelineCard.getByText('2026/8/1 13:38:00')).toBeVisible();
-    await expect(timelineCard.getByText('2026/8/1 13:40:00')).toBeVisible();
-    const stepHeaderBox = await timelineCard.getByRole('columnheader', { name: '步骤' }).boundingBox();
+    await expect(timelineCard.getByText('2026/8/1 13:39:00')).toBeVisible();
+    const stepHeaderBox = await timelineCard
+      .getByRole('columnheader', { name: '事件', exact: true })
+      .boundingBox();
     const chapterHeaderBox = await timelineCard.getByRole('columnheader', { name: '章节' }).boundingBox();
-    const attemptHeader = timelineCard.getByRole('columnheader', { name: '尝试' });
+    const attemptHeader = timelineCard.getByRole('columnheader', { name: '关联尝试' });
     const attemptHeaderBox = await attemptHeader.boundingBox();
     const statusHeader = timelineCard.getByRole('columnheader', { name: '状态' });
     const statusHeaderBox = await statusHeader.boundingBox();
-    const qualityDecisionHeader = timelineCard.getByRole('columnheader', { name: '质量决定' });
+    const qualityDecisionHeader = timelineCard.getByRole('columnheader', { name: '决定 / 动作' });
     const qualityDecisionHeaderBox = await qualityDecisionHeader.boundingBox();
-    const updatedHeaderBox = await timelineCard.getByRole('columnheader', { name: '更新时间' }).boundingBox();
+    const updatedHeaderBox = await timelineCard.getByRole('columnheader', { name: '事件时间' }).boundingBox();
     const analysisRow = timelineCard.getByRole('row').filter({ hasText: '章节分析' });
     const analysisRowBox = await analysisRow.boundingBox();
     const timelineViewport = await timelineCard.locator('.ant-table-content').evaluate((element) => ({
@@ -488,7 +860,7 @@ test.describe('durable novel autopilot workbench', () => {
     expect(statusHeaderBox?.width).toBeGreaterThanOrEqual(84);
     expect(statusHeaderBox?.width).toBeLessThanOrEqual(104);
     expect(qualityDecisionHeaderBox?.width).toBeGreaterThanOrEqual(96);
-    expect(qualityDecisionHeaderBox?.width).toBeLessThanOrEqual(116);
+    expect(qualityDecisionHeaderBox?.width).toBeLessThanOrEqual(130);
     expect(updatedHeaderBox?.width).toBeGreaterThanOrEqual(145);
     expect(updatedHeaderBox?.width).toBeLessThanOrEqual(190);
     expect((stepHeaderBox?.width ?? 0) / (updatedHeaderBox?.width ?? 1)).toBeGreaterThanOrEqual(1.25);
@@ -551,6 +923,294 @@ test.describe('durable novel autopilot workbench', () => {
     await expect(page.getByText('已请求暂停自动创作')).toBeVisible();
     await expect(page.getByText('先核对章节大纲，再生成候选正文。')).toBeVisible();
     await expect(page.getByText('第三章正文实时预览。')).toBeVisible();
+  });
+
+  test('orders the confirmed exhausted step, accepted decision, and analysis chronologically', async ({ page }) => {
+    await preparePage(page);
+    const exhaustedStep: NovelAutopilotStepRun = {
+      ...buildSteps()[0],
+      id: 'step-chapter-1-exhausted',
+      step_key: 'chapter:0001:generate',
+      step_type: 'chapter_generate',
+      chapter_id: 'chapter-1',
+      chapter_number: 1,
+      attempt: 3,
+      run_epoch: 3,
+      status: 'failed',
+      quality_decision: 'manual_review',
+      error_code: 'chapter_generation_attempts_exhausted',
+      started_at: '2026-08-07T03:20:52Z',
+      completed_at: '2026-08-07T03:21:22Z',
+      created_at: '2026-08-07T03:20:52Z',
+      updated_at: '2026-08-07T03:21:22Z',
+    };
+    const analysisStep: NovelAutopilotStepRun = {
+      ...buildSteps()[0],
+      id: 'step-chapter-1-analysis',
+      step_key: 'chapter:0001:analyze',
+      chapter_id: 'chapter-1',
+      chapter_number: 1,
+      run_epoch: 5,
+      quality_decision: 'auto_repair',
+      started_at: '2026-08-07T03:59:20Z',
+      completed_at: '2026-08-07T03:59:47Z',
+      created_at: '2026-08-07T03:59:20Z',
+      updated_at: '2026-08-07T03:59:47Z',
+    };
+    const humanDecisions: NovelAutopilotHumanDecisionEvent[] = [
+      {
+        id: 'decision-accept',
+        decision: 'accept',
+        source_step_id: exhaustedStep.id,
+        run_version_before: 20,
+        run_version_after: 21,
+        run_epoch_before: 4,
+        run_epoch_after: 5,
+        has_guidance: false,
+        created_at: '2026-08-07T03:58:33Z',
+      },
+    ];
+    await installApiMocks(page, {
+      initialRun: buildRun('running', {
+        current_chapter_id: 'chapter-1',
+        current_chapter_number: 1,
+        current_step: 'chapter_analyze',
+        active_background_task_id: null,
+      }),
+      steps: [exhaustedStep, analysisStep],
+      humanDecisions,
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    const timelineCard = page.locator('.ant-card').filter({ hasText: '运行时间线（3）' });
+    await expect(timelineCard).toBeVisible();
+    const rowKeys = await timelineCard.locator('tbody tr[data-row-key]').evaluateAll((rows) => (
+      rows.map((row) => row.getAttribute('data-row-key'))
+    ));
+    expect(rowKeys).toEqual([
+      `step:${exhaustedStep.id}`,
+      'human-decision:decision-accept',
+      `step:${analysisStep.id}`,
+    ]);
+
+    const acceptRow = timelineCard.locator('tr[data-row-key="human-decision:decision-accept"]');
+    await expect(acceptRow).toContainText('人工决定');
+    await expect(acceptRow).toContainText('第1章');
+    await expect(acceptRow).toContainText('3次');
+    await expect(acceptRow).toContainText('已提交');
+    await expect(acceptRow).toContainText('接受候选');
+    await expect(acceptRow).toContainText('2026/8/7 11:58:33');
+    await expect(timelineCard.locator('tr[data-row-key="step:step-chapter-1-analysis"]'))
+      .toContainText('2026/8/7 11:59:47');
+  });
+
+  test('keeps a source step before its human decision when timestamps are equal', async ({ page }) => {
+    await preparePage(page);
+    const sharedTimestamp = '2026-08-07T03:21:22Z';
+    const sourceStep: NovelAutopilotStepRun = {
+      ...buildSteps()[0],
+      id: 'step-equal-time-review',
+      step_key: 'chapter:0001:generate',
+      step_type: 'chapter_generate',
+      chapter_id: 'chapter-1',
+      chapter_number: 1,
+      attempt: 3,
+      status: 'failed',
+      quality_decision: 'manual_review',
+      error_code: 'chapter_generation_attempts_exhausted',
+      completed_at: sharedTimestamp,
+      updated_at: sharedTimestamp,
+    };
+    const decision: NovelAutopilotHumanDecisionEvent = {
+      id: 'decision-equal-time-accept',
+      decision: 'accept',
+      source_step_id: sourceStep.id,
+      run_version_before: 20,
+      run_version_after: 21,
+      run_epoch_before: 4,
+      run_epoch_after: 5,
+      has_guidance: false,
+      created_at: sharedTimestamp,
+    };
+    await installApiMocks(page, {
+      initialRun: buildRun('running', {
+        current_chapter_id: 'chapter-1',
+        current_chapter_number: 1,
+        current_step: 'chapter_analyze',
+        active_background_task_id: null,
+      }),
+      steps: [sourceStep],
+      humanDecisions: [decision],
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    const timelineCard = page.locator('.ant-card').filter({ hasText: '运行时间线（2）' });
+    await expect(timelineCard).toBeVisible();
+    await expect(timelineCard.locator('tbody tr[data-row-key]')).toHaveCount(2);
+    const rowKeys = await timelineCard.locator('tbody tr[data-row-key]').evaluateAll((rows) => (
+      rows.map((row) => row.getAttribute('data-row-key'))
+    ));
+    expect(rowKeys).toEqual([
+      `step:${sourceStep.id}`,
+      `human-decision:${decision.id}`,
+    ]);
+  });
+
+  test('orders multiple persisted human decisions in a synthetic timeline', async ({ page }) => {
+    await preparePage(page);
+    const sourceStep: NovelAutopilotStepRun = {
+      ...buildSteps()[0],
+      id: 'step-synthetic-review',
+      step_key: 'chapter:0002:repair',
+      step_type: 'chapter_repair',
+      chapter_id: 'chapter-2',
+      chapter_number: 2,
+      attempt: 2,
+      status: 'failed',
+      quality_decision: 'manual_review',
+      error_code: 'chapter_repair_manual_review',
+      started_at: '2030-01-02T00:00:00Z',
+      completed_at: '2030-01-02T00:00:10Z',
+      created_at: '2030-01-02T00:00:00Z',
+      updated_at: '2030-01-02T00:00:10Z',
+    };
+    const humanDecisions: NovelAutopilotHumanDecisionEvent[] = [
+      {
+        id: 'decision-synthetic-accept',
+        decision: 'accept',
+        source_step_id: sourceStep.id,
+        run_version_before: 42,
+        run_version_after: 43,
+        run_epoch_before: 9,
+        run_epoch_after: 10,
+        has_guidance: false,
+        created_at: '2030-01-02T00:01:00.500Z',
+      },
+      {
+        id: 'decision-synthetic-retry',
+        decision: 'retry',
+        source_step_id: sourceStep.id,
+        run_version_before: 40,
+        run_version_after: 41,
+        run_epoch_before: 8,
+        run_epoch_after: 9,
+        has_guidance: true,
+        created_at: '2030-01-02T00:01:00Z',
+      },
+    ];
+    await installApiMocks(page, {
+      initialRun: buildRun('running', {
+        current_chapter_id: 'chapter-2',
+        current_chapter_number: 2,
+        current_step: 'chapter_analyze',
+        active_background_task_id: null,
+      }),
+      steps: [sourceStep],
+      humanDecisions,
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    const timelineCard = page.locator('.ant-card').filter({ hasText: '运行时间线（3）' });
+    await expect(timelineCard).toBeVisible();
+    const rowKeys = await timelineCard.locator('tbody tr[data-row-key]').evaluateAll((rows) => (
+      rows.map((row) => row.getAttribute('data-row-key'))
+    ));
+    expect(rowKeys).toEqual([
+      `step:${sourceStep.id}`,
+      'human-decision:decision-synthetic-retry',
+      'human-decision:decision-synthetic-accept',
+    ]);
+
+    const retryRow = timelineCard.locator('tr[data-row-key="human-decision:decision-synthetic-retry"]');
+    await expect(retryRow).toContainText('人工决定');
+    await expect(retryRow).toContainText('第2章');
+    await expect(retryRow).toContainText('2次');
+    await expect(retryRow).toContainText('已提交');
+    await expect(retryRow).toContainText('重试');
+
+    const acceptRow = timelineCard.locator('tr[data-row-key="human-decision:decision-synthetic-accept"]');
+    await expect(acceptRow).toContainText('已提交');
+    await expect(acceptRow).toContainText('接受候选');
+  });
+
+  test('renders repair and stop as run-level events when their source step is unavailable', async ({ page }) => {
+    await preparePage(page);
+    const sourceStep: NovelAutopilotStepRun = {
+      ...buildSteps()[0],
+      id: 'step-before-run-level-decisions',
+      completed_at: '2030-01-03T00:00:10Z',
+      updated_at: '2030-01-03T00:00:10Z',
+    };
+    const humanDecisions: NovelAutopilotHumanDecisionEvent[] = [
+      {
+        id: 'decision-run-level-stop',
+        decision: 'stop',
+        source_step_id: null,
+        run_version_before: 52,
+        run_version_after: 53,
+        run_epoch_before: 12,
+        run_epoch_after: 13,
+        has_guidance: false,
+        created_at: '2030-01-03T00:02:00Z',
+      },
+      {
+        id: 'decision-missing-source-repair',
+        decision: 'repair',
+        source_step_id: 'step-no-longer-returned',
+        run_version_before: 50,
+        run_version_after: 51,
+        run_epoch_before: 11,
+        run_epoch_after: 12,
+        has_guidance: true,
+        created_at: '2030-01-03T00:01:00Z',
+      },
+    ];
+    await installApiMocks(page, {
+      initialRun: buildRun('cancelled', {
+        version: 53,
+        epoch: 13,
+        current_step: null,
+        current_chapter_id: null,
+        current_chapter_number: null,
+        active_background_task_id: null,
+      }),
+      steps: [sourceStep],
+      humanDecisions,
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    const timelineCard = page.locator('.ant-card').filter({ hasText: '运行时间线（3）' });
+    await expect(timelineCard).toBeVisible();
+    const rowKeys = await timelineCard.locator('tbody tr[data-row-key]').evaluateAll((rows) => (
+      rows.map((row) => row.getAttribute('data-row-key'))
+    ));
+    expect(rowKeys).toEqual([
+      `step:${sourceStep.id}`,
+      'human-decision:decision-missing-source-repair',
+      'human-decision:decision-run-level-stop',
+    ]);
+
+    const repairRow = timelineCard.locator(
+      'tr[data-row-key="human-decision:decision-missing-source-repair"]',
+    );
+    await expect(repairRow.getByRole('cell').nth(0)).toHaveText('人工决定');
+    await expect(repairRow.getByRole('cell').nth(1)).toHaveText('—');
+    await expect(repairRow.getByRole('cell').nth(2)).toHaveText('—');
+    await expect(repairRow.getByRole('cell').nth(3)).toHaveText('已提交');
+    await expect(repairRow.getByRole('cell').nth(4)).toHaveText('返修');
+
+    const stopRow = timelineCard.locator(
+      'tr[data-row-key="human-decision:decision-run-level-stop"]',
+    );
+    await expect(stopRow.getByRole('cell').nth(0)).toHaveText('人工决定');
+    await expect(stopRow.getByRole('cell').nth(1)).toHaveText('—');
+    await expect(stopRow.getByRole('cell').nth(2)).toHaveText('—');
+    await expect(stopRow.getByRole('cell').nth(3)).toHaveText('已提交');
+    await expect(stopRow.getByRole('cell').nth(4)).toHaveText('停止');
   });
 
   test('explains a fail-closed cost budget gate without claiming fabricated pricing', async ({ page }) => {
@@ -724,6 +1384,39 @@ test.describe('durable novel autopilot workbench', () => {
     await expect(page.getByRole('button', { name: '返修' })).toBeVisible();
   });
 
+  test('does not expose accept for a stale candidate projected onto an older step', async ({ page }) => {
+    await preparePage(page);
+    const steps = buildSteps();
+    steps[0] = {
+      ...steps[0],
+      candidate_id: steps[0].id,
+      quality_decision: 'manual_review',
+    };
+    steps[steps.length - 1] = {
+      ...steps[steps.length - 1],
+      status: 'failed',
+      candidate_id: null,
+      completed_at: '2026-08-01T05:40:00Z',
+    };
+    await installApiMocks(page, {
+      initialRun: buildRun('waiting_human', {
+        version: 12,
+        active_background_task_id: null,
+        last_error_code: 'chapter_generation_attempts_exhausted',
+      }),
+      steps,
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    await expect(page.getByText('自动流程正在等待人工决定', { exact: true })).toBeVisible();
+    await expect(page.getByText('候选已保存，等待人工复核', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '接受并继续' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '重试' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '返修' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '停止' })).toBeVisible();
+  });
+
   test('shows converged execution failure without exposing accept', async ({ page }) => {
     await preparePage(page);
     await installApiMocks(page, {
@@ -756,11 +1449,13 @@ test.describe('durable novel autopilot workbench', () => {
     await preparePage(page);
     const descriptor = {
       schema_version: 'project-export-artifact/v1',
+      project_id: projectId,
       format: 'txt',
       filename: 'Durable-Autopilot-E2E.txt',
+      content_type: 'text/plain; charset=utf-8',
       chapter_count: 12,
       total_word_count: 86000,
-      content_digest: 'sha256:durable-autopilot-e2e',
+      content_digest: `sha256:${'a'.repeat(64)}`,
     };
     await installApiMocks(page, {
       initialRun: buildRun('completed', {
@@ -779,6 +1474,33 @@ test.describe('durable novel autopilot workbench', () => {
     await expect(page.getByText('运行时间：5分钟 0秒')).toBeVisible();
     const exportCard = page.getByText('最终导出产物').locator('xpath=ancestor::div[contains(@class, "ant-card")]');
     await expect(exportCard.getByText('86,000')).toBeVisible();
-    await expect(page.getByText('sha256:durable-autopilot-e2e')).toBeVisible();
+    await expect(page.getByText(`sha256:${'a'.repeat(64)}`)).toBeVisible();
+  });
+
+  test('rejects a final export descriptor owned by another project', async ({ page }) => {
+    await preparePage(page);
+    const descriptor = {
+      schema_version: 'project-export-artifact/v1',
+      project_id: 'another-project',
+      format: 'txt',
+      filename: 'Other-Project.txt',
+      content_type: 'text/plain; charset=utf-8',
+      chapter_count: 12,
+      total_word_count: 86000,
+      content_digest: `sha256:${'b'.repeat(64)}`,
+    };
+    await installApiMocks(page, {
+      initialRun: buildRun('completed', {
+        final_export_ref: JSON.stringify(descriptor),
+      }),
+      steps: buildSteps().map((step) => ({ ...step, status: 'completed' })),
+    });
+
+    await page.goto(`/project/${projectId}/autopilot`);
+
+    await expect(page.getByText('最终导出产物')).toBeVisible();
+    await expect(page.getByText('无法解析描述符')).toBeVisible();
+    await expect(page.getByText(/结构、项目归属或字段值不符合/)).toBeVisible();
+    await expect(page.getByText('Other-Project.txt')).toHaveCount(0);
   });
 });

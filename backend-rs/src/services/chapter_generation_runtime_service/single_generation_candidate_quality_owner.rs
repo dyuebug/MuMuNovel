@@ -695,7 +695,7 @@ fn calc_rule_grounding_rate(text: &str, world_rules: &str) -> QualityMetricRate 
             grounded_events += 1;
         }
     }
-    let keyword_coverage = matched_keywords.len() as f64 / keywords.len().min(4).max(1) as f64;
+    let keyword_coverage = matched_keywords.len() as f64 / keywords.len().clamp(1, 4) as f64;
     let event_rate = grounded_events as f64 / expected_count as f64;
     let hit_rate = (0.5 * keyword_coverage + 0.5 * event_rate).min(1.0);
     rate_payload(
@@ -763,7 +763,7 @@ fn calc_outline_alignment_rate(text: &str, chapter_outline: &str) -> QualityMetr
         );
     }
 
-    let expected_count = relevant_anchors.min(5).max(1);
+    let expected_count = relevant_anchors.clamp(1, 5);
     let effective_hits = hit_count.min(expected_count);
     let hit_rate = (effective_hits as f64 / expected_count as f64).min(1.0);
     rate_payload(

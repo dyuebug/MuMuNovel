@@ -133,6 +133,7 @@ pub const TASK_RECOVERY_POLICIES: &[TaskRecoveryPolicyEntry] = &[
     },
 ];
 
+#[cfg(test)]
 pub fn has_explicit_recovery_policy(task_type: &str) -> bool {
     TASK_RECOVERY_POLICIES
         .iter()

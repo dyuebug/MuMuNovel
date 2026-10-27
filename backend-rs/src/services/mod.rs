@@ -79,6 +79,8 @@ pub mod prompt_template_service;
 pub(crate) mod r8_eval_fixture;
 #[cfg(test)]
 pub(crate) mod r8_eval_service;
+pub(crate) mod relationship_persistence_service;
+pub(crate) mod relationship_service;
 pub(crate) mod role_model_policy_service;
 pub(crate) mod runtime_metrics_service;
 pub(crate) mod schema_migration_metadata_service;

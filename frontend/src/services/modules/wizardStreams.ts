@@ -12,7 +12,11 @@ import type {
 } from '../../types';
 import { runBackgroundTaskWithPolling } from './wizardBackgroundPolling';
 
-export const wizardStreamApi = {
+type BackgroundTaskPollingRunner = typeof runBackgroundTaskWithPolling;
+
+export const createWizardStreamApi = (
+  runBackgroundTask: BackgroundTaskPollingRunner = runBackgroundTaskWithPolling,
+) => ({
   generateWorldBuildingStream: (
     data: {
       title: string;
@@ -37,7 +41,7 @@ export const wizardStreamApi = {
       reference_research_assets?: ResearchAssetSummary[];
     },
     options?: SSEClientOptions<WorldBuildingResponse>,
-  ) => runBackgroundTaskWithPolling<WorldBuildingResponse>(
+  ) => runBackgroundTask<WorldBuildingResponse>(
     'wizard_world_building',
     undefined,
     data as Record<string, unknown>,
@@ -59,7 +63,7 @@ export const wizardStreamApi = {
       reference_research_assets?: ResearchAssetSummary[];
     },
     options?: SSEClientOptions<GenerateCharactersResponse>,
-  ) => runBackgroundTaskWithPolling<GenerateCharactersResponse>(
+  ) => runBackgroundTask<GenerateCharactersResponse>(
     'wizard_characters',
     data.project_id,
     data as Record<string, unknown>,
@@ -90,7 +94,7 @@ export const wizardStreamApi = {
         asset_type?: string;
       }>;
     }>,
-  ) => runBackgroundTaskWithPolling<{
+  ) => runBackgroundTask<{
     project_id: string;
     main_careers_count: number;
     sub_careers_count: number;
@@ -130,7 +134,7 @@ export const wizardStreamApi = {
       web_research_query?: string;
     },
     options?: SSEClientOptions<GenerateOutlineResponse>,
-  ) => runBackgroundTaskWithPolling<GenerateOutlineResponse>(
+  ) => runBackgroundTask<GenerateOutlineResponse>(
     'wizard_outline',
     data.project_id,
     data as Record<string, unknown>,
@@ -159,7 +163,7 @@ export const wizardStreamApi = {
       model?: string;
     },
     options?: SSEClientOptions<WorldBuildingResponse>,
-  ) => runBackgroundTaskWithPolling<WorldBuildingResponse>(
+  ) => runBackgroundTask<WorldBuildingResponse>(
     'world_regenerate',
     projectId,
     (data || {}) as Record<string, unknown>,
@@ -174,4 +178,6 @@ export const wizardStreamApi = {
     {},
     options,
   ),
-};
+});
+
+export const wizardStreamApi = createWizardStreamApi();

@@ -723,9 +723,7 @@ fn build_outline_relationship_state_ledger_items(
         if !relationship_name.is_empty() {
             fragments.push(relationship_name.clone());
         }
-        if !description.is_empty()
-            && description.to_ascii_lowercase() != relationship_name.to_ascii_lowercase()
-        {
+        if !description.is_empty() && !description.eq_ignore_ascii_case(&relationship_name) {
             fragments.push(description);
         }
         if fragments.is_empty() {
@@ -1588,10 +1586,11 @@ mod tests {
     use sea_orm::{
         ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, Schema, Set,
     };
+    use std::collections::HashMap;
 
     use super::{
-        build_outline_continue_prompt_context, build_recent_outlines_context,
-        OutlineContinuePromptContext,
+        build_outline_continue_prompt_context, build_outline_relationship_state_ledger_items,
+        build_recent_outlines_context, OutlineContinuePromptContext,
     };
     use crate::models::{
         career, character, character_career, foreshadow, organization, organization_member,
@@ -1670,6 +1669,37 @@ mod tests {
         assert!(context.contains("涉及组织：夜巡司"));
         assert!(context.contains("叙事目标：拿到名单"));
         assert!(context.contains("场景：城门雨巷；夜巡司偏厅"));
+    }
+
+    #[test]
+    fn relationship_state_ledger_deduplicates_case_insensitive_description() {
+        let timestamp =
+            NaiveDateTime::parse_from_str("1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let relationships = vec![relationship::Model {
+            id: "relationship-1".to_string(),
+            project_id: "project-1".to_string(),
+            character_from_id: "character-1".to_string(),
+            character_to_id: "character-2".to_string(),
+            relationship_type_id: None,
+            relationship_name: Some("ALLY".to_string()),
+            intimacy_level: 80,
+            status: "active".to_string(),
+            description: Some("ally".to_string()),
+            started_at: None,
+            ended_at: None,
+            source: "test".to_string(),
+            created_at: timestamp,
+            updated_at: Some(timestamp),
+        }];
+        let character_names = HashMap::from([
+            ("character-1".to_string(), "Alice".to_string()),
+            ("character-2".to_string(), "Bob".to_string()),
+        ]);
+
+        let ledger =
+            build_outline_relationship_state_ledger_items(&relationships, &character_names);
+
+        assert_eq!(ledger, vec!["Alice/Bob: ALLY"]);
     }
 
     #[tokio::test]

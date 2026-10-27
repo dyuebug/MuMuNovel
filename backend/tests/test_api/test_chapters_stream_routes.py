@@ -23,7 +23,6 @@ from tests.test_support import (
     chapter_regeneration_route_test_adapter as chapter_regeneration_routes_api,
 )
 
-pytestmark = pytest.mark.asyncio
 
 @pytest.mark.parametrize(
     ("outline_mode", "expected_builder"),

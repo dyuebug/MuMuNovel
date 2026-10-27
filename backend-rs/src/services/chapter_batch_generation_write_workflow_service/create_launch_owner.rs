@@ -11,8 +11,8 @@ pub(crate) use self::persistence_dispatch_owner::{
 };
 #[cfg(test)]
 pub(crate) use self::persistence_dispatch_owner::{
-    build_batch_generation_task_active_model, BatchGenerationCreateLaunchPersistencePlan,
-    BatchGenerationTaskPersistenceSeed, PreparedBatchGenerationCreateWorkflowLaunch,
+    BatchGenerationCreateLaunchPersistencePlan, BatchGenerationTaskPersistenceSeed,
+    PreparedBatchGenerationCreateWorkflowLaunch,
 };
 pub(crate) use self::startup_seed_owner::build_batch_generation_create_startup_seed_owner_contract;
 #[cfg(test)]
@@ -83,7 +83,7 @@ pub(crate) fn build_batch_generation_create_launch_owner_contract() -> Value {
                 "build_batch_generation_runtime_state_payload_from_parts",
                 "build_batch_generation_runtime_state_payload_from_parts_with_explicit_payload",
                 "resolve_batch_generation_create_effective_style_id",
-                "prepare_generation_execution_config"
+                "prepare_role_aware_generation_execution_config"
             ]
         },
         "active_consumers": [

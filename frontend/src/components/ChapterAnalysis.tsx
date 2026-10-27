@@ -14,13 +14,15 @@ import {
   EditOutlined
 } from '@ant-design/icons';
 import type { AnalysisTask, ChapterAnalysisResponse } from '../types';
-import { chapterApi } from '../services/modularApi';
+import { chapterApi } from '../services/modules/chapters';
+import { trackedChapterApi } from '../features/chapters/trackedClient';
 import { getAxiosErrorStatus, isRequestCancelledError, silentRequestConfig } from '../services/core/httpClient';
 import { getQualityTrendLabel } from '../utils/storyCreationQualitySummary';
-import { MAX_CONSECUTIVE_TASK_POLL_ERRORS } from '../utils/taskPolling';
 import { isAnalysisTaskRetrying } from '../utils/analysisTasks';
+import { startChapterAnalysisPolling } from '../features/chapters/analysisPollingRuntime';
 import InlineDeferredPanel from './InlineDeferredPanel';
 import WorkflowEntryFallback from './WorkflowEntryFallback';
+import { getApiErrorMessage } from '../utils/httpError';
 
 const { Text } = Typography;
 
@@ -257,9 +259,8 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
   const [draftContent, setDraftContent] = useState('');
   const [newGeneratedContent, setNewGeneratedContent] = useState('');
   const [newContentWordCount, setNewContentWordCount] = useState(0);
-  const pollIntervalRef = useRef<number | null>(null);
+  const stopPollingRuntimeRef = useRef<(() => void) | null>(null);
   const pollTimeoutRef = useRef<number | null>(null);
-  const pollErrorCountRef = useRef(0);
   const requestAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const draftPreviewRequestIdRef = useRef(0);
@@ -268,15 +269,12 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
   const analysisRef = useRef<ChapterAnalysisResponse | null>(null);
 
   const stopPolling = () => {
-    if (pollIntervalRef.current) {
-      window.clearInterval(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
+    stopPollingRuntimeRef.current?.();
+    stopPollingRuntimeRef.current = null;
     if (pollTimeoutRef.current) {
       window.clearTimeout(pollTimeoutRef.current);
       pollTimeoutRef.current = null;
     }
-    pollErrorCountRef.current = 0;
   };
 
   const abortActiveRequest = () => {
@@ -308,8 +306,8 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
       draftPreviewRequestIdRef.current += 1;
       draftApplyRequestIdRef.current += 1;
       window.removeEventListener('resize', handleResize);
-      abortActiveRequest();
       stopPolling();
+      abortActiveRequest();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, chapterId]);
@@ -362,6 +360,11 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
 
   const fetchAnalysisStatus = async () => {
     const abortController = beginRequest();
+    const isRequestCurrent = () => (
+      !abortController.signal.aborted
+      && requestAbortRef.current === abortController
+      && mountedRef.current
+    );
 
     try {
       setLoading(true);
@@ -374,15 +377,17 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
         return;
       }
 
-      const taskData: AnalysisTask = await chapterApi.getChapterAnalysisStatus(
+      const taskData: AnalysisTask = await trackedChapterApi.getChapterAnalysisStatus(
         chapterId,
         chapterData?.project_id || chapterInfo?.project_id,
         { signal: abortController.signal },
+        isRequestCurrent,
       );
 
-      if (abortController.signal.aborted || requestAbortRef.current !== abortController || !mountedRef.current) {
+      if (!isRequestCurrent()) {
         return;
       }
+      setLoading(false);
 
       if (taskData.status === 'none' || !taskData.has_task) {
         updateTask(null);
@@ -415,8 +420,16 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
     }
   };
 
-  const fetchAnalysisResult = async () => {
+  const fetchAnalysisResult = async (
+    isOwnerActive: () => boolean = () => mountedRef.current,
+  ) => {
     const abortController = beginRequest();
+    const isRequestCurrent = () => (
+      isOwnerActive()
+      && !abortController.signal.aborted
+      && requestAbortRef.current === abortController
+      && mountedRef.current
+    );
 
     try {
       const data: ChapterAnalysisResponse = await chapterApi.getChapterAnalysis(
@@ -424,7 +437,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
         false,
         silentRequestConfig({ signal: abortController.signal }),
       );
-      if (abortController.signal.aborted || requestAbortRef.current !== abortController || !mountedRef.current) {
+      if (!isRequestCurrent()) {
         return;
       }
       if (!data?.analysis) {
@@ -454,71 +467,71 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
 
   const startPolling = () => {
     stopPolling();
-    pollErrorCountRef.current = 0;
-
-    const poll = async () => {
-      const abortController = beginRequest();
-
-      try {
-        const taskData: AnalysisTask = await chapterApi.getChapterAnalysisStatus(
-          chapterId,
-          chapterInfo?.project_id,
-          { signal: abortController.signal },
+    stopPollingRuntimeRef.current = startChapterAnalysisPolling({
+      pollTask: async (isOwnerActive) => {
+        const abortController = beginRequest();
+        const isRequestCurrent = () => (
+          isOwnerActive()
+          && !abortController.signal.aborted
+          && requestAbortRef.current === abortController
+          && mountedRef.current
         );
-        if (abortController.signal.aborted || requestAbortRef.current !== abortController || !mountedRef.current) {
-          return;
-        }
-        pollErrorCountRef.current = 0;
-        if (taskData.status === 'none' || !taskData.has_task) {
-          updateTask(null);
-          updateAnalysis(null);
-          return;
-        }
-        updateTask(taskData);
-
-        if (taskData.status === 'completed') {
-          stopPolling();
-          await fetchAnalysisResult();
-          await loadChapterInfo();
-        } else if (taskData.status === 'failed') {
-          if (isAnalysisTaskRetrying(taskData)) {
-            return;
+        try {
+          return await trackedChapterApi.getChapterAnalysisStatus(
+            chapterId,
+            chapterInfo?.project_id,
+            { signal: abortController.signal },
+            isRequestCurrent,
+          );
+        } finally {
+          if (requestAbortRef.current === abortController) {
+            requestAbortRef.current = null;
           }
+        }
+      },
+      isRetrying: isAnalysisTaskRetrying,
+      isCancelledError: isRequestCancelledError,
+      onTask: updateTask,
+      onMissingTask: () => {
+        updateTask(null);
+        updateAnalysis(null);
+      },
+      onCompleted: async (_taskData, isOwnerActive) => {
+        try {
+          await fetchAnalysisResult(isOwnerActive);
+          if (!isOwnerActive()) return;
 
+          const chapterRequest = beginRequest();
+          try {
+            await loadChapterInfo(chapterRequest.signal);
+          } finally {
+            if (requestAbortRef.current === chapterRequest) {
+              requestAbortRef.current = null;
+            }
+          }
+        } finally {
           stopPolling();
-          setError(taskData.auto_recovered
-            ? (taskData.error_message || '\u5206\u6790\u4efb\u52a1\u5df2\u81ea\u52a8\u6062\u590d\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5')
-            : (taskData.error_message || '\u5206\u6790\u5931\u8d25'));
         }
-      } catch (err) {
-        if (isRequestCancelledError(err) || abortController.signal.aborted) {
-          return;
-        }
-        pollErrorCountRef.current += 1;
-        console.error('Failed to poll chapter analysis status:', err);
-        if (pollErrorCountRef.current < MAX_CONSECUTIVE_TASK_POLL_ERRORS) {
-          return;
-        }
+      },
+      onFailed: (taskData) => {
+        setError(taskData.auto_recovered
+          ? (taskData.error_message || '\u5206\u6790\u4efb\u52a1\u5df2\u81ea\u52a8\u6062\u590d\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5')
+          : (taskData.error_message || '\u5206\u6790\u5931\u8d25'));
         stopPolling();
-        if (mountedRef.current) {
+      },
+      onPollingError: (error, exhausted) => {
+        console.error('Failed to poll chapter analysis status:', error);
+        if (exhausted && mountedRef.current) {
+          stopPolling();
           setError('\u7ae0\u8282\u5206\u6790\u72b6\u6001\u540c\u6b65\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u5237\u65b0\u91cd\u8bd5');
           message.error('\u7ae0\u8282\u5206\u6790\u72b6\u6001\u540c\u6b65\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u5237\u65b0\u91cd\u8bd5');
         }
-      } finally {
-        if (mountedRef.current && requestAbortRef.current === abortController) {
-          requestAbortRef.current = null;
-        }
-      }
-    };
-
-    void poll();
-    pollIntervalRef.current = window.setInterval(() => {
-      void poll();
-    }, 2000);
+      },
+    });
 
     pollTimeoutRef.current = window.setTimeout(() => {
-      abortActiveRequest();
       stopPolling();
+      abortActiveRequest();
     }, 300000);
   };
 
@@ -536,7 +549,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
         return;
       }
 
-      await chapterApi.triggerChapterAnalysis(
+      await trackedChapterApi.triggerChapterAnalysis(
         chapterId,
         chapterData?.project_id || chapterInfo?.project_id,
       );
@@ -883,7 +896,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
       }
       const error = err as Error & { response?: { status?: number; data?: { detail?: string } } };
       const status = error.response?.status;
-      const detail = error.response?.data?.detail || error.message;
+      const detail = getApiErrorMessage(error, '自动修订草稿应用失败');
 
       if (status === 409 && !allowStale) {
         Modal.confirm({

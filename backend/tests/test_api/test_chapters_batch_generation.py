@@ -35,7 +35,6 @@ from tests.test_support import (
     batch_generation_run_wiring_test_adapter as batch_generation_run_wiring_service,
 )
 
-pytestmark = pytest.mark.asyncio
 
 async def test_should_create_single_chapter_background_generation_task_via_generation_route_compat(
     chapters_client,

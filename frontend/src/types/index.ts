@@ -610,6 +610,111 @@ export interface ActiveStoryRepairPayload extends StoryRepairGuidance {
   updated_at?: string | null;
 }
 
+export type BackgroundTaskRuntimeStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface BackgroundTaskFailedChapter {
+  chapter_id?: string | null;
+  chapter_number?: number | null;
+  title?: string | null;
+  error?: string | null;
+  retry_count?: number | null;
+  phase?: string | null;
+  quality_gate_status?: string | null;
+  quality_gate_decision?: string | null;
+  quality_gate_label?: string | null;
+  quality_gate_failed_metrics?: string[] | null;
+  [key: string]: unknown;
+}
+
+export type ChapterBatchManualReviewInfo = {
+  label: string;
+  message: string;
+  failedMetrics: string[];
+};
+
+const isNonEmptyBackgroundTaskText = (value: unknown): value is string => (
+  typeof value === 'string' && value.trim().length > 0
+);
+
+export const getBatchManualReviewInfo = (
+  failedChapters?: Array<BackgroundTaskFailedChapter> | null,
+  fallbackErrorMessage?: string | null,
+  terminalReason?: string | null,
+  terminalLabel?: string | null,
+  reviewRequired?: boolean | null,
+  mode: 'batch' | 'single' = 'single',
+): ChapterBatchManualReviewInfo | null => {
+  const matched = (failedChapters || []).find((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const decision = typeof item.quality_gate_decision === 'string'
+      ? item.quality_gate_decision.trim().toLowerCase()
+      : '';
+    return decision === 'manual_review';
+  });
+
+  const fallback = String(fallbackErrorMessage || '').trim();
+  const isManualReviewTerminal = reviewRequired === true
+    || String(terminalReason || '').trim().toLowerCase() === 'manual_review';
+  const defaultLabel = mode === 'batch' ? '已生成，建议优化' : '需人工复核';
+  const defaultMessage = mode === 'batch'
+    ? '已生成，建议优化：当前内容已生成并保留，可根据质量提示决定是否进一步优化。'
+    : '需人工复核：当前候选稿需要人工复核后再决定是否保存。';
+
+  if (!matched && !isManualReviewTerminal) {
+    if (!fallback) return null;
+    if (!fallback.startsWith('需复核:') && !fallback.toLowerCase().includes('manual review')) {
+      return null;
+    }
+    return { label: defaultLabel, message: fallback, failedMetrics: [] };
+  }
+
+  const label = isNonEmptyBackgroundTaskText(terminalLabel)
+    ? terminalLabel.trim()
+    : matched && isNonEmptyBackgroundTaskText(matched.quality_gate_label)
+      ? matched.quality_gate_label.trim()
+      : defaultLabel;
+  const message = matched && isNonEmptyBackgroundTaskText(matched.error)
+    ? matched.error.trim()
+    : fallback || defaultMessage;
+  const failedMetrics = matched && Array.isArray(matched.quality_gate_failed_metrics)
+    ? matched.quality_gate_failed_metrics.filter(
+      (item): item is string => isNonEmptyBackgroundTaskText(item),
+    )
+    : [];
+
+  return { label, message, failedMetrics };
+};
+
+export interface BackgroundTaskUpsertInput {
+  task_id: string;
+  task_type?: string | null;
+  project_id?: string | null;
+  status?: BackgroundTaskRuntimeStatus;
+  progress?: number;
+  message?: string;
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+  stage_code?: string | null;
+  execution_mode?: 'interactive' | 'auto' | null;
+  workflow_scope?: string | null;
+  checkpoint?: Record<string, unknown> | null;
+  failed_chapters?: BackgroundTaskFailedChapter[] | null;
+  active_story_repair_payload?: ActiveStoryRepairPayload | null;
+  terminal_reason?: string | null;
+  terminal_label?: string | null;
+  review_required?: boolean | null;
+  can_resume?: boolean | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
 export interface ChapterQualityMetrics {
   overall_score: number;
   conflict_chain_hit_rate: number;
@@ -1097,16 +1202,6 @@ export interface WizardBasicInfo {
   careers_research_query?: string;
   characters_research_query?: string;
   outline_research_query?: string;
-}
-
-// API 错误响应类型
-export interface ApiError {
-  response?: {
-    data?: {
-      detail?: string;
-    };
-  };
-  message?: string;
 }
 
 // 章节分析任务相关类型

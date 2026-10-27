@@ -478,6 +478,12 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
   `failure_diagnostic` to explain why no Accept action is available. A
   non-retryable failure or exhausted transient-provider budget keeps the Run
   in no-candidate `waiting_human`, with Retry/Repair/Stop only.
+- A no-candidate Provider, configuration, context, or parse failure MUST persist
+  Step `quality_decision=NULL`. Scheduling another attempt is an orchestration
+  action, not a model quality decision. Chapter Generate MUST also preserve the
+  stable source failure code when its attempt budget is exhausted; reserve
+  `chapter_generation_attempts_exhausted` for a complete quality-failed candidate
+  that was actually persisted for manual review.
 - Failure counters are mutually exclusive. `Provider` increments the provider
   counter and clears the quality counter; `Quality` does the inverse; `None`
   increments neither. Context and response-invalid failures use `None` and
@@ -518,6 +524,10 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
 - PostgreSQL `timestamp without time zone` values are UTC by convention. The API
   adds `Z`; the frontend uses standard `Date` parsing and browser local-time
   rendering. Do not manually add eight hours in the frontend.
+- A repository terminal-failure transaction MUST derive Run `updated_at`, Step
+  `updated_at`, and Step `completed_at` from the same `Utc::now().naive_utc()`
+  value. The API then serializes that stored UTC instant; neither repository
+  reloads nor frontend polling may invent a newer failure time.
 - If a claimed tick returns an execution error before its Adapter can commit a
   terminal outcome, the background-task boundary MUST atomically fail the
   running Step and move the owned Run to no-candidate `waiting_human`. The
@@ -532,17 +542,19 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
 |---|---|
 | Complete candidate fails final quality attempt | Insert manual candidate, set `candidate_id`, Run `waiting_human`, reason `chapter_generation_attempts_exhausted` or `chapter_repair_manual_review` |
 | Runtime retry candidate has lifecycle `chapter_status=draft` | Persist the manual candidate with repository-owned accepted target `completed`; do not reject it as invalid config |
-| Provider timeout without candidate | No candidate row; reason `chapter_*_provider_timeout`; `retryable=true` |
+| Provider timeout without candidate | No candidate row; Step `quality_decision=NULL`; reason `chapter_*_provider_timeout`; `retryable=true` |
 | HTTP 429 without candidate | No candidate row; reason `chapter_*_provider_rate_limited`; `http_status=429` |
 | HTTP 5xx without candidate | No candidate row; reason `chapter_*_provider_upstream_unavailable`; `http_status` retained if known |
 | Authentication/configuration failure | No candidate row; `retryable=false`; enter no-candidate `waiting_human` immediately |
 | Response cannot be parsed or validated | No candidate row; counter kind `None`; enter no-candidate `waiting_human` immediately |
 | Step facts or business context are invalid | No candidate row; counter kind `None`; enter no-candidate `waiting_human` immediately |
 | Provider transient retry budget is exhausted | No candidate row; enter no-candidate `waiting_human`; expose Retry/Repair/Stop only |
+| Chapter Generate call fails on its final allowed attempt | Keep the stable call/configuration failure code and `quality_decision=NULL`; do not reuse the complete-candidate exhaustion code |
 | Crafted Accept for no-candidate failure | Return `409 human_decision_candidate_unavailable`; keep Run `waiting_human`; do not change guidance/version or create a task |
 | Persisted or recomputed candidate digest differs | Reject persistence or Accept before writing the accepted chapter |
 | User chooses Repair for a generated candidate | Preserve candidate, save private guidance, schedule the next `chapter_generate` attempt |
 | Stored UTC value `2026-08-01T05:34:58` | API returns `2026-08-01T05:34:58Z`; Workbench in Asia/Shanghai displays `2026/8/1 13:34:58` |
+| Run and Step are failed by one repository transaction | Run `updated_at` equals Step `updated_at` and Step `completed_at` before DTO serialization |
 | Claimed tick fails before terminal persistence | Atomically fail the running Step, clear Run ownership/cursor, set `novel_autopilot_execution_failed`, enter no-candidate `waiting_human`, and advance Run/Step times |
 
 ### 5. Good / Base / Bad Cases
@@ -552,7 +564,7 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
   that matches Run `last_error_code` and Step `error_code`.
 - **Good**: A Provider 503 returns a stable upstream-unavailable reason and a
   sanitized diagnostic with provider/model/status, but no chapter body or raw
-  error message.
+  error message and no quality decision.
 - **Good**: A response-invalid failure enters no-candidate `waiting_human`
   without incrementing Provider or Quality counters and without exposing
   Accept.
@@ -568,6 +580,9 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
 - **Bad**: Copying `generated.chapter_status` into the manual candidate target;
   the real runtime emits `draft` for quality retry even though the accepted
   chapter must become `completed`.
+- **Bad**: Persisting `quality_decision=retry` merely because the coordinator
+  will schedule another Provider attempt, or replacing the final Provider error
+  with a candidate-exhaustion code when no candidate exists.
 
 ### 6. Tests Required
 
@@ -583,6 +598,9 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
 - Counter tests proving Provider, Quality, and None update only their intended
   budgets; typed-status tests proving ports and bare numeric identifiers are not
   misclassified.
+- Generate/Analyze/Repair failure tests proving no-candidate failures keep
+  `quality_decision=NULL`, while complete-candidate quality retry and manual
+  review continue to persist their actual quality decisions.
 - Candidate integrity tests proving persistence and Accept reject all digest
   mismatches, plus coordinator tests proving ChapterGenerate Repair schedules a
   guided generation attempt.
@@ -594,6 +612,8 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
   survive and complete metrics, prompt, body, raw response, and API keys do not.
 - API tests proving non-null Run/Step times end in `Z` and null times remain
   `null`.
+- Repository tests proving one failure commit gives Run `updated_at`, Step
+  `updated_at`, and Step `completed_at` the same UTC value.
 - Workbench E2E with fixed `Asia/Shanghai` timezone proving UTC `Z` values show
   as local Beijing time and provider no-candidate failures do not expose Accept.
 - Repository and Workbench tests proving an unexpected claimed-tick failure
@@ -605,7 +625,11 @@ response: 409 { code: "human_decision_candidate_unavailable", detail: ... }
 #### Wrong
 
 ```rust
-finish_failure("chapter_repair_provider_failed", waiting_human = true);
+finish_failure(
+    "chapter_repair_provider_failed",
+    waiting_human = true,
+    quality_decision = Some(Retry), // Wrong: no quality result exists.
+);
 json!({ "message": raw_provider_error, "candidate_id": null });
 manual_candidate.chapter_status = generated.chapter_status; // retry => draft
 // The UI hides Accept, but the API accepts any waiting_human Run.
@@ -621,8 +645,216 @@ let counter_kind = if diagnostic.counts_as_provider_failure() {
 } else {
     NovelAutopilotFailureCounterKind::None
 };
-finish_failure(reason_code, counter_kind, waiting_human, Some(diagnostic));
+finish_failure(
+    reason_code,
+    counter_kind,
+    waiting_human,
+    quality_decision = None,
+    Some(diagnostic),
+);
 ensure_accept_decision_available(&db, &path, &user_id, &run).await?;
 // The repository, not the runtime lifecycle, owns the accepted target status.
 persist_manual_candidate(candidate_without_target_status, "completed").await?;
+```
+
+## Scenario: Audit accepted human decisions and merge them into the Run timeline
+
+### 1. Scope / Trigger
+
+Use this contract when changing the human-decision repository transaction, the
+`novel_autopilot_human_decisions` migration/entity, the Step-history response,
+or the Workbench timeline. The audit is immutable operational history; it is
+not a Step, replay command, recovery source, or proof that later scheduling
+succeeded.
+
+### 2. Signatures
+
+```text
+Table: novel_autopilot_human_decisions
+Primary key: id VARCHAR(36)
+Run foreign key: run_id -> novel_autopilot_runs.id ON DELETE CASCADE
+Optional Step foreign key:
+  source_step_id -> novel_autopilot_step_runs.id ON DELETE SET NULL
+Stable read index: (run_id, created_at, id)
+Alembic target_metadata model:
+  migrator_app.models.NovelAutopilotHumanDecision
+
+Stored fields:
+  actor_user_id VARCHAR(100)
+  decision VARCHAR(32) = accept | retry | repair | stop
+  guidance_digest VARCHAR(128) NULL
+  run_version_before/after BIGINT
+  run_epoch_before/after BIGINT
+  created_at TIMESTAMP (UTC by convention)
+```
+
+```rust
+ApplyNovelAutopilotHumanDecision {
+    run_id: String,
+    user_id: String,
+    expected_version: i64,
+    decision: NovelAutopilotHumanDecision,
+    guidance: Option<NovelAutopilotHumanDecisionGuidance>,
+}
+
+NovelAutopilotRepository::apply_human_decision_owned(db, input)
+NovelAutopilotRepository::list_human_decisions_owned(db, run_id, user_id)
+```
+
+`GET /projects/{project_id}/novel-autopilot-runs/{run_id}/steps` retains its
+existing `items` and adds this allowlisted field:
+
+```json
+{
+  "human_decisions": [{
+    "id": "uuid",
+    "decision": "accept",
+    "source_step_id": "uuid-or-null",
+    "run_version_before": 17,
+    "run_version_after": 18,
+    "run_epoch_before": 3,
+    "run_epoch_after": 4,
+    "has_guidance": false,
+    "created_at": "2026-08-07T03:58:33Z"
+  }]
+}
+```
+
+### 3. Contracts
+
+- Only a project-owned `waiting_human` Run with the exact `expected_version`
+  may enter `apply_human_decision_owned`. Decision-specific checks, including
+  Accept candidate availability, remain mandatory before this command.
+- Optional private guidance update, Run CAS transition, and immutable audit
+  insert commit in one database transaction. Any failed update, invalid private
+  snapshot, CAS miss, or audit insert rolls all three back.
+- `accept`, `retry`, and `repair` transition the Run to `queued`; `stop`
+  transitions it to `cancelled`. The command preserves the existing transition
+  field semantics and does not change routing, candidate, or budget rules.
+- A decision without guidance advances Run version and epoch by one. A decision
+  with guidance preserves the existing two-fence behavior: guidance advances
+  both once, then the decision transition advances both once. The audit records
+  the original before values and final after values.
+- The audit captures the latest Step as `source_step_id` when present. A missing
+  or later-deleted Step is valid Run-level history and must render safely.
+- Scheduling occurs only after the transaction commits. If task creation or
+  binding fails and the existing compensation returns the Run to
+  `waiting_human`, the accepted decision audit remains immutable.
+- The decision command returns the exact Run snapshot selected inside the
+  transaction by final status, version, and epoch. Do not reload the latest Run
+  without those fences after commit and attach the original decision to that
+  potentially newer scheduling lease.
+- Rejected stale, illegal-state, non-owner, and no-candidate requests create no
+  audit. Two distinct accepted requests create two records; do not upsert or
+  infer deduplication from decision type.
+- Public projection exposes only the JSON fields above. Never return
+  `actor_user_id`, `guidance_digest`, guidance content, chapter content, prompt,
+  reasoning, credentials, provider payloads, or raw errors.
+- Human-decision history is owner-scoped before querying and is ordered by
+  `created_at`, then `id`. PostgreSQL timestamps use the same UTC `Z` conversion
+  as Run/Step times. Historical Runs return `human_decisions: []`.
+- Step history uses `created_at`, `attempt`, then `id` as its stable ascending
+  order. Any consumer that selects the latest Step from the list must therefore
+  agree with the descending source-Step audit lookup on the final `id` tie-break.
+- Every migration-owned table must also be registered in
+  `migrator_app.models.load_all_models()` so Alembic `target_metadata` does not
+  misclassify it as an extra database table during future autogeneration.
+- The frontend treats `human_decisions` as additive and uses
+  `response.human_decisions ?? []` for old-backend rolling compatibility. It
+  parses RFC3339 values and merges Step and decision rows by numeric occurrence
+  time, event kind, and row id. Do not compare timestamp strings: optional or
+  variable-length fractional seconds are not chronologically lexicographic.
+  Human rows display `人工决定`, `已提交`, and the mapped action; source Step
+  context supplies chapter, attempt, and Tooltip when available.
+- For the same Run id, frontend state accepts only non-decreasing Run versions;
+  a poll started before a successful mutation cannot replace its newer Run,
+  Steps, or decision history. Shared project-data refreshes deduplicate only the
+  same project and business revision. A newer revision waits for any older
+  in-flight refresh, then performs a trailing refresh of its own.
+- Never reconstruct old decision types from access-log timestamps or later Run
+  state. Unknown historical request bodies remain unknown and are not backfilled.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+|---|---|
+| Owner submits a valid decision without guidance | Transition and one audit commit; version/epoch advance by one |
+| Owner submits a valid decision with guidance | Private guidance, transition, and one audit commit; version/epoch advance by two |
+| Decision is `stop` | Audit commits with final `cancelled` fences; no background Tick is created |
+| `expected_version` is stale or Run is not `waiting_human` | Reject; no guidance, Run mutation, or audit |
+| Accept candidate validation fails | Return the existing stable conflict; no audit |
+| Audit insert fails after guidance or Run updates | Roll back the complete transaction |
+| Scheduling fails after a committed retry/repair/accept | Keep the audit; apply only the existing scheduling compensation to Run state |
+| Caller does not own project/Run | Return not-found; do not reveal or query visible audit history |
+| Historical Run has no audit rows | Return `human_decisions: []`; render the existing Step-only timeline |
+| Old backend omits `human_decisions` | Frontend normalizes to `[]` without failing load/refresh/create |
+| Source Step is missing | Render a Run-level human event with safe empty chapter/attempt context |
+
+### 5. Good / Base / Bad Cases
+
+- **Good**: A quality-exhausted Step is followed by a persisted Accept event and
+  then ChapterAnalyze, so the timeline explains why execution resumed.
+- **Good**: Retry re-enters a human gate and a later Accept creates a second
+  immutable event; both retain their own fences and chronological position.
+- **Base**: An older Run has no audit records, or an older backend omits the
+  additive field; the Workbench continues to display Steps normally.
+- **Bad**: Model a human decision as another Step, because that corrupts attempt,
+  quality, and budget semantics.
+- **Bad**: Commit the Run before inserting the audit, or delete an accepted audit
+  when later task scheduling fails.
+- **Bad**: Label an old request `retry` or `repair` when its request body was not
+  retained; timestamps alone do not establish the decision type.
+
+### 6. Tests Required
+
+- Migration metadata tests must pin the Alembic head and Rust catalog, replay
+  the new DDL, and assert both foreign keys, the stable read index, and downgrade.
+- Python migrator registry tests must assert the SQLAlchemy model is loaded into
+  `Base.metadata` with matching columns, foreign keys, and index.
+- Repository tests must cover decisions with and without guidance, consecutive
+  valid decisions, Stop, stale version, illegal state, non-owner access, and a
+  forced audit-insert failure that rolls back guidance and all Run fences.
+- API tests must cover an empty historical list, owner/non-owner visibility,
+  Accept-without-candidate rejection, the exact public allowlist, and scheduling
+  failure that retains the already accepted audit.
+- Frontend reducer/hook tests or E2E must cover the old-backend missing-field
+  fallback and Step/decision stable merge with source and missing-source context.
+- Workbench E2E must use confirmed history only for real incident timestamps.
+  Multiple-decision display fixtures must be explicitly synthetic when the real
+  request body is unknown.
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```rust
+let run = transition_owned(db, run_id, user_id, version, Queued).await?;
+schedule_tick(&run).await?;
+insert_human_decision_audit(db, request, &run).await?;
+// A scheduling or insert failure leaves untraceable partial state.
+```
+
+```typescript
+const decisions = response.human_decisions;
+// Breaks when a rolling deployment still serves the old response shape.
+```
+
+#### Correct
+
+```rust
+let run = NovelAutopilotRepository::apply_human_decision_owned(
+    db,
+    command_with_normalized_private_guidance,
+)
+.await?; // guidance + Run CAS + audit are one transaction
+
+schedule_existing_tick(&run).await?; // post-commit; audit survives compensation
+```
+
+```typescript
+const humanDecisions = response.human_decisions ?? [];
+const rows = mergeStepsAndHumanDecisionsByStableOccurrenceTime(
+  response.items,
+  humanDecisions,
+);
 ```

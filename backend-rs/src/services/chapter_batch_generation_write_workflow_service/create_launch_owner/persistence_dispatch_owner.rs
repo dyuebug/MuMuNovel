@@ -126,41 +126,6 @@ impl BatchGenerationTaskPersistenceSeed {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn build_batch_generation_task_active_model(
-    id: String,
-    project_id: String,
-    user_id: String,
-    start_chapter_number: i32,
-    chapter_count: i32,
-    chapter_ids: Value,
-    style_id: Option<i32>,
-    target_word_count: i32,
-    enable_analysis: bool,
-    total_chapters: i32,
-    current_chapter_id: Option<String>,
-    current_chapter_number: Option<i32>,
-    max_retries: i32,
-    now: NaiveDateTime,
-) -> batch_generation_task::ActiveModel {
-    BatchGenerationTaskPersistenceSeed {
-        id,
-        project_id,
-        user_id,
-        start_chapter_number,
-        chapter_count,
-        chapter_ids,
-        style_id,
-        target_word_count,
-        enable_analysis,
-        total_chapters,
-        current_chapter_id,
-        current_chapter_number,
-        max_retries,
-    }
-    .into_active_model(now)
-}
-
 #[derive(Debug)]
 pub(crate) struct BatchGenerationCreateLaunchPersistencePlan {
     pub(crate) task_seed: BatchGenerationTaskPersistenceSeed,
@@ -199,7 +164,7 @@ impl PreparedBatchGenerationCreateWorkflowLaunch {
         let web_research_default = SettingsService::resolve_web_research_enabled(db, user_id)
             .await
             .map_err(|error| CreateBatchGenerationWriteWorkflowError::Config(error.to_string()))?;
-        let request_runtime_state = request.into_request_runtime_state(web_research_default);
+        let request_runtime_state = request.request_runtime_state(web_research_default);
         let model_override = request_runtime_state.model_override.clone();
         let compat_options = request_runtime_state.compat_options.clone();
         let mut runtime_seed = BatchGenerationCreateRuntimeSeed::prepare(

@@ -1,5 +1,6 @@
-import { getBatchManualReviewInfo } from '../services/modularApi';
+import { getBatchManualReviewInfo } from '../features/background-tasks/model/chapterTaskProjection';
 import { getTaskTypeLabel, type TrackedBackgroundTask } from '../store/backgroundTasks';
+export { getTaskDestination } from '../utils/backgroundTaskRouting';
 
 const statusMeta: Record<TrackedBackgroundTask['status'], { color: string; label: string }> = {
   pending: { color: 'default', label: '排队中' },
@@ -282,49 +283,6 @@ export const getTaskCheckpointTags = (task: TrackedBackgroundTask): FailureReaso
   return tags;
 };
 
-
-export const getTaskDestination = (task: TrackedBackgroundTask): string | null => {
-  if (!task.projectId) {
-    if (task.taskType.startsWith('wizard_')) return '/wizard';
-    if (task.taskType.startsWith('inspiration_')) return `/inspiration?task_id=${encodeURIComponent(task.taskId)}`;
-    if (task.taskType.startsWith('book_import_')) return '/projects?view=book-import';
-    if (task.taskType.startsWith('polish_')) return '/projects';
-    return null;
-  }
-
-  switch (task.taskType) {
-    case 'careers_generate_system':
-    case 'wizard_career_system':
-      return `/project/${task.projectId}/careers`;
-    case 'character_generate':
-    case 'wizard_characters':
-      return `/project/${task.projectId}/characters`;
-    case 'organization_generate':
-      return `/project/${task.projectId}/organizations`;
-    case 'world_regenerate':
-    case 'wizard_world_building':
-      return `/project/${task.projectId}/world-setting`;
-    case 'outline_generate':
-    case 'outline_expand':
-    case 'outline_batch_expand':
-    case 'wizard_outline':
-      return `/project/${task.projectId}/outline`;
-    case 'book_import_apply':
-    case 'book_import_retry_failed_steps':
-      return `/project/${task.projectId}/chapters`;
-    case 'polish_text':
-    case 'polish_batch':
-      return `/project/${task.projectId}`;
-    case 'chapters_batch_generate':
-    case 'chapter_single_generate':
-    case 'chapter_analysis':
-    case 'chapter_regenerate':
-    case 'chapter_partial_regenerate':
-      return `/project/${task.projectId}/chapters`;
-    default:
-      return `/project/${task.projectId}`;
-  }
-};
 
 export const getCompletionNotice = (task: TrackedBackgroundTask): { title: string; description: string } => {
   const taskLabel = getTaskTypeLabel(task.taskType);

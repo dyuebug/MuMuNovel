@@ -2,7 +2,7 @@ import { Modal, Form, Input, InputNumber, Select, Tag, Space, Button, message, D
 import { PlusOutlined } from '@ant-design/icons';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { ExpansionPlanData, Character } from '../types';
-import { characterApi } from '../services/modularApi';
+import { characterApi } from '../services/modules/characters';
 import { renderCompactSettingHint } from './storyCreationCommonUi';
 
 const { TextArea } = Input;
@@ -79,8 +79,6 @@ export default function ExpansionPlanEditor({
       if (!mountedRef.current || loadCharactersRequestIdRef.current !== requestId) {
         return;
       }
-      console.log('加载到的角色数据:', response);
-      
       // API返回的是 {total, items} 格式,需要提取items
       let chars: Character[] = [];
       if (Array.isArray(response)) {
@@ -96,7 +94,6 @@ export default function ExpansionPlanEditor({
       }
       
       setAvailableCharacters(chars);
-      console.log('设置的角色列表:', chars);
     } catch (error: unknown) {
       if (!mountedRef.current || loadCharactersRequestIdRef.current !== requestId) {
         return;

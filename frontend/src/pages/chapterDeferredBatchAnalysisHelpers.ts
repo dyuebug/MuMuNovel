@@ -1,5 +1,6 @@
 import { message } from 'antd';
-import { chapterApi } from '../services/modularApi';
+import { chapterApi } from '../services/modules/chapters';
+import { trackedChapterApi } from '../features/chapters/trackedClient';
 import type { AnalysisTask, Chapter } from '../types';
 
 export function selectDeferredBatchAnalysisCandidates({
@@ -67,9 +68,7 @@ export async function queueDeferredBatchAnalysis({
     }
 
     try {
-      const remoteTask = await chapterApi.getChapterAnalysisStatus(chapter.id, projectId, {
-        syncBackgroundTaskStore: false,
-      });
+      const remoteTask = await chapterApi.getChapterAnalysisStatus(chapter.id);
       if (remoteTask.has_task && ['pending', 'running', 'completed'].includes(remoteTask.status)) {
         skippedCount += 1;
         if (remoteTask.status === 'pending' || remoteTask.status === 'running') {
@@ -82,7 +81,7 @@ export async function queueDeferredBatchAnalysis({
     }
 
     try {
-      await chapterApi.triggerChapterAnalysis(chapter.id, projectId);
+      await trackedChapterApi.triggerChapterAnalysis(chapter.id, projectId);
       queuedCount += 1;
       startPollingTask(chapter.id);
     } catch (error) {

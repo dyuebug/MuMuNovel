@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::services::auth::Claims;
-use crate::services::book_import_service::BookImportService;
+use crate::services::book_import_service::{BookImportApplyInput, BookImportService};
 
 const MAX_TXT_SIZE: usize = 50 * 1024 * 1024; // 50MB
 const BOOK_IMPORT_TASKS_ROUTE: &str = "/book-import/tasks";
@@ -86,20 +86,15 @@ struct BookImportApplyRequest {
 }
 
 impl BookImportApplyRequest {
-    fn project_suggestion(&self) -> &Value {
-        &self.project_suggestion
-    }
-
-    fn chapters(&self) -> &[Value] {
-        self.chapters.as_slice()
-    }
-
-    fn outlines(&self) -> &[Value] {
-        self.outlines.as_slice()
-    }
-
-    fn import_mode(&self) -> &str {
-        self.import_mode.as_str()
+    fn into_service_input(self, task_id: String, user_id: String) -> BookImportApplyInput {
+        BookImportApplyInput::new(
+            task_id,
+            user_id,
+            self.project_suggestion,
+            self.chapters,
+            self.outlines,
+            self.import_mode,
+        )
     }
 }
 
@@ -536,20 +531,10 @@ async fn apply_import(
     Path(task_id): Path<String>,
     Json(body): Json<BookImportApplyRouteRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let request = build_book_import_apply_request_from_route_payload(body);
+    let input = build_book_import_apply_request_from_route_payload(body)
+        .into_service_input(task_id, claims.sub);
 
-    match service
-        .apply_import(
-            &db,
-            &task_id,
-            &claims.sub,
-            request.project_suggestion(),
-            request.chapters(),
-            request.outlines(),
-            request.import_mode(),
-        )
-        .await
-    {
+    match service.apply_import(&db, input).await {
         Ok(data) => Ok(Json(data)),
         Err(e) => {
             let status = if e.contains("不存在") {
@@ -574,22 +559,11 @@ async fn apply_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(256);
     let channel = crate::utils::sse::SseChannel::new(tx);
 
-    let request = build_book_import_apply_request_from_route_payload(body);
-    let user_id = claims.sub.clone();
+    let input = build_book_import_apply_request_from_route_payload(body)
+        .into_service_input(task_id, claims.sub);
 
     tokio::spawn(async move {
-        service
-            .apply_import_stream(
-                &db,
-                &task_id,
-                &user_id,
-                request.project_suggestion(),
-                request.chapters(),
-                request.outlines(),
-                request.import_mode(),
-                &channel,
-            )
-            .await;
+        service.apply_import_stream(&db, input, &channel).await;
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -634,7 +608,9 @@ pub fn routes() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    use crate::services::book_import_service::BookImportApplyInput;
 
     use super::{
         build_book_import_apply_request_from_route_body,
@@ -642,10 +618,11 @@ mod tests {
         build_book_import_create_task_request_from_route_fields,
         build_book_import_retry_request_from_route_body,
         build_book_import_retry_request_from_route_payload, build_book_import_route_owner_contract,
-        BookImportApplyRouteRequest, BookImportCreateTaskRouteFields, BookImportRetryRouteRequest,
-        BuildBookImportCreateTaskRequestError, BOOK_IMPORT_APPLY_ROUTE,
-        BOOK_IMPORT_APPLY_STREAM_ROUTE, BOOK_IMPORT_PREVIEW_ROUTE, BOOK_IMPORT_RETRY_STREAM_ROUTE,
-        BOOK_IMPORT_TASKS_ROUTE, BOOK_IMPORT_TASK_ROUTE, MAX_TXT_SIZE,
+        BookImportApplyRequest, BookImportApplyRouteRequest, BookImportCreateTaskRouteFields,
+        BookImportRetryRouteRequest, BuildBookImportCreateTaskRequestError,
+        BOOK_IMPORT_APPLY_ROUTE, BOOK_IMPORT_APPLY_STREAM_ROUTE, BOOK_IMPORT_PREVIEW_ROUTE,
+        BOOK_IMPORT_RETRY_STREAM_ROUTE, BOOK_IMPORT_TASKS_ROUTE, BOOK_IMPORT_TASK_ROUTE,
+        MAX_TXT_SIZE,
     };
 
     #[test]
@@ -929,20 +906,30 @@ mod tests {
             "import_mode": "overwrite"
         }));
 
-        assert_eq!(request.project_suggestion(), &json!({"title": "项目标题"}));
-        assert_eq!(request.chapters(), &[json!({"title": "第一章"})]);
-        assert_eq!(request.outlines(), &[json!({"title": "第一节"})]);
-        assert_eq!(request.import_mode(), "overwrite");
+        assert_eq!(
+            request,
+            BookImportApplyRequest {
+                project_suggestion: json!({"title": "项目标题"}),
+                chapters: vec![json!({"title": "第一章"})],
+                outlines: vec![json!({"title": "第一节"})],
+                import_mode: "overwrite".to_string(),
+            }
+        );
     }
 
     #[test]
     fn build_book_import_apply_request_from_route_body_uses_existing_defaults() {
         let request = build_book_import_apply_request_from_route_body(&json!({}));
 
-        assert!(request.project_suggestion().is_null());
-        assert!(request.chapters().is_empty());
-        assert!(request.outlines().is_empty());
-        assert_eq!(request.import_mode(), "append");
+        assert_eq!(
+            request,
+            BookImportApplyRequest {
+                project_suggestion: Value::Null,
+                chapters: Vec::new(),
+                outlines: Vec::new(),
+                import_mode: "append".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -955,10 +942,27 @@ mod tests {
                 import_mode: Some(json!("overwrite")),
             });
 
-        assert_eq!(request.project_suggestion(), &json!({"title": "项目标题"}));
-        assert_eq!(request.chapters(), &[json!({"title": "第一章"})]);
-        assert_eq!(request.outlines(), &[json!({"title": "第一节"})]);
-        assert_eq!(request.import_mode(), "overwrite");
+        assert_eq!(
+            request,
+            BookImportApplyRequest {
+                project_suggestion: json!({"title": "项目标题"}),
+                chapters: vec![json!({"title": "第一章"})],
+                outlines: vec![json!({"title": "第一节"})],
+                import_mode: "overwrite".to_string(),
+            }
+        );
+
+        assert_eq!(
+            request.into_service_input("task-1".to_string(), "user-1".to_string()),
+            BookImportApplyInput::new(
+                "task-1".to_string(),
+                "user-1".to_string(),
+                json!({"title": "项目标题"}),
+                vec![json!({"title": "第一章"})],
+                vec![json!({"title": "第一节"})],
+                "overwrite".to_string(),
+            )
+        );
     }
 
     #[test]

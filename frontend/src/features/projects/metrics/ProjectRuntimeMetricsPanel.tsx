@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BarChartOutlined } from '@ant-design/icons';
 import { Alert, Card, Space, Spin, Tag, Typography, theme } from 'antd';
 
-import { projectApi } from '../../../services/modularApi';
+import { projectApi } from '../../../services/modules/projects';
 import { isRequestCancelledError, silentRequestConfig } from '../../../services/core/httpClient';
 import type { RuntimeMetricsDataState, RuntimeMetricsResponseV1 } from '../../../types';
 

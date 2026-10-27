@@ -1,7 +1,7 @@
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, Set,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -279,16 +279,11 @@ mod request_owner {
         Ok(value)
     }
 
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, Clone, PartialEq, Default)]
     enum RouteValueField {
+        #[default]
         Missing,
         Present(Value),
-    }
-
-    impl Default for RouteValueField {
-        fn default() -> Self {
-            Self::Missing
-        }
     }
 
     impl<'de> Deserialize<'de> for RouteValueField {
@@ -945,13 +940,16 @@ fn chapter_analysis_foreshadow_delete_condition(
         .add(related_chapter_condition)
 }
 
-async fn sync_foreshadows_from_analysis_payload(
-    db: &DatabaseConnection,
+async fn sync_foreshadows_from_analysis_payload<C>(
+    db: &C,
     project_id: &str,
     chapter_id: &str,
     chapter_number: i32,
     analysis_foreshadows: &[Value],
-) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>
+where
+    C: ConnectionTrait,
+{
     let now = Utc::now().naive_utc();
     let mut planted_count = 0_i64;
     let mut resolved_count = 0_i64;
@@ -1223,26 +1221,21 @@ impl ForeshadowService {
     pub async fn list_project(
         db: &DatabaseConnection,
         project_id: &str,
-        status: Option<&str>,
-        category: Option<&str>,
-        source_type: Option<&str>,
-        is_long_term: Option<bool>,
-        page: Option<u64>,
-        limit: Option<u64>,
+        request: &ListForeshadowsQueryRequest,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let mut query =
             foreshadow::Entity::find().filter(foreshadow::Column::ProjectId.eq(project_id));
 
-        if let Some(s) = status {
+        if let Some(s) = request.status() {
             query = query.filter(foreshadow::Column::Status.eq(s));
         }
-        if let Some(c) = category {
+        if let Some(c) = request.category() {
             query = query.filter(foreshadow::Column::Category.eq(c));
         }
-        if let Some(st) = source_type {
+        if let Some(st) = request.source_type() {
             query = query.filter(foreshadow::Column::SourceType.eq(st));
         }
-        if let Some(lt) = is_long_term {
+        if let Some(lt) = request.is_long_term() {
             query = query.filter(foreshadow::Column::IsLongTerm.eq(lt));
         }
 
@@ -1254,8 +1247,8 @@ impl ForeshadowService {
 
         let stats = compute_stats(&all);
 
-        let limit = limit.unwrap_or(50) as usize;
-        let page = page.unwrap_or(1) as usize;
+        let limit = request.limit() as usize;
+        let page = request.page() as usize;
         let skip = (page.saturating_sub(1)) * limit;
 
         let items: Vec<Value> = all
@@ -1287,7 +1280,7 @@ impl ForeshadowService {
             let overdue = items
                 .iter()
                 .filter(|f| {
-                    f.target_resolve_chapter_number.map_or(false, |t| t < ch)
+                    f.target_resolve_chapter_number.is_some_and(|t| t < ch)
                         && (f.status == "planted" || f.status == "pending")
                 })
                 .count();
@@ -1328,9 +1321,8 @@ impl ForeshadowService {
             .iter()
             .filter(|f| {
                 f.status == "planted"
-                    && f.target_resolve_chapter_number.map_or(false, |t| {
-                        t >= chapter_number && t <= chapter_number + lookahead
-                    })
+                    && f.target_resolve_chapter_number
+                        .is_some_and(|t| t >= chapter_number && t <= chapter_number + lookahead)
             })
             .map(model_to_value)
             .collect();
@@ -1339,7 +1331,7 @@ impl ForeshadowService {
             all.iter()
                 .filter(|f| {
                     f.target_resolve_chapter_number
-                        .map_or(false, |t| t < chapter_number)
+                        .is_some_and(|t| t < chapter_number)
                         && (f.status == "planted" || f.status == "pending")
                 })
                 .map(model_to_value)
@@ -1352,7 +1344,7 @@ impl ForeshadowService {
             .iter()
             .filter(|f| {
                 f.status == "planted"
-                    && f.plant_chapter_number.map_or(false, |p| {
+                    && f.plant_chapter_number.is_some_and(|p| {
                         p >= chapter_number.saturating_sub(3) && p < chapter_number
                     })
             })
@@ -1401,9 +1393,8 @@ impl ForeshadowService {
             .iter()
             .filter(|f| {
                 f.status == "planted"
-                    && f.target_resolve_chapter_number.map_or(false, |t| {
-                        t >= current_chapter && t <= current_chapter + lookahead
-                    })
+                    && f.target_resolve_chapter_number
+                        .is_some_and(|t| t >= current_chapter && t <= current_chapter + lookahead)
             })
             .map(model_to_value)
             .collect();
@@ -1636,11 +1627,14 @@ impl ForeshadowService {
         Ok(model_to_value(&saved))
     }
 
-    pub async fn sync_from_analysis(
-        db: &DatabaseConnection,
+    pub async fn sync_from_analysis<C>(
+        db: &C,
         project_id: &str,
         request: &SyncForeshadowFromAnalysisRequest,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>
+    where
+        C: ConnectionTrait,
+    {
         let chapter_id = request
             .body()
             .get("chapter_id")

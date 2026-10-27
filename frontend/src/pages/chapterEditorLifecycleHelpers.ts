@@ -1,5 +1,5 @@
 import { message } from 'antd';
-import { projectApi } from '../services/modularApi';
+import { projectApi } from '../services/modules/projects';
 import type { ChapterQualityMetrics, ChapterUpdate, Project } from '../types';
 
 export function closeChapterEditor({

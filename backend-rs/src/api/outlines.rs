@@ -27,13 +27,14 @@ use self::continue_context_owner::{
     OUTLINE_CONTINUE_RECENT_LIMIT,
 };
 use self::contract_prepare_owner::{
-    prepare_outline_generate_contract, OutlineGenerateContractInput, OutlineGenerateContractMode,
+    prepare_outline_generate_contract, OutlineExpandContractInput, OutlineExpandContractMode,
+    OutlineGenerateContractInput, OutlineGenerateContractMode,
 };
 use crate::ai::service::AIService;
 use crate::api::wizard::OutlineRequest;
 use crate::models::{chapter, outline, project};
 use crate::services::auth::Claims;
-use crate::services::chapter_service::ChapterService;
+use crate::services::chapter_service::{ChapterCreateAttributes, ChapterService};
 use crate::services::generation_contract_service::GenerationIntentKind;
 use crate::services::generation_execution_audit_service::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
@@ -46,12 +47,13 @@ use crate::services::wizard_service::{
     build_continue_outline_requirements, build_outline_content,
     build_outline_quality_guidance_bundle, build_outline_runtime_system_prompt,
     build_project_long_term_goal, clean_json_response, normalize_outline_items,
-    OutlineRuntimeStage,
+    ContinueOutlineContinuity, ContinueOutlineRequirementInput, OutlineNarrativePreferences,
+    OutlineQualityGuidance, OutlineRuntimeStage,
 };
 use crate::utils::sse::SseChannel;
 use plot_expansion_owner::{
     create_tracked_plot_expansion_service, outline_expand_execution_intent_kind,
-    OutlineExecutionAuditContext,
+    BatchOutlineExpandInput, OutlineExecutionAuditContext,
 };
 
 const OUTLINES_PROJECT_LIST_ROUTE: &str = "/outlines/project/{project_id}";
@@ -497,36 +499,23 @@ pub(crate) fn build_outline_batch_expand_execution_request_from_route_request(
 }
 
 pub(crate) fn outline_generate_request_to_wizard_request(
-    project_id: String,
-    chapter_count: usize,
-    narrative_perspective: Option<String>,
-    target_words: i32,
-    requirements: Option<String>,
-    creative_mode: Option<String>,
-    story_focus: Option<String>,
-    plot_stage: Option<String>,
-    story_creation_brief: Option<String>,
-    quality_preset: Option<String>,
-    quality_notes: Option<String>,
-    compact_mode: Option<bool>,
-    provider: Option<String>,
-    model: Option<String>,
+    request: &OutlineGenerateRouteRequest,
 ) -> OutlineRequest {
     OutlineRequest {
-        project_id,
-        chapter_count,
-        narrative_perspective,
-        target_words,
-        requirements,
-        creative_mode,
-        story_focus,
-        plot_stage,
-        story_creation_brief,
-        quality_preset,
-        quality_notes,
-        compact_mode,
-        provider,
-        model,
+        project_id: request.project_id.clone(),
+        chapter_count: request.chapter_count,
+        narrative_perspective: request.narrative_perspective.clone(),
+        target_words: request.target_words,
+        requirements: request.requirements.clone(),
+        creative_mode: request.creative_mode.clone(),
+        story_focus: request.story_focus.clone(),
+        plot_stage: request.plot_stage.clone(),
+        story_creation_brief: request.story_creation_brief.clone(),
+        quality_preset: request.quality_preset.clone(),
+        quality_notes: request.quality_notes.clone(),
+        compact_mode: request.compact_mode,
+        provider: request.provider.clone(),
+        model: request.model.clone(),
         user_id: None,
         enable_mcp: None,
         enable_web_research: None,
@@ -594,21 +583,23 @@ pub(crate) async fn execute_outline_request(
     wizard_service::generate_outline(
         db,
         channel,
-        user_id,
-        &body.project_id,
-        resolved.chapter_count,
-        resolved.narrative_perspective.as_deref(),
-        resolved.target_words,
-        resolved.requirements.as_deref(),
-        resolved.creative_mode.as_deref(),
-        resolved.story_focus.as_deref(),
-        resolved.plot_stage.as_deref(),
-        resolved.story_creation_brief.as_deref(),
-        resolved.quality_preset.as_deref(),
-        resolved.quality_notes.as_deref(),
-        resolved.compact_mode,
-        body.provider.as_deref(),
-        body.model.as_deref(),
+        wizard_service::GenerateOutlinePlanForProject {
+            user_id,
+            project_id: &body.project_id,
+            chapter_count: resolved.chapter_count,
+            narrative_perspective: resolved.narrative_perspective.as_deref(),
+            target_words: resolved.target_words,
+            requirements: resolved.requirements.as_deref(),
+            creative_mode: resolved.creative_mode.as_deref(),
+            story_focus: resolved.story_focus.as_deref(),
+            plot_stage: resolved.plot_stage.as_deref(),
+            story_creation_brief: resolved.story_creation_brief.as_deref(),
+            quality_preset: resolved.quality_preset.as_deref(),
+            quality_notes: resolved.quality_notes.as_deref(),
+            compact_mode: resolved.compact_mode,
+            provider_override: body.provider.as_deref(),
+            model_override: body.model.as_deref(),
+        },
     )
     .await;
 }
@@ -697,22 +688,7 @@ pub(crate) async fn execute_outline_generate_route_request(
 
     match mode {
         OutlineGenerateMode::New => {
-            let wizard_request = outline_generate_request_to_wizard_request(
-                request.project_id.clone(),
-                request.chapter_count,
-                request.narrative_perspective.clone(),
-                request.target_words,
-                request.requirements.clone(),
-                request.creative_mode.clone(),
-                request.story_focus.clone(),
-                request.plot_stage.clone(),
-                request.story_creation_brief.clone(),
-                request.quality_preset.clone(),
-                request.quality_notes.clone(),
-                request.compact_mode,
-                request.provider.clone(),
-                request.model.clone(),
-            );
+            let wizard_request = outline_generate_request_to_wizard_request(request);
             execute_outline_request(db, channel, user_id, wizard_request).await;
         }
         OutlineGenerateMode::Continue => {
@@ -984,28 +960,38 @@ async fn execute_continue_outline_request(
     );
     params.insert(
         "requirements".into(),
-        build_continue_outline_requirements(
-            request.requirements.as_deref(),
-            request.chapter_count,
-            request.creative_mode.as_deref(),
-            request.story_focus.as_deref(),
-            Some(effective_plot_stage),
-            request.story_creation_brief.as_deref(),
-            request.quality_preset.as_deref(),
-            request.quality_notes.as_deref(),
-            project_long_term_goal.as_deref(),
-            Some(prompt_context.focus_names.as_slice()),
-            Some(prompt_context.foreshadow_payoff_plan.as_slice()),
-            Some(prompt_context.foreshadow_state_ledger.as_slice()),
-            Some(prompt_context.character_state_ledger.as_slice()),
-            Some(prompt_context.relationship_state_ledger.as_slice()),
-            Some(prompt_context.organization_state_ledger.as_slice()),
-            Some(prompt_context.career_state_ledger.as_slice()),
-            Some(prompt_context.memory_guidance.as_str()),
-            Some(quality_guidance_bundle.quality_repair_guidance.as_str()),
-            Some(quality_guidance_bundle.quality_trend_guidance.as_str()),
-            request.compact_mode.unwrap_or(true),
-        ),
+        build_continue_outline_requirements(ContinueOutlineRequirementInput {
+            base_requirements: request.requirements.as_deref(),
+            chapter_count: request.chapter_count,
+            narrative: OutlineNarrativePreferences {
+                creative_mode: request.creative_mode.as_deref(),
+                story_focus: request.story_focus.as_deref(),
+                plot_stage: Some(effective_plot_stage),
+                story_creation_brief: request.story_creation_brief.as_deref(),
+                quality_preset: request.quality_preset.as_deref(),
+                quality_notes: request.quality_notes.as_deref(),
+            },
+            project_long_term_goal: project_long_term_goal.as_deref(),
+            continuity: ContinueOutlineContinuity {
+                focus_names: Some(prompt_context.focus_names.as_slice()),
+                foreshadow_payoff_plan: Some(prompt_context.foreshadow_payoff_plan.as_slice()),
+                foreshadow_state_ledger: Some(prompt_context.foreshadow_state_ledger.as_slice()),
+                character_state_ledger: Some(prompt_context.character_state_ledger.as_slice()),
+                relationship_state_ledger: Some(
+                    prompt_context.relationship_state_ledger.as_slice(),
+                ),
+                organization_state_ledger: Some(
+                    prompt_context.organization_state_ledger.as_slice(),
+                ),
+                career_state_ledger: Some(prompt_context.career_state_ledger.as_slice()),
+                memory_guidance: Some(prompt_context.memory_guidance.as_str()),
+            },
+            quality: OutlineQualityGuidance {
+                repair_guidance: Some(quality_guidance_bundle.quality_repair_guidance.as_str()),
+                trend_guidance: Some(quality_guidance_bundle.quality_trend_guidance.as_str()),
+            },
+            compact_mode: request.compact_mode.unwrap_or(true),
+        }),
     );
     params.insert("mcp_references".into(), String::new());
 
@@ -1046,7 +1032,7 @@ async fn execute_continue_outline_request(
                     channel.chunk(&text).await;
                     chunk_count += 1;
 
-                    if chunk_count % 10 == 0 {
+                    if chunk_count.is_multiple_of(10) {
                         let pct = (*progress.lock().await + 1).min(55);
                         channel
                             .progress(
@@ -1109,20 +1095,17 @@ async fn execute_continue_outline_request(
         let mut retry_rx = tracked_retry.stream;
         let retry_completion = tracked_retry.completion;
         while let Some(chunk_result) = retry_rx.next().await {
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Some(reasoning) = chunk.reasoning_content {
-                        channel.reasoning_chunk(&reasoning).await;
-                    }
-                    if let Some(text) = chunk.content {
-                        retry_acc.push_str(&text);
-                        channel.chunk(&text).await;
-                    }
-                    if chunk.done {
-                        break;
-                    }
+            if let Ok(chunk) = chunk_result {
+                if let Some(reasoning) = chunk.reasoning_content {
+                    channel.reasoning_chunk(&reasoning).await;
                 }
-                Err(_) => {}
+                if let Some(text) = chunk.content {
+                    retry_acc.push_str(&text);
+                    channel.chunk(&text).await;
+                }
+                if chunk.done {
+                    break;
+                }
             }
         }
         let retry_execution = match retry_completion.await {
@@ -1179,20 +1162,17 @@ async fn execute_continue_outline_request(
                 let mut retry_rx = tracked_retry.stream;
                 let retry_completion = tracked_retry.completion;
                 while let Some(chunk_result) = retry_rx.next().await {
-                    match chunk_result {
-                        Ok(chunk) => {
-                            if let Some(reasoning) = chunk.reasoning_content {
-                                channel.reasoning_chunk(&reasoning).await;
-                            }
-                            if let Some(text) = chunk.content {
-                                retry_acc.push_str(&text);
-                                channel.chunk(&text).await;
-                            }
-                            if chunk.done {
-                                break;
-                            }
+                    if let Ok(chunk) = chunk_result {
+                        if let Some(reasoning) = chunk.reasoning_content {
+                            channel.reasoning_chunk(&reasoning).await;
                         }
-                        Err(_) => {}
+                        if let Some(text) = chunk.content {
+                            retry_acc.push_str(&text);
+                            channel.chunk(&text).await;
+                        }
+                        if chunk.done {
+                            break;
+                        }
                     }
                 }
                 let retry_execution = match retry_completion.await {
@@ -1297,14 +1277,16 @@ async fn execute_continue_outline_request(
                 db,
                 &request.project_id,
                 user_id,
-                &title,
-                chapter_number,
-                None,
-                Some(&content),
-                Some("pending"),
-                None,
-                Some(1),
-                None,
+                ChapterCreateAttributes {
+                    title: &title,
+                    chapter_number,
+                    content: None,
+                    summary: Some(&content),
+                    status: Some("pending"),
+                    outline_id: None,
+                    sub_index: Some(1),
+                    expansion_plan: None,
+                },
             )
             .await
             {
@@ -1402,13 +1384,14 @@ pub(crate) async fn execute_outline_expand_request(
             db,
             user_id,
             &request.outline_id,
-            request.target_chapter_count,
-            &request.expansion_strategy,
-            request.auto_create_chapters,
-            request.enable_scene_analysis,
-            request.provider.as_deref(),
-            request.model.as_deref(),
-            request.batch_size,
+            OutlineExpandContractInput {
+                mode: OutlineExpandContractMode::Single,
+                target_chapter_count: request.target_chapter_count,
+                expansion_strategy: &request.expansion_strategy,
+                auto_create_chapters: request.auto_create_chapters,
+                enable_scene_analysis: request.enable_scene_analysis,
+                batch_size: request.batch_size,
+            },
         )
         .await
 }
@@ -1438,14 +1421,18 @@ pub(crate) async fn execute_outline_batch_expand_request(
         .batch_expand_outlines(
             db,
             user_id,
-            &request.project_id,
-            request.chapters_per_outline,
-            &request.expansion_strategy,
-            request.auto_create_chapters,
-            request.enable_scene_analysis,
-            request.outline_ids.as_deref(),
-            request.provider.as_deref(),
-            request.model.as_deref(),
+            BatchOutlineExpandInput {
+                project_id: &request.project_id,
+                outline_ids: request.outline_ids.as_deref(),
+                contract: OutlineExpandContractInput {
+                    mode: OutlineExpandContractMode::Batch,
+                    target_chapter_count: request.chapters_per_outline,
+                    expansion_strategy: &request.expansion_strategy,
+                    auto_create_chapters: request.auto_create_chapters,
+                    enable_scene_analysis: request.enable_scene_analysis,
+                    batch_size: 5,
+                },
+            },
         )
         .await
 }
@@ -2398,26 +2385,39 @@ mod tests {
 
     #[test]
     fn outline_generate_adapter_keeps_outline_execution_inputs() {
-        let request = outline_generate_request_to_wizard_request(
-            "project-2".to_string(),
-            8,
-            Some("first_person".to_string()),
-            120_000,
-            Some("more twists".to_string()),
-            Some("balanced".to_string()),
-            Some("growth".to_string()),
-            Some("midpoint".to_string()),
-            Some("brief".to_string()),
-            Some("high".to_string()),
-            Some("notes".to_string()),
-            Some(false),
-            Some("openai".to_string()),
-            Some("gpt-4.1".to_string()),
-        );
+        let route_request: OutlineGenerateRouteRequest = serde_json::from_value(json!({
+            "project_id": "project-2",
+            "chapter_count": 8,
+            "narrative_perspective": "first_person",
+            "target_words": 120000,
+            "requirements": "more twists",
+            "creative_mode": "balanced",
+            "story_focus": "growth",
+            "plot_stage": "midpoint",
+            "story_creation_brief": "brief",
+            "quality_preset": "high",
+            "quality_notes": "notes",
+            "compact_mode": false,
+            "provider": "openai",
+            "model": "gpt-4.1"
+        }))
+        .expect("deserialize outline adapter route request");
+        let request = outline_generate_request_to_wizard_request(&route_request);
 
         assert_eq!(request.project_id, "project-2");
         assert_eq!(request.chapter_count, 8);
         assert_eq!(request.target_words, 120_000);
+        assert_eq!(
+            request.narrative_perspective.as_deref(),
+            Some("first_person")
+        );
+        assert_eq!(request.requirements.as_deref(), Some("more twists"));
+        assert_eq!(request.creative_mode.as_deref(), Some("balanced"));
+        assert_eq!(request.story_focus.as_deref(), Some("growth"));
+        assert_eq!(request.plot_stage.as_deref(), Some("midpoint"));
+        assert_eq!(request.story_creation_brief.as_deref(), Some("brief"));
+        assert_eq!(request.quality_preset.as_deref(), Some("high"));
+        assert_eq!(request.quality_notes.as_deref(), Some("notes"));
         assert_eq!(request.provider.as_deref(), Some("openai"));
         assert_eq!(request.model.as_deref(), Some("gpt-4.1"));
         assert_eq!(request.compact_mode, Some(false));

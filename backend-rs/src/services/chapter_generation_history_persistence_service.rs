@@ -1,12 +1,16 @@
 pub(crate) mod persistence_owner;
 #[cfg(test)]
 pub(crate) use persistence_owner::build_generated_history_payload;
+#[cfg(test)]
+pub(crate) use persistence_owner::persist_single_generation_generated_result;
 pub(crate) use persistence_owner::{
+    build_applied_chapter_generation_history_active_model,
     build_chapter_generation_history_persistence_owner_contract,
-    build_single_generation_candidate_draft_attempt_active_model,
-    persist_single_generation_candidate_draft_attempt, persist_single_generation_generated_result,
-    persist_single_generation_generated_result_with_contract,
+    build_single_generation_candidate_draft_attempt_active_model, chapter_snapshot_condition,
+    persist_applied_chapter_content, persist_single_generation_candidate_draft_attempt,
     persist_single_generation_generated_result_with_contract_and_audit,
+    AppliedChapterGenerationHistoryContext, AppliedChapterPersistenceContext,
+    AppliedChapterPersistenceError, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR,
 };
 
 #[cfg(test)]
@@ -15,11 +19,12 @@ mod tests {
         build_chapter_generation_history_persistence_owner_contract,
         persist_single_generation_generated_result,
         persist_single_generation_generated_result_with_contract_and_audit,
+        SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR,
     };
     use crate::ai::execution_trace::{
         AIExecutionOutcome, AIExecutionTraceV1, AI_EXECUTION_TRACE_SCHEMA_VERSION,
     };
-    use crate::models::{chapter, chapter_draft_attempt, generation_history};
+    use crate::models::{chapter, chapter_draft_attempt, generation_history, project};
     use crate::services::chapter_generation_runtime_service::GeneratedChapterResult;
     use crate::services::generation_contract_service::{
         build_generation_contract_snapshot, read_generation_contract_history_summary,
@@ -34,7 +39,9 @@ mod tests {
         GenerationRole, ModelSelectionSource, ResolvedRoleModelPolicyV1,
         ROLE_MODEL_POLICY_SCHEMA_VERSION,
     };
-    use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, EntityTrait, Schema, Set};
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel, Schema, Set,
+    };
     use serde_json::json;
 
     fn build_chapter() -> chapter::Model {
@@ -50,9 +57,60 @@ mod tests {
             word_count: 12,
             outline_id: None,
             sub_index: 0,
-            created_at: chrono::Utc::now().naive_utc(),
-            updated_at: Some(chrono::Utc::now().naive_utc()),
+            created_at: test_datetime("2026-08-10T08:00:00"),
+            updated_at: Some(test_datetime("2026-08-10T08:00:00")),
         }
+    }
+
+    fn test_datetime(value: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
+            .expect("valid test datetime")
+    }
+
+    async fn create_persistence_tables(db: &sea_orm::DatabaseConnection) {
+        let schema = Schema::new(sea_orm::DatabaseBackend::Sqlite);
+        let builder = db.get_database_backend();
+        for statement in [
+            builder.build(&schema.create_table_from_entity(project::Entity)),
+            builder.build(&schema.create_table_from_entity(chapter::Entity)),
+            builder.build(&schema.create_table_from_entity(generation_history::Entity)),
+            builder.build(&schema.create_table_from_entity(chapter_draft_attempt::Entity)),
+        ] {
+            db.execute(statement)
+                .await
+                .expect("create persistence test table");
+        }
+    }
+
+    async fn insert_project(db: &sea_orm::DatabaseConnection) {
+        let now = test_datetime("2026-08-10T08:00:00");
+        project::ActiveModel {
+            id: Set("project-history-1".to_string()),
+            user_id: Set("history-owner".to_string()),
+            title: Set("History project".to_string()),
+            target_words: Set(100_000),
+            current_words: Set(12),
+            status: Set("writing".to_string()),
+            wizard_status: Set("completed".to_string()),
+            wizard_step: Set(4),
+            outline_mode: Set("one-to-one".to_string()),
+            character_count: Set(0),
+            created_at: Set(now),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert persistence test project");
+    }
+
+    async fn load_project_current_words(db: &sea_orm::DatabaseConnection) -> i32 {
+        project::Entity::find_by_id("project-history-1")
+            .one(db)
+            .await
+            .expect("load persistence test project")
+            .expect("persistence test project exists")
+            .current_words
     }
 
     #[tokio::test]
@@ -60,38 +118,14 @@ mod tests {
         let db = Database::connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        let schema = Schema::new(sea_orm::DatabaseBackend::Sqlite);
-        let builder = db.get_database_backend();
+        create_persistence_tables(&db).await;
+        insert_project(&db).await;
 
-        db.execute(builder.build(&schema.create_table_from_entity(chapter::Entity)))
+        let chapter_model = build_chapter();
+        chapter::Entity::insert(chapter_model.clone().into_active_model())
+            .exec(&db)
             .await
-            .expect("create chapter table");
-        db.execute(builder.build(&schema.create_table_from_entity(generation_history::Entity)))
-            .await
-            .expect("create history table");
-        db.execute(builder.build(&schema.create_table_from_entity(chapter_draft_attempt::Entity)))
-            .await
-            .expect("create draft attempt table");
-
-        chapter::ActiveModel {
-            id: Set("chapter-history-1".to_string()),
-            project_id: Set("project-history-1".to_string()),
-            chapter_number: Set(3),
-            title: Set("历史章节".to_string()),
-            content: Set(Some("上一版正文".to_string())),
-            word_count: Set(12),
-            status: Set("writing".to_string()),
-            summary: Set(None),
-            outline_id: Set(None),
-            sub_index: Set(0),
-            expansion_plan: Set(None),
-            created_at: Set(chrono::Utc::now().naive_utc()),
-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
-            ..Default::default()
-        }
-        .insert(&db)
-        .await
-        .expect("insert chapter");
+            .expect("insert chapter");
 
         let result = GeneratedChapterResult {
             chapter_id: "chapter-history-1".to_string(),
@@ -113,7 +147,7 @@ mod tests {
 
         let persisted = persist_single_generation_generated_result(
             &db,
-            &build_chapter(),
+            &chapter_model,
             "prompt-body".to_string(),
             result,
         )
@@ -129,6 +163,7 @@ mod tests {
             .expect("chapter exists");
         assert_eq!(updated_chapter.content.as_deref(), Some("新的章节正文"));
         assert_eq!(updated_chapter.status, "completed");
+        assert_eq!(load_project_current_words(&db).await, 18);
 
         let histories = generation_history::Entity::find()
             .all(&db)
@@ -164,38 +199,14 @@ mod tests {
         let db = Database::connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        let schema = Schema::new(sea_orm::DatabaseBackend::Sqlite);
-        let builder = db.get_database_backend();
+        create_persistence_tables(&db).await;
+        insert_project(&db).await;
 
-        db.execute(builder.build(&schema.create_table_from_entity(chapter::Entity)))
+        let chapter_model = build_chapter();
+        chapter::Entity::insert(chapter_model.clone().into_active_model())
+            .exec(&db)
             .await
-            .expect("create chapter table");
-        db.execute(builder.build(&schema.create_table_from_entity(generation_history::Entity)))
-            .await
-            .expect("create history table");
-        db.execute(builder.build(&schema.create_table_from_entity(chapter_draft_attempt::Entity)))
-            .await
-            .expect("create draft attempt table");
-
-        chapter::ActiveModel {
-            id: Set("chapter-history-1".to_string()),
-            project_id: Set("project-history-1".to_string()),
-            chapter_number: Set(3),
-            title: Set("历史章节".to_string()),
-            content: Set(Some("上一版正文".to_string())),
-            word_count: Set(12),
-            status: Set("writing".to_string()),
-            summary: Set(None),
-            outline_id: Set(None),
-            sub_index: Set(0),
-            expansion_plan: Set(None),
-            created_at: Set(chrono::Utc::now().naive_utc()),
-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
-            ..Default::default()
-        }
-        .insert(&db)
-        .await
-        .expect("insert chapter");
+            .expect("insert chapter");
 
         let result = GeneratedChapterResult {
             chapter_id: "chapter-history-1".to_string(),
@@ -220,7 +231,7 @@ mod tests {
 
         let persisted = persist_single_generation_generated_result(
             &db,
-            &build_chapter(),
+            &chapter_model,
             "prompt-body".to_string(),
             result,
         )
@@ -251,6 +262,7 @@ mod tests {
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].attempt_state, "retry");
         assert_eq!(attempts[0].quality_gate_action.as_deref(), Some("retry"));
+        assert_eq!(load_project_current_words(&db).await, 18);
     }
 
     #[tokio::test]
@@ -258,38 +270,14 @@ mod tests {
         let db = Database::connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        let schema = Schema::new(sea_orm::DatabaseBackend::Sqlite);
-        let builder = db.get_database_backend();
+        create_persistence_tables(&db).await;
+        insert_project(&db).await;
 
-        db.execute(builder.build(&schema.create_table_from_entity(chapter::Entity)))
+        let chapter_model = build_chapter();
+        chapter::Entity::insert(chapter_model.clone().into_active_model())
+            .exec(&db)
             .await
-            .expect("create chapter table");
-        db.execute(builder.build(&schema.create_table_from_entity(generation_history::Entity)))
-            .await
-            .expect("create history table");
-        db.execute(builder.build(&schema.create_table_from_entity(chapter_draft_attempt::Entity)))
-            .await
-            .expect("create draft attempt table");
-
-        chapter::ActiveModel {
-            id: Set("chapter-history-1".to_string()),
-            project_id: Set("project-history-1".to_string()),
-            chapter_number: Set(3),
-            title: Set("历史章节".to_string()),
-            content: Set(Some("上一版正文".to_string())),
-            word_count: Set(12),
-            status: Set("writing".to_string()),
-            summary: Set(None),
-            outline_id: Set(None),
-            sub_index: Set(0),
-            expansion_plan: Set(None),
-            created_at: Set(chrono::Utc::now().naive_utc()),
-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
-            ..Default::default()
-        }
-        .insert(&db)
-        .await
-        .expect("insert chapter");
+            .expect("insert chapter");
 
         let target = GenerationTarget::chapter("project-history-1", "chapter-history-1");
         let packet = StoryPacketV1::new("project-history-1", target.clone());
@@ -344,7 +332,7 @@ mod tests {
 
         persist_single_generation_generated_result_with_contract_and_audit(
             &db,
-            &build_chapter(),
+            &chapter_model,
             "review-prompt-body".to_string(),
             result,
             Some(&snapshot),
@@ -390,6 +378,7 @@ mod tests {
         assert_eq!(payload["candidate_gateway"]["candidate_count"], 2);
         assert_eq!(payload["attempt_state"], "applied");
         assert_eq!(payload["content_applied"], true);
+        assert_eq!(load_project_current_words(&db).await, 20);
 
         let summary_json = serde_json::to_string(
             payload
@@ -416,6 +405,79 @@ mod tests {
                 "history payload must not contain secret {secret}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn should_reject_stale_candidate_commit_and_roll_back_all_generation_writes() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        create_persistence_tables(&db).await;
+        insert_project(&db).await;
+
+        let generation_start_snapshot = build_chapter();
+        chapter::Entity::insert(generation_start_snapshot.clone().into_active_model())
+            .exec(&db)
+            .await
+            .expect("insert chapter");
+
+        let mut concurrent_edit = generation_start_snapshot.clone().into_active_model();
+        concurrent_edit.content = Set(Some("生成期间人工修改的正文".to_string()));
+        concurrent_edit.word_count = Set(14);
+        concurrent_edit.status = Set("editing".to_string());
+        concurrent_edit.updated_at = Set(Some(test_datetime("2026-08-10T08:05:00")));
+        concurrent_edit
+            .update(&db)
+            .await
+            .expect("persist concurrent chapter edit");
+
+        let result = GeneratedChapterResult {
+            chapter_id: generation_start_snapshot.id.clone(),
+            chapter_number: generation_start_snapshot.chapter_number,
+            title: generation_start_snapshot.title.clone(),
+            content: "已过期的候选正文".to_string(),
+            word_count: 18,
+            chapter_status: "draft".to_string(),
+            content_applied: false,
+            provisional_draft_saved: true,
+            attempt_state: "retry".to_string(),
+            ..Default::default()
+        };
+
+        let error = persist_single_generation_generated_result(
+            &db,
+            &generation_start_snapshot,
+            "stale-prompt".to_string(),
+            result,
+        )
+        .await
+        .expect_err("stale generation commit must fail");
+
+        assert_eq!(error, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR);
+        let chapter = chapter::Entity::find_by_id(&generation_start_snapshot.id)
+            .one(&db)
+            .await
+            .expect("load chapter")
+            .expect("chapter exists");
+        assert_eq!(chapter.content.as_deref(), Some("生成期间人工修改的正文"));
+        assert_eq!(chapter.word_count, 14);
+        assert_eq!(chapter.status, "editing");
+        assert_eq!(
+            generation_history::Entity::find()
+                .all(&db)
+                .await
+                .expect("load histories")
+                .len(),
+            0
+        );
+        assert_eq!(
+            chapter_draft_attempt::Entity::find()
+                .all(&db)
+                .await
+                .expect("load draft attempts")
+                .len(),
+            0
+        );
     }
 
     #[test]

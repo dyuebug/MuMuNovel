@@ -340,9 +340,13 @@ fn build_chapter_analysis_view_payload(
     checker_fragments: ChapterAnalysisCheckerFragments,
     draft_fragments: ChapterDraftAnalysisViewFragments,
     quality_fragments: ChapterAnalysisQualityFragments,
-    created_at: String,
-    analysis_created_at: Option<String>,
 ) -> Value {
+    let analysis_created_at = format_datetime(analysis.created_at);
+    let created_at = analysis_created_at
+        .clone()
+        .or_else(|| format_datetime(chapter.updated_at))
+        .unwrap_or_default();
+
     json!({
         "chapter_id": chapter.id,
         "analysis": {
@@ -447,11 +451,6 @@ pub async fn load_chapter_analysis_view_payload(
         &read_context.histories,
         read_context.candidate_attempt.as_ref(),
     );
-    let analysis_created_at = format_datetime(analysis.created_at);
-    let created_at = analysis_created_at
-        .clone()
-        .or_else(|| format_datetime(chapter.updated_at))
-        .unwrap_or_default();
 
     Ok(build_chapter_analysis_view_payload(
         chapter,
@@ -460,8 +459,6 @@ pub async fn load_chapter_analysis_view_payload(
         checker_fragments,
         draft_fragments,
         quality_fragments,
-        created_at,
-        analysis_created_at,
     ))
 }
 
@@ -803,8 +800,6 @@ mod view_payload_tests {
                 quality_metrics: None,
                 quality_metrics_summary: None,
             },
-            "2026-05-17T12:30:45".to_string(),
-            Some("2026-05-17T12:30:45".to_string()),
         );
 
         assert_eq!(payload["analysis"]["conflict_types"], json!([]));
@@ -851,8 +846,6 @@ mod view_payload_tests {
                 quality_metrics: Some(json!({"score": 88})),
                 quality_metrics_summary: Some(json!({"summary": "ok"})),
             },
-            "2026-05-17T12:30:45".to_string(),
-            Some("2026-05-17T12:30:45".to_string()),
         );
 
         assert_eq!(payload["chapter_id"], "chapter-1");
@@ -867,6 +860,34 @@ mod view_payload_tests {
         assert!(payload["candidate_draft"].is_null());
         assert_eq!(payload["quality_metrics"], json!({"score": 88}));
         assert_eq!(payload["quality_metrics_summary"], json!({"summary": "ok"}));
+        assert_eq!(payload["created_at"], "2026-05-17T12:30:45");
+    }
+
+    #[test]
+    fn should_fallback_analysis_view_created_at_to_chapter_update_time() {
+        let chapter = chapter_model();
+        let mut analysis = plot_analysis_model();
+        analysis.created_at = None;
+
+        let payload = build_chapter_analysis_view_payload(
+            &chapter,
+            analysis,
+            vec![],
+            ChapterAnalysisCheckerFragments {
+                checker_result: None,
+                checker_created_at: None,
+            },
+            ChapterDraftAnalysisViewFragments {
+                auto_revision_draft: None,
+                candidate_draft: None,
+            },
+            ChapterAnalysisQualityFragments {
+                quality_metrics: None,
+                quality_metrics_summary: None,
+            },
+        );
+
+        assert!(payload["analysis"]["created_at"].is_null());
         assert_eq!(payload["created_at"], "2026-05-17T12:30:45");
     }
 

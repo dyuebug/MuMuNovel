@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Card,
   Row,
@@ -38,10 +38,12 @@ import {
   SettingOutlined,
   PlusOutlined,
 } from '@ant-design/icons';
-import { promptWorkshopApi } from '../services/modularApi';
-import { authApi } from '../services/modularApi';
+import { authApi } from '../services/modules/auth';
+import { promptWorkshopApi } from '../services/modules/promptWorkshop';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { designDisplayFont } from '../theme/themeConfig';
+import { createKeyedLatestRequestFence } from '../utils/keyedLatestRequestFence';
+import { createKeyedMutationCoordinator } from '../utils/keyedMutationCoordinator';
 import type {
   PromptWorkshopItem,
   PromptSubmission,
@@ -53,51 +55,83 @@ import { PROMPT_CATEGORIES } from '../types';
 const { TextArea } = Input;
 const { Text, Paragraph, Title } = Typography;
 
+const WORKSHOP_INIT_REQUEST_SCOPE = Symbol('workshop-init');
+const WORKSHOP_ITEMS_REQUEST_SCOPE = Symbol('workshop-items');
+const WORKSHOP_SUBMISSIONS_REQUEST_SCOPE = Symbol('workshop-submissions');
+const WORKSHOP_ADMIN_SUBMISSIONS_REQUEST_SCOPE = Symbol('workshop-admin-submissions');
+const WORKSHOP_PUBLISHED_ITEMS_REQUEST_SCOPE = Symbol('workshop-published-items');
+const WORKSHOP_DETAIL_REQUEST_SCOPE = Symbol('workshop-detail');
+const WORKSHOP_SUBMIT_MUTATION_SCOPE = Symbol('workshop-submit-mutation');
+const WORKSHOP_ADD_OFFICIAL_MUTATION_SCOPE = Symbol('workshop-add-official-mutation');
+
+const itemMutationKey = (itemId: string) => `workshop-item:${itemId}`;
+const itemPresentationKey = (operation: string, itemId: string) => (
+  `workshop-item-${operation}:${itemId}`
+);
+const submissionMutationKey = (submissionId: string) => `workshop-submission:${submissionId}`;
+const submissionPresentationKey = (operation: string, submissionId: string) => (
+  `workshop-submission-${operation}:${submissionId}`
+);
+
+const notifyMutationRefreshOutcome = (
+  successMessage: string,
+  refreshResults: unknown[],
+) => {
+  if (refreshResults.every((result) => result !== null)) {
+    message.success(successMessage);
+    return;
+  }
+  message.warning(`${successMessage}，但页面数据刷新失败，请手动刷新`);
+};
+
 export default function PromptWorkshop() {
   const mountedRef = useRef(true);
-  const initRequestIdRef = useRef(0);
-  const itemRequestIdRef = useRef(0);
-  const submissionRequestIdRef = useRef(0);
-  const adminSubmissionRequestIdRef = useRef(0);
-  const publishedRequestIdRef = useRef(0);
-  const detailRequestIdRef = useRef(0);
+  const requestFence = useMemo(
+    () => createKeyedLatestRequestFence<string | symbol>(),
+    [],
+  );
+  const mutationCoordinator = useMemo(
+    () => createKeyedMutationCoordinator<string | symbol>(),
+    [],
+  );
   const [items, setItems] = useState<PromptWorkshopItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [total, setTotal] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(12);
-  
+
   // 筛选条件
   const [category, setCategory] = useState<string>('');
   const [searchKeyword, setSearchKeyword] = useState('');
   const [sortBy, setSortBy] = useState<'newest' | 'popular' | 'downloads'>('newest');
-  
+
   // 服务状态
   const [serviceStatus, setServiceStatus] = useState<{
     mode: string;
     instance_id: string;
     cloud_connected?: boolean;
   } | null>(null);
-  
+
   // 提交相关
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [submitLoading, setSubmitLoading] = useState(false);
   const [submitForm] = Form.useForm();
-  
+
   // 我的提交
   const [mySubmissions, setMySubmissions] = useState<PromptSubmission[]>([]);
   const [submissionsLoading, setSubmissionsLoading] = useState(false);
-  
+
   // 详情弹窗
   const [detailItem, setDetailItem] = useState<PromptWorkshopItem | null>(null);
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
-  
+
   // 导入状态
-  const [importingId, setImportingId] = useState<string | null>(null);
-  
+  const [importingIds, setImportingIds] = useState<Set<string>>(() => new Set());
+  const [likingIds, setLikingIds] = useState<Set<string>>(() => new Set());
+
   // 当前用户
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-  
+
   // 管理员审核相关
   const [adminSubmissions, setAdminSubmissions] = useState<PromptSubmission[]>([]);
   const [adminSubmissionsLoading, setAdminSubmissionsLoading] = useState(false);
@@ -116,7 +150,7 @@ export default function PromptWorkshop() {
   const [addOfficialModalOpen, setAddOfficialModalOpen] = useState(false);
   const [addOfficialForm] = Form.useForm();
   const [addOfficialLoading, setAddOfficialLoading] = useState(false);
-  
+
   // 已发布提示词管理
   const [publishedItems, setPublishedItems] = useState<PromptWorkshopItem[]>([]);
   const [publishedLoading, setPublishedLoading] = useState(false);
@@ -124,10 +158,10 @@ export default function PromptWorkshop() {
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editForm] = Form.useForm();
   const [editLoading, setEditLoading] = useState(false);
-  
+
   // 当前活动的 Tab
   const [activeTab, setActiveTab] = useState<string>('browse');
-  
+
   const isMobile = window.innerWidth <= 768;
   const { token } = theme.useToken();
   const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
@@ -136,7 +170,7 @@ export default function PromptWorkshop() {
   const heroBackground = `linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 60%, ${token.colorPrimary} 40%) 100%)`;
   const quietPanelBackground = `linear-gradient(180deg, color-mix(in srgb, ${token.colorBgContainer} 94%, ${token.colorFillAlter} 6%) 0%, color-mix(in srgb, ${token.colorBgContainer} 86%, ${token.colorFillAlter} 14%) 100%)`;
   const panelBorder = alphaColor(token.colorPrimary, 0.12);
-  
+
   // 判断是否为服务端管理员
   const isServerAdmin = serviceStatus?.mode === 'server' && currentUser?.is_admin;
 
@@ -154,33 +188,43 @@ export default function PromptWorkshop() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      requestFence.invalidateAll();
     };
-  }, []);
+  }, [requestFence]);
 
   // 加载服务状态和用户信息
   useEffect(() => {
     const init = async () => {
-      const requestId = ++initRequestIdRef.current;
+      const ticket = requestFence.begin(
+        WORKSHOP_INIT_REQUEST_SCOPE,
+        () => mountedRef.current,
+      );
       try {
         const [status, user] = await Promise.all([
           promptWorkshopApi.getStatus(),
           authApi.getCurrentUser().catch(() => null),
         ]);
-        if (!mountedRef.current || initRequestIdRef.current !== requestId) {
+        if (!ticket.isCurrent()) {
           return;
         }
         setServiceStatus(status);
         setCurrentUser(user);
       } catch (error) {
+        if (!ticket.isCurrent()) {
+          return;
+        }
         console.error('Failed to initialize:', error);
       }
     };
     init();
-  }, []);
+  }, [requestFence]);
 
   // 加载工坊列表
-  const loadItems = useCallback(async () => {
-    const requestId = ++itemRequestIdRef.current;
+  const loadItems = useCallback(async (notifyError = true) => {
+    const ticket = requestFence.begin(
+      WORKSHOP_ITEMS_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     setLoading(true);
     try {
       const response = await promptWorkshopApi.getItems({
@@ -190,20 +234,27 @@ export default function PromptWorkshop() {
         page: currentPage,
         limit: pageSize,
       });
-      if (!mountedRef.current || itemRequestIdRef.current !== requestId) {
-        return;
+      if (!ticket.isCurrent()) {
+        return null;
       }
       setItems(response.data?.items || []);
       setTotal(response.data?.total || 0);
+      return response.data;
     } catch (error) {
+      if (!ticket.isCurrent()) {
+        return null;
+      }
       console.error('Failed to load workshop items:', error);
-      message.error('加载提示词工坊失败');
+      if (notifyError) {
+        message.error('加载提示词工坊失败');
+      }
+      return null;
     } finally {
-      if (mountedRef.current && itemRequestIdRef.current === requestId) {
+      if (ticket.isCurrent()) {
         setLoading(false);
       }
     }
-  }, [category, searchKeyword, sortBy, currentPage, pageSize]);
+  }, [category, searchKeyword, sortBy, currentPage, pageSize, requestFence]);
 
   useEffect(() => {
     loadItems();
@@ -211,18 +262,26 @@ export default function PromptWorkshop() {
 
   // 加载我的提交
   const loadMySubmissions = async () => {
-    const requestId = ++submissionRequestIdRef.current;
+    const ticket = requestFence.begin(
+      WORKSHOP_SUBMISSIONS_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     setSubmissionsLoading(true);
     try {
       const response = await promptWorkshopApi.getMySubmissions();
-      if (!mountedRef.current || submissionRequestIdRef.current !== requestId) {
-        return;
+      if (!ticket.isCurrent()) {
+        return null;
       }
       setMySubmissions(response.data?.items || []);
+      return response.data;
     } catch (error) {
+      if (!ticket.isCurrent()) {
+        return null;
+      }
       console.error('Failed to load submissions:', error);
+      return null;
     } finally {
-      if (mountedRef.current && submissionRequestIdRef.current === requestId) {
+      if (ticket.isCurrent()) {
         setSubmissionsLoading(false);
       }
     }
@@ -230,76 +289,140 @@ export default function PromptWorkshop() {
 
   // 导入到本地
   const handleImport = async (item: PromptWorkshopItem) => {
-    setImportingId(item.id);
+    const presentationTicket = requestFence.begin(
+      itemPresentationKey('import', item.id),
+      () => mountedRef.current,
+    );
+    setImportingIds((current) => new Set(current).add(item.id));
     try {
-      await promptWorkshopApi.importItem(item.id);
-      if (!mountedRef.current) {
+      await mutationCoordinator.run(
+        itemMutationKey(item.id),
+        () => promptWorkshopApi.importItem(item.id),
+      );
+      const refreshedItems = await loadItems(false);
+      if (presentationTicket.isCurrent()) {
+        notifyMutationRefreshOutcome(
+          `已导入「${item.name}」到本地写作风格`,
+          [refreshedItems],
+        );
+      }
+    } catch (error) {
+      if (!presentationTicket.isCurrent()) {
         return;
       }
-      message.success(`已导入「${item.name}」到本地写作风格`);
-      // 刷新列表更新下载计数
-      loadItems();
-    } catch (error) {
       console.error('Failed to import item:', error);
       message.error('导入失败');
     } finally {
-      if (mountedRef.current) {
-        setImportingId(null);
+      if (presentationTicket.isCurrent()) {
+        setImportingIds((current) => {
+          const next = new Set(current);
+          next.delete(item.id);
+          return next;
+        });
       }
     }
   };
 
   // 点赞
   const handleLike = async (item: PromptWorkshopItem) => {
+    const presentationTicket = requestFence.begin(
+      itemPresentationKey('like', item.id),
+      () => mountedRef.current,
+    );
+    setLikingIds((current) => new Set(current).add(item.id));
     try {
-      const response = await promptWorkshopApi.toggleLike(item.id);
-      // 更新本地状态
-      setItems(prev => prev.map(i => 
-        i.id === item.id 
-          ? { ...i, is_liked: response.liked, like_count: response.like_count }
-          : i
-      ));
+      const response = await mutationCoordinator.run(
+        itemMutationKey(item.id),
+        () => promptWorkshopApi.toggleLike(item.id),
+      );
+      const refreshedItems = await loadItems(false);
+      if (refreshedItems === null && presentationTicket.isCurrent()) {
+        setItems((current) => current.map((currentItem) => (
+          currentItem.id === item.id
+            ? {
+              ...currentItem,
+              is_liked: response.liked,
+              like_count: response.like_count,
+            }
+            : currentItem
+        )));
+        message.warning('点赞状态已更新，但列表刷新失败，请稍后手动刷新');
+      }
     } catch (error) {
+      if (!presentationTicket.isCurrent()) {
+        return;
+      }
       console.error('Failed to toggle like:', error);
       message.error('操作失败');
+    } finally {
+      if (presentationTicket.isCurrent()) {
+        setLikingIds((current) => {
+          const next = new Set(current);
+          next.delete(item.id);
+          return next;
+        });
+      }
     }
   };
 
   // 提交新提示词
   const handleSubmit = async (values: PromptSubmissionCreate) => {
+    const presentationTicket = requestFence.begin(
+      WORKSHOP_SUBMIT_MUTATION_SCOPE,
+      () => mountedRef.current,
+    );
     setSubmitLoading(true);
     try {
-      await promptWorkshopApi.submit({
-        ...values,
-        tags: values.tags ? (values.tags as unknown as string).split(',').map((t: string) => t.trim()).filter(Boolean) : [],
-      });
-      message.success('提交成功，等待管理员审核');
-      setIsSubmitModalOpen(false);
-      submitForm.resetFields();
-      loadMySubmissions();
-      // 如果是服务端管理员，刷新待审核列表
-      if (isServerAdmin) {
-        loadAdminSubmissions();
+      await mutationCoordinator.run(WORKSHOP_SUBMIT_MUTATION_SCOPE, () => (
+        promptWorkshopApi.submit({
+          ...values,
+          tags: values.tags ? (values.tags as unknown as string).split(',').map((t: string) => t.trim()).filter(Boolean) : [],
+        })
+      ));
+      const refreshResults = await Promise.all([
+        loadMySubmissions(),
+        isServerAdmin ? loadAdminSubmissions() : Promise.resolve(),
+      ]);
+      if (presentationTicket.isCurrent()) {
+        notifyMutationRefreshOutcome('提交成功，等待管理员审核', refreshResults);
+        setIsSubmitModalOpen(false);
+        submitForm.resetFields();
       }
     } catch (error) {
+      if (!presentationTicket.isCurrent()) {
+        return;
+      }
       console.error('Failed to submit:', error);
       message.error('提交失败');
     } finally {
-      setSubmitLoading(false);
+      if (presentationTicket.isCurrent()) {
+        setSubmitLoading(false);
+      }
     }
   };
 
   // 撤回提交（pending状态）
   const handleWithdraw = async (submissionId: string) => {
+    const presentationTicket = requestFence.begin(
+      submissionPresentationKey('withdraw', submissionId),
+      () => mountedRef.current,
+    );
     try {
-      await promptWorkshopApi.withdrawSubmission(submissionId);
-      message.success('已撤回');
-      loadMySubmissions();
-      // 如果是服务端管理员，刷新待审核列表
-      if (isServerAdmin) {
-        loadAdminSubmissions();
+      await mutationCoordinator.run(
+        submissionMutationKey(submissionId),
+        () => promptWorkshopApi.withdrawSubmission(submissionId),
+      );
+      const refreshResults = await Promise.all([
+        loadMySubmissions(),
+        isServerAdmin ? loadAdminSubmissions() : Promise.resolve(),
+      ]);
+      if (presentationTicket.isCurrent()) {
+        notifyMutationRefreshOutcome('已撤回', refreshResults);
       }
     } catch (error) {
+      if (!presentationTicket.isCurrent()) {
+        return;
+      }
       console.error('Failed to withdraw:', error);
       message.error('撤回失败');
     }
@@ -315,15 +438,26 @@ export default function PromptWorkshop() {
       cancelText: '取消',
       centered: true,
       onOk: async () => {
+        const presentationTicket = requestFence.begin(
+          submissionPresentationKey('delete', submission.id),
+          () => mountedRef.current,
+        );
         try {
-          await promptWorkshopApi.deleteSubmission(submission.id);
-          message.success('删除成功');
-          loadMySubmissions();
-          // 如果是服务端管理员，刷新相关列表
-          if (isServerAdmin) {
-            loadAdminSubmissions();
+          await mutationCoordinator.run(
+            submissionMutationKey(submission.id),
+            () => promptWorkshopApi.deleteSubmission(submission.id),
+          );
+          const refreshResults = await Promise.all([
+            loadMySubmissions(),
+            isServerAdmin ? loadAdminSubmissions() : Promise.resolve(),
+          ]);
+          if (presentationTicket.isCurrent()) {
+            notifyMutationRefreshOutcome('删除成功', refreshResults);
           }
         } catch (error) {
+          if (!presentationTicket.isCurrent()) {
+            return;
+          }
           console.error('Failed to delete submission:', error);
           message.error('删除失败');
         }
@@ -333,15 +467,21 @@ export default function PromptWorkshop() {
 
   // 查看详情
   const handleViewDetail = async (item: PromptWorkshopItem) => {
-    const requestId = ++detailRequestIdRef.current;
+    const ticket = requestFence.begin(
+      WORKSHOP_DETAIL_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     try {
       const response = await promptWorkshopApi.getItem(item.id);
-      if (!mountedRef.current || detailRequestIdRef.current !== requestId) {
+      if (!ticket.isCurrent()) {
         return;
       }
       setDetailItem(response.data);
       setIsDetailModalOpen(true);
     } catch (error) {
+      if (!ticket.isCurrent()) {
+        return;
+      }
       console.error('Failed to load detail:', error);
       message.error('加载详情失败');
     }
@@ -368,7 +508,7 @@ export default function PromptWorkshop() {
   const getCategoryName = (cat: string) => {
     return PROMPT_CATEGORIES[cat] || cat;
   };
-  
+
   // 获取分类选项列表
   const categoryOptions = Object.entries(PROMPT_CATEGORIES).map(([value, label]) => ({
     value,
@@ -418,7 +558,7 @@ export default function PromptWorkshop() {
           style={{ marginBottom: 16 }}
         />
       )}
-      
+
       {/* 筛选区域 */}
       <div style={{
         display: 'flex',
@@ -508,18 +648,18 @@ export default function PromptWorkshop() {
             >
               <Card
                 hoverable
-                style={{ 
-                  height: '100%', 
+                style={{
+                  height: '100%',
                   borderRadius: 16,
                   display: 'flex',
                   flexDirection: 'column',
                   border: `1px solid ${token.colorBorderSecondary}`,
                   boxShadow: `0 16px 32px ${alphaColor(token.colorText, 0.05)}`,
                 }}
-                bodyStyle={{ 
-                  padding: 16, 
-                  display: 'flex', 
-                  flexDirection: 'column', 
+                bodyStyle={{
+                  padding: 16,
+                  display: 'flex',
+                  flexDirection: 'column',
                   flex: 1,
                 }}
                 actions={[
@@ -527,21 +667,28 @@ export default function PromptWorkshop() {
                     <EyeOutlined onClick={() => handleViewDetail(item)} />
                   </Tooltip>,
                   <Tooltip title={item.is_liked ? '取消点赞' : '点赞'} key="like">
-                    <span onClick={() => handleLike(item)}>
-                      {item.is_liked ? (
-                        <HeartFilled style={{ color: token.colorError }} />
-                      ) : (
-                        <HeartOutlined />
-                      )}
-                      <span style={{ marginLeft: 4 }}>{item.like_count || 0}</span>
-                    </span>
+                    <Button
+                      type="text"
+                      size="small"
+                      aria-label={`${item.name}${item.is_liked ? '取消点赞' : '点赞'}`}
+                      icon={item.is_liked
+                        ? <HeartFilled style={{ color: token.colorError }} />
+                        : <HeartOutlined />}
+                      loading={likingIds.has(item.id)}
+                      disabled={likingIds.has(item.id)}
+                      onClick={() => handleLike(item)}
+                    >
+                      {item.like_count || 0}
+                    </Button>
                   </Tooltip>,
                   <Tooltip title="导入到本地" key="import">
                     <Button
                       type="link"
                       size="small"
+                      aria-label={`${item.name}导入到本地`}
                       icon={<DownloadOutlined />}
-                      loading={importingId === item.id}
+                      loading={importingIds.has(item.id)}
+                      disabled={importingIds.has(item.id)}
                       onClick={() => handleImport(item)}
                     >
                       {item.download_count || 0}
@@ -557,7 +704,7 @@ export default function PromptWorkshop() {
                     </Tag>
                     {item.is_official && <Tag color="gold">官方</Tag>}
                   </Space>
-                  
+
                   {item.description && (
                     <Paragraph
                       type="secondary"
@@ -567,7 +714,7 @@ export default function PromptWorkshop() {
                       {item.description}
                     </Paragraph>
                   )}
-                  
+
                   <div
                     style={{
                       backgroundColor: token.colorFillQuaternary,
@@ -591,7 +738,7 @@ export default function PromptWorkshop() {
                       {item.prompt_content}
                     </Paragraph>
                   </div>
-                  
+
                   {item.tags && item.tags.length > 0 && (
                     <Space size={4} wrap style={{ marginTop: 8 }}>
                       {item.tags.slice(0, 3).map(tag => (
@@ -603,7 +750,7 @@ export default function PromptWorkshop() {
                     </Space>
                   )}
                 </div>
-                
+
                 <div style={{ marginTop: 8, color: token.colorTextTertiary, fontSize: 12 }}>
                   <Space wrap size={[10, 6]}>
                     <span><UserOutlined /> {item.author_name || '匿名'}</span>
@@ -615,7 +762,7 @@ export default function PromptWorkshop() {
             </Col>
           ))}
         </Row>
-        
+
         {total > pageSize && (
           <div style={{ marginTop: 24, textAlign: 'center', paddingBottom: 16 }}>
             <Pagination
@@ -643,7 +790,7 @@ export default function PromptWorkshop() {
           刷新
         </Button>
       </div>
-      
+
       {submissionsLoading ? (
         renderWorkshopFallback({
           eyebrow: 'Submission Desk',
@@ -661,11 +808,11 @@ export default function PromptWorkshop() {
       ) : (
         <Row gutter={[0, gridConfig.gutter]} style={{ marginLeft: 0, marginRight: 0 }}>
           {mySubmissions.map(sub => (
-          <Col 
-            key={sub.id} 
-            xs={gridConfig.xs} 
-            sm={gridConfig.sm} 
-            md={gridConfig.md} 
+          <Col
+            key={sub.id}
+            xs={gridConfig.xs}
+            sm={gridConfig.sm}
+            md={gridConfig.md}
             lg={gridConfig.lg}
             xl={gridConfig.xl}
             style={{
@@ -683,11 +830,11 @@ export default function PromptWorkshop() {
                   <Text strong>{sub.name}</Text>
                   {getStatusTag(sub.status)}
                 </div>
-                
+
                 <Tag color={getCategoryColor(sub.category)}>
                   {getCategoryName(sub.category)}
                 </Tag>
-                
+
                 <Paragraph
                   type="secondary"
                   style={{ fontSize: 12, marginBottom: 0, background: token.colorFillQuaternary, borderRadius: 10, padding: '10px 12px' }}
@@ -695,7 +842,7 @@ export default function PromptWorkshop() {
                 >
                   {sub.prompt_content}
                 </Paragraph>
-                
+
                 {sub.status === 'rejected' && sub.review_note && (
                   <Alert
                     type="error"
@@ -704,11 +851,11 @@ export default function PromptWorkshop() {
                     style={{ fontSize: 12 }}
                   />
                 )}
-                
+
                 <div style={{ fontSize: 12, color: token.colorTextTertiary }}>
                   提交时间: {sub.created_at ? new Date(sub.created_at).toLocaleDateString() : '-'}
                 </div>
-                
+
                 <Space>
                   {sub.status === 'pending' && (
                     <Button
@@ -746,23 +893,31 @@ export default function PromptWorkshop() {
   const loadAdminSubmissions = async () => {
     if (!isServerAdmin) return;
 
-    const requestId = ++adminSubmissionRequestIdRef.current;
+    const ticket = requestFence.begin(
+      WORKSHOP_ADMIN_SUBMISSIONS_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     setAdminSubmissionsLoading(true);
     try {
       const [subsResponse, statsResponse] = await Promise.all([
         promptWorkshopApi.adminGetSubmissions({ status: 'pending', limit: 50 }),
         promptWorkshopApi.adminGetStats(),
       ]);
-      if (!mountedRef.current || adminSubmissionRequestIdRef.current !== requestId) {
-        return;
+      if (!ticket.isCurrent()) {
+        return null;
       }
       setAdminSubmissions(subsResponse.data?.items || []);
       setAdminPendingCount(subsResponse.data?.pending_count || 0);
       setAdminStats(statsResponse.data || null);
+      return { submissions: subsResponse.data, stats: statsResponse.data };
     } catch (error) {
+      if (!ticket.isCurrent()) {
+        return null;
+      }
       console.error('Failed to load admin submissions:', error);
+      return null;
     } finally {
-      if (mountedRef.current && adminSubmissionRequestIdRef.current === requestId) {
+      if (ticket.isCurrent()) {
         setAdminSubmissionsLoading(false);
       }
     }
@@ -772,18 +927,26 @@ export default function PromptWorkshop() {
   const loadPublishedItems = async () => {
     if (!isServerAdmin) return;
 
-    const requestId = ++publishedRequestIdRef.current;
+    const ticket = requestFence.begin(
+      WORKSHOP_PUBLISHED_ITEMS_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     setPublishedLoading(true);
     try {
       const response = await promptWorkshopApi.getItems({ limit: 100 });
-      if (!mountedRef.current || publishedRequestIdRef.current !== requestId) {
-        return;
+      if (!ticket.isCurrent()) {
+        return null;
       }
       setPublishedItems(response.data?.items || []);
+      return response.data;
     } catch (error) {
+      if (!ticket.isCurrent()) {
+        return null;
+      }
       console.error('Failed to load published items:', error);
+      return null;
     } finally {
-      if (mountedRef.current && publishedRequestIdRef.current === requestId) {
+      if (ticket.isCurrent()) {
         setPublishedLoading(false);
       }
     }
@@ -799,13 +962,27 @@ export default function PromptWorkshop() {
       cancelText: '取消',
       centered: true,
       onOk: async () => {
+        const presentationTicket = requestFence.begin(
+          itemPresentationKey('admin-delete', item.id),
+          () => mountedRef.current,
+        );
         try {
-          await promptWorkshopApi.adminDeleteItem(item.id);
-          message.success('删除成功');
-          loadPublishedItems();
-          loadAdminSubmissions();
-          loadItems();
+          await mutationCoordinator.run(
+            itemMutationKey(item.id),
+            () => promptWorkshopApi.adminDeleteItem(item.id),
+          );
+          const refreshResults = await Promise.all([
+            loadPublishedItems(),
+            loadAdminSubmissions(),
+            loadItems(false),
+          ]);
+          if (presentationTicket.isCurrent()) {
+            notifyMutationRefreshOutcome('删除成功', refreshResults);
+          }
         } catch (error) {
+          if (!presentationTicket.isCurrent()) {
+            return;
+          }
           console.error('Failed to delete item:', error);
           message.error('删除失败');
         }
@@ -816,24 +993,37 @@ export default function PromptWorkshop() {
   // 编辑已发布的提示词
   const handleEditItem = async (values: { name: string; category: string; description?: string; prompt_content: string; tags?: string }) => {
     if (!editingItem) return;
-    
+    const itemId = editingItem.id;
+    const presentationTicket = requestFence.begin(
+      itemPresentationKey('admin-edit', itemId),
+      () => mountedRef.current,
+    );
+
     setEditLoading(true);
     try {
-      await promptWorkshopApi.adminUpdateItem(editingItem.id, {
-        ...values,
-        tags: values.tags ? values.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined,
-      });
-      message.success('修改成功');
-      setEditModalOpen(false);
-      setEditingItem(null);
-      editForm.resetFields();
-      loadPublishedItems();
-      loadItems();
+      await mutationCoordinator.run(itemMutationKey(itemId), () => (
+        promptWorkshopApi.adminUpdateItem(itemId, {
+          ...values,
+          tags: values.tags ? values.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined,
+        })
+      ));
+      const refreshResults = await Promise.all([loadPublishedItems(), loadItems(false)]);
+      if (presentationTicket.isCurrent()) {
+        notifyMutationRefreshOutcome('修改成功', refreshResults);
+        setEditModalOpen(false);
+        setEditingItem(null);
+        editForm.resetFields();
+      }
     } catch (error) {
+      if (!presentationTicket.isCurrent()) {
+        return;
+      }
       console.error('Failed to update item:', error);
       message.error('修改失败');
     } finally {
-      setEditLoading(false);
+      if (presentationTicket.isCurrent()) {
+        setEditLoading(false);
+      }
     }
   };
 
@@ -853,51 +1043,84 @@ export default function PromptWorkshop() {
   // 审核提交
   const handleReview = async (action: 'approve' | 'reject') => {
     if (!reviewingSubmission) return;
-    
+    const submissionId = reviewingSubmission.id;
+    const presentationTicket = requestFence.begin(
+      submissionPresentationKey('review', submissionId),
+      () => mountedRef.current,
+    );
+
     setReviewLoading(true);
     try {
       const values = reviewForm.getFieldsValue();
-      await promptWorkshopApi.adminReviewSubmission(reviewingSubmission.id, {
-        action,
-        review_note: values.review_note,
-        category: values.category,
-        tags: values.tags ? values.tags.split(',').map((t: string) => t.trim()).filter(Boolean) : undefined,
-      });
-      message.success(action === 'approve' ? '已通过审核' : '已拒绝');
-      setReviewModalOpen(false);
-      setReviewingSubmission(null);
-      reviewForm.resetFields();
-      // 刷新所有相关数据
-      loadAdminSubmissions();
-      loadItems();
-      loadPublishedItems();  // 通过时会新增到已发布列表
+      await mutationCoordinator.run(submissionMutationKey(submissionId), () => (
+        promptWorkshopApi.adminReviewSubmission(submissionId, {
+          action,
+          review_note: values.review_note,
+          category: values.category,
+          tags: values.tags ? values.tags.split(',').map((t: string) => t.trim()).filter(Boolean) : undefined,
+        })
+      ));
+      const refreshResults = await Promise.all([
+        loadAdminSubmissions(),
+        loadItems(false),
+        loadPublishedItems(),
+      ]);
+      if (presentationTicket.isCurrent()) {
+        notifyMutationRefreshOutcome(
+          action === 'approve' ? '已通过审核' : '已拒绝',
+          refreshResults,
+        );
+        setReviewModalOpen(false);
+        setReviewingSubmission(null);
+        reviewForm.resetFields();
+      }
     } catch (error) {
+      if (!presentationTicket.isCurrent()) {
+        return;
+      }
       console.error('Failed to review:', error);
       message.error('审核失败');
     } finally {
-      setReviewLoading(false);
+      if (presentationTicket.isCurrent()) {
+        setReviewLoading(false);
+      }
     }
   };
 
   // 添加官方提示词
   const handleAddOfficial = async (values: { name: string; category: string; description?: string; prompt_content: string; tags?: string }) => {
+    const presentationTicket = requestFence.begin(
+      WORKSHOP_ADD_OFFICIAL_MUTATION_SCOPE,
+      () => mountedRef.current,
+    );
     setAddOfficialLoading(true);
     try {
-      await promptWorkshopApi.adminCreateItem({
-        ...values,
-        tags: values.tags ? values.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined,
-      });
-      message.success('添加成功');
-      setAddOfficialModalOpen(false);
-      addOfficialForm.resetFields();
-      loadItems();
-      loadAdminSubmissions();
-      loadPublishedItems();
+      await mutationCoordinator.run(WORKSHOP_ADD_OFFICIAL_MUTATION_SCOPE, () => (
+        promptWorkshopApi.adminCreateItem({
+          ...values,
+          tags: values.tags ? values.tags.split(',').map(t => t.trim()).filter(Boolean) : undefined,
+        })
+      ));
+      const refreshResults = await Promise.all([
+        loadItems(false),
+        loadAdminSubmissions(),
+        loadPublishedItems(),
+      ]);
+      if (presentationTicket.isCurrent()) {
+        notifyMutationRefreshOutcome('添加成功', refreshResults);
+        setAddOfficialModalOpen(false);
+        addOfficialForm.resetFields();
+      }
     } catch (error) {
+      if (!presentationTicket.isCurrent()) {
+        return;
+      }
       console.error('Failed to add official item:', error);
       message.error('添加失败');
     } finally {
-      setAddOfficialLoading(false);
+      if (presentationTicket.isCurrent()) {
+        setAddOfficialLoading(false);
+      }
     }
   };
 
@@ -948,7 +1171,7 @@ export default function PromptWorkshop() {
           </Col>
         </Row>
       )}
-      
+
       {/* 待审核列表 */}
       <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: isMobile ? 'flex-start' : 'center', flexDirection: isMobile ? 'column' : 'row', gap: 10 }}>
         <Space direction="vertical" size={4}>
@@ -959,7 +1182,7 @@ export default function PromptWorkshop() {
           刷新
         </Button>
       </div>
-      
+
       {adminSubmissionsLoading ? (
         renderWorkshopFallback({
           eyebrow: 'Review Queue',
@@ -977,11 +1200,11 @@ export default function PromptWorkshop() {
       ) : (
         <Row gutter={[0, gridConfig.gutter]} style={{ marginLeft: 0, marginRight: 0 }}>
           {adminSubmissions.map(sub => (
-            <Col 
-              key={sub.id} 
-              xs={gridConfig.xs} 
-              sm={gridConfig.sm} 
-              md={gridConfig.md} 
+            <Col
+              key={sub.id}
+              xs={gridConfig.xs}
+              sm={gridConfig.sm}
+              md={gridConfig.md}
               lg={gridConfig.lg}
               xl={gridConfig.xl}
               style={{
@@ -1016,7 +1239,7 @@ export default function PromptWorkshop() {
                   <Tag color={getCategoryColor(sub.category)}>
                     {getCategoryName(sub.category)}
                   </Tag>
-                  
+
                   <Paragraph
                     type="secondary"
                     style={{ fontSize: 12, marginBottom: 0, background: token.colorFillQuaternary, borderRadius: 10, padding: '10px 12px' }}
@@ -1024,7 +1247,7 @@ export default function PromptWorkshop() {
                   >
                     {sub.prompt_content}
                   </Paragraph>
-                  
+
                   <div style={{ fontSize: 11, color: token.colorTextTertiary }}>
                     <div>提交者: {sub.submitter_name || '未知'}</div>
                     <div>来源: {sub.source_instance}</div>
@@ -1036,7 +1259,7 @@ export default function PromptWorkshop() {
           ))}
         </Row>
       )}
-      
+
       {/* 已发布提示词管理 */}
       <div style={{ marginTop: 32, marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: isMobile ? 'flex-start' : 'center', flexDirection: isMobile ? 'column' : 'row', gap: 10 }}>
         <Space direction="vertical" size={4}>
@@ -1047,7 +1270,7 @@ export default function PromptWorkshop() {
           刷新
         </Button>
       </div>
-      
+
       {publishedLoading ? (
         renderWorkshopFallback({
           eyebrow: 'Published Assets',
@@ -1065,11 +1288,11 @@ export default function PromptWorkshop() {
       ) : (
         <Row gutter={[0, gridConfig.gutter]} style={{ marginLeft: 0, marginRight: 0 }}>
           {publishedItems.map(item => (
-            <Col 
-              key={item.id} 
-              xs={gridConfig.xs} 
-              sm={gridConfig.sm} 
-              md={gridConfig.md} 
+            <Col
+              key={item.id}
+              xs={gridConfig.xs}
+              sm={gridConfig.sm}
+              md={gridConfig.md}
               lg={gridConfig.lg}
               xl={gridConfig.xl}
               style={{
@@ -1107,7 +1330,7 @@ export default function PromptWorkshop() {
                     <Tag color={getCategoryColor(item.category)}>
                       {getCategoryName(item.category)}
                     </Tag>
-                    
+
                     <Paragraph
                       type="secondary"
                       style={{ fontSize: 12, marginBottom: 0, background: token.colorFillQuaternary, borderRadius: 10, padding: '10px 12px' }}
@@ -1115,7 +1338,7 @@ export default function PromptWorkshop() {
                     >
                       {item.prompt_content}
                     </Paragraph>
-                    
+
                     <div style={{ fontSize: 11, color: token.colorTextTertiary }}>
                       <Space>
                         <span><HeartOutlined /> {item.like_count || 0}</span>
@@ -1444,7 +1667,7 @@ export default function PromptWorkshop() {
           style={{ marginBottom: 16 }}
           showIcon
         />
-        
+
         <Form
           form={submitForm}
           layout="vertical"
@@ -1457,7 +1680,7 @@ export default function PromptWorkshop() {
           >
             <Input placeholder="给您的提示词起个名字" maxLength={50} />
           </Form.Item>
-          
+
           <Form.Item
             name="category"
             label="分类"
@@ -1469,11 +1692,11 @@ export default function PromptWorkshop() {
               ))}
             </Select>
           </Form.Item>
-          
+
           <Form.Item name="description" label="描述">
             <TextArea rows={2} placeholder="简要描述这个提示词的用途和效果" maxLength={200} />
           </Form.Item>
-          
+
           <Form.Item
             name="prompt_content"
             label="提示词内容"
@@ -1481,7 +1704,7 @@ export default function PromptWorkshop() {
           >
             <TextArea rows={6} placeholder="输入完整的提示词内容..." />
           </Form.Item>
-          
+
           <Form.Item
             name="author_display_name"
             label="作者署名"
@@ -1490,11 +1713,11 @@ export default function PromptWorkshop() {
           >
             <Input placeholder="请输入作者署名（必填）" maxLength={50} />
           </Form.Item>
-          
+
           <Form.Item name="tags" label="标签">
             <Input placeholder="输入标签，多个用逗号分隔，如: 武侠,对话,细腻" />
           </Form.Item>
-          
+
           <Form.Item>
             <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
               <Button onClick={() => {
@@ -1536,7 +1759,8 @@ export default function PromptWorkshop() {
             key="import"
             type="primary"
             icon={<DownloadOutlined />}
-            loading={importingId === detailItem?.id}
+            loading={detailItem ? importingIds.has(detailItem.id) : false}
+            disabled={detailItem ? importingIds.has(detailItem.id) : false}
             onClick={() => detailItem && handleImport(detailItem)}
           >
             导入到本地
@@ -1563,13 +1787,13 @@ export default function PromptWorkshop() {
                 <Tag key={tag}>{tag}</Tag>
               ))}
             </Space>
-            
+
             {detailItem.description && (
               <Paragraph style={{ marginBottom: 16 }}>
                 {detailItem.description}
               </Paragraph>
             )}
-            
+
             <div style={{
               backgroundColor: token.colorFillSecondary,
               padding: 16,
@@ -1588,7 +1812,7 @@ export default function PromptWorkshop() {
                 {detailItem.prompt_content}
               </pre>
             </div>
-            
+
             <Row gutter={16}>
               <Col span={8}>
                 <Text type="secondary">作者</Text>
@@ -1656,7 +1880,7 @@ export default function PromptWorkshop() {
                 {reviewingSubmission.prompt_content}
               </pre>
             </div>
-            
+
             <Form form={reviewForm} layout="vertical">
               <Form.Item name="category" label="分类（可修改）">
                 <Select>
@@ -1665,15 +1889,15 @@ export default function PromptWorkshop() {
                   ))}
                 </Select>
               </Form.Item>
-              
+
               <Form.Item name="tags" label="标签（可修改，逗号分隔）">
                 <Input placeholder="武侠, 对话, 细腻" />
               </Form.Item>
-              
+
               <Form.Item name="review_note" label="审核备注">
                 <TextArea rows={2} placeholder="拒绝时请填写原因..." />
               </Form.Item>
-              
+
               <Form.Item>
                 <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
                   <Button onClick={() => setReviewModalOpen(false)}>
@@ -1733,7 +1957,7 @@ export default function PromptWorkshop() {
           >
             <Input placeholder="提示词名称" maxLength={50} />
           </Form.Item>
-          
+
           <Form.Item
             name="category"
             label="分类"
@@ -1745,11 +1969,11 @@ export default function PromptWorkshop() {
               ))}
             </Select>
           </Form.Item>
-          
+
           <Form.Item name="description" label="描述">
             <TextArea rows={2} placeholder="简要描述" maxLength={200} />
           </Form.Item>
-          
+
           <Form.Item
             name="prompt_content"
             label="提示词内容"
@@ -1757,11 +1981,11 @@ export default function PromptWorkshop() {
           >
             <TextArea rows={8} placeholder="输入完整的提示词内容..." />
           </Form.Item>
-          
+
           <Form.Item name="tags" label="标签">
             <Input placeholder="逗号分隔，如: 武侠,对话,细腻" />
           </Form.Item>
-          
+
           <Form.Item>
             <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
               <Button onClick={() => {
@@ -1820,7 +2044,7 @@ export default function PromptWorkshop() {
           >
             <Input placeholder="提示词名称" maxLength={50} />
           </Form.Item>
-          
+
           <Form.Item
             name="category"
             label="分类"
@@ -1832,11 +2056,11 @@ export default function PromptWorkshop() {
               ))}
             </Select>
           </Form.Item>
-          
+
           <Form.Item name="description" label="描述">
             <TextArea rows={2} placeholder="简要描述" maxLength={200} />
           </Form.Item>
-          
+
           <Form.Item
             name="prompt_content"
             label="提示词内容"
@@ -1844,11 +2068,11 @@ export default function PromptWorkshop() {
           >
             <TextArea rows={8} placeholder="输入完整的提示词内容..." />
           </Form.Item>
-          
+
           <Form.Item name="tags" label="标签">
             <Input placeholder="逗号分隔，如: 武侠,对话,细腻" />
           </Form.Item>
-          
+
           <Form.Item>
             <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
               <Button onClick={() => {

@@ -1969,7 +1969,7 @@ fn build_api_probe_failure_suggestions(
         ];
     }
 
-    if matches!(status_code, Some(502 | 503 | 504)) {
+    if matches!(status_code, Some(502..=504)) {
         let mut suggestions = if is_local_gateway {
             vec![
                 "The local gateway or proxy is reachable, but it failed to forward the model request upstream".to_string(),
@@ -2071,9 +2071,9 @@ fn classify_error_type(error: &str) -> &'static str {
         || lowered.contains("forbidden")
     {
         "AuthenticationError"
-    } else if lowered.contains("429") || lowered.contains("rate limit") {
-        "HTTPStatusError"
-    } else if lowered.contains("502")
+    } else if lowered.contains("429")
+        || lowered.contains("rate limit")
+        || lowered.contains("502")
         || lowered.contains("503")
         || lowered.contains("504")
         || lowered.contains("bad gateway")
@@ -2174,14 +2174,15 @@ mod tests {
         build_provider_model_header_pairs, build_settings_route_owner_contract,
         build_stored_api_key_payload, build_test_preset_connection_request,
         build_update_settings_preset_request_from_typed_route_payload, check_function_calling,
-        delete_settings, find_preset_config, get_available_models, normalize_fetch_models_payload,
-        parse_anthropic_available_models, parse_gemini_available_models,
-        parse_openai_compatible_available_models, test_api_connection, update_settings,
-        CreatePresetFromCurrentRouteBody, CreatePresetFromCurrentRouteQuery,
-        CreateSettingsPresetRouteRequest, FindPresetConfigError, ModelsQuery,
-        SettingsUpdateRouteRequest, TestConnectionRequest, UpdateSettingsPresetRouteRequest,
-        SETTINGS_API_KEY_ROUTE, SETTINGS_CHECK_FUNCTION_CALLING_ROUTE, SETTINGS_FETCH_MODELS_ROUTE,
-        SETTINGS_MODELS_ROUTE, SETTINGS_PRESETS_FROM_CURRENT_ROUTE, SETTINGS_PRESETS_ROUTE,
+        classify_error_type, delete_settings, find_preset_config, get_available_models,
+        normalize_fetch_models_payload, parse_anthropic_available_models,
+        parse_gemini_available_models, parse_openai_compatible_available_models,
+        test_api_connection, update_settings, CreatePresetFromCurrentRouteBody,
+        CreatePresetFromCurrentRouteQuery, CreateSettingsPresetRouteRequest, FindPresetConfigError,
+        ModelsQuery, SettingsUpdateRouteRequest, TestConnectionRequest,
+        UpdateSettingsPresetRouteRequest, SETTINGS_API_KEY_ROUTE,
+        SETTINGS_CHECK_FUNCTION_CALLING_ROUTE, SETTINGS_FETCH_MODELS_ROUTE, SETTINGS_MODELS_ROUTE,
+        SETTINGS_PRESETS_FROM_CURRENT_ROUTE, SETTINGS_PRESETS_ROUTE,
         SETTINGS_PRESET_ACTIVATE_ROUTE, SETTINGS_PRESET_DETAIL_ROUTE, SETTINGS_PRESET_TEST_ROUTE,
         SETTINGS_ROUTE, SETTINGS_TEST_ROUTE, SETTINGS_TEST_WEB_RESEARCH_ROUTE,
     };
@@ -4141,6 +4142,29 @@ mod tests {
         assert!(suggestions
             .iter()
             .any(|item| { item.to_ascii_lowercase().contains("backup endpoint") }));
+    }
+
+    #[test]
+    fn classify_error_type_preserves_specific_error_precedence() {
+        let cases = [
+            ("401 unauthorized", "AuthenticationError"),
+            ("403 forbidden", "AuthenticationError"),
+            ("429 too many requests", "HTTPStatusError"),
+            ("provider rate limit reached", "HTTPStatusError"),
+            ("502 upstream failure", "HTTPStatusError"),
+            ("503 service unavailable", "HTTPStatusError"),
+            ("504 gateway timeout", "HTTPStatusError"),
+            ("bad gateway", "HTTPStatusError"),
+            ("request timeout", "TimeoutError"),
+            ("404 model not found", "EndpointNotFound"),
+            ("HTTP 500", "HTTPStatusError"),
+            ("network connection failed", "NetworkError"),
+            ("provider rejected request", "RuntimeError"),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(classify_error_type(error), expected, "error: {error}");
+        }
     }
 
     #[test]

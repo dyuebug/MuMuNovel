@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::api::wizard::resolve_effective_user_id;
 use crate::models::{career, character, character_career, project};
 use crate::services::auth::Claims;
-use crate::services::career_service::CareerService;
+use crate::services::career_service::{CareerService, CreateCareerInput, UpdateCareerInput};
 use crate::services::wizard_service;
 
 type ApiError = (StatusCode, Json<Value>);
@@ -431,40 +431,27 @@ async fn create_career(
 
     let stages = stages_to_string(&body.stages);
     let attribute_bonuses = body.attribute_bonuses.as_ref().map(Value::to_string);
+    let input = CreateCareerInput {
+        project_id: &body.project_id,
+        name: &body.name,
+        career_type,
+        description: body.description.as_deref(),
+        category: body.category.as_deref(),
+        stages: &stages,
+        max_stage: body.max_stage.unwrap_or(10),
+        requirements: body.requirements.as_deref(),
+        special_abilities: body.special_abilities.as_deref(),
+        worldview_rules: body.worldview_rules.as_deref(),
+        attribute_bonuses: attribute_bonuses.as_deref(),
+    };
     let result = if body.requirements.is_some()
         || body.special_abilities.is_some()
         || body.worldview_rules.is_some()
         || body.attribute_bonuses.is_some()
     {
-        CareerService::create_full_for_user(
-            &db,
-            &body.project_id,
-            &claims.sub,
-            &body.name,
-            career_type,
-            body.description.as_deref(),
-            body.category.as_deref(),
-            &stages,
-            body.max_stage.unwrap_or(10),
-            body.requirements.as_deref(),
-            body.special_abilities.as_deref(),
-            body.worldview_rules.as_deref(),
-            attribute_bonuses.as_deref(),
-        )
-        .await
+        CareerService::create_full_for_user(&db, &claims.sub, input).await
     } else {
-        CareerService::create(
-            &db,
-            &body.project_id,
-            &claims.sub,
-            &body.name,
-            career_type,
-            &stages,
-            body.description.as_deref(),
-            body.category.as_deref(),
-            body.max_stage,
-        )
-        .await
+        CareerService::create(&db, &claims.sub, input).await
     };
 
     match result {
@@ -541,15 +528,17 @@ async fn update_career(
         &db,
         &career_id,
         &claims.sub,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        stages.as_deref(),
-        body.max_stage,
-        body.category.as_deref(),
-        body.requirements.as_deref(),
-        body.special_abilities.as_deref(),
-        body.worldview_rules.as_deref(),
-        attribute_bonuses.as_deref(),
+        UpdateCareerInput {
+            name: body.name.as_deref(),
+            description: body.description.as_deref(),
+            stages: stages.as_deref(),
+            max_stage: body.max_stage,
+            category: body.category.as_deref(),
+            requirements: body.requirements.as_deref(),
+            special_abilities: body.special_abilities.as_deref(),
+            worldview_rules: body.worldview_rules.as_deref(),
+            attribute_bonuses: attribute_bonuses.as_deref(),
+        },
     )
     .await
     {

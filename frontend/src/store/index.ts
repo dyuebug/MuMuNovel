@@ -1,5 +1,9 @@
 import { create } from 'zustand';
 import type { Project, Outline, Character, Chapter } from '../types';
+import {
+  markChapterOutlineAsExpanded,
+  synchronizeOutlineChapterStatus,
+} from './outlineChapterStatus';
 
 const areProjectsEqual = (left: Project | null, right: Project | null): boolean => {
   if (left === right) {
@@ -211,21 +215,32 @@ export const useStore = create<AppState>((set) => ({
   chapters: [],
   setChapters: (chapters) => set((state) => {
     const mergedChapters = mergeChapterCollectionsPreservingReferences(state.chapters, chapters);
+    const synchronizedOutlines = synchronizeOutlineChapterStatus(
+      state.outlines,
+      state.currentProject?.id,
+      mergedChapters,
+    );
     const nextCurrentChapter = state.currentChapter
       ? (mergedChapters.find((chapter) => chapter.id === state.currentChapter?.id) ?? null)
       : state.currentChapter;
 
-    if (mergedChapters === state.chapters && nextCurrentChapter === state.currentChapter) {
+    if (
+      mergedChapters === state.chapters
+      && synchronizedOutlines === state.outlines
+      && nextCurrentChapter === state.currentChapter
+    ) {
       return state;
     }
 
     return {
       chapters: mergedChapters,
+      outlines: synchronizedOutlines,
       currentChapter: nextCurrentChapter,
     };
   }),
-  addChapter: (chapter) => set((state) => ({ 
-    chapters: [...state.chapters, chapter] 
+  addChapter: (chapter) => set((state) => ({
+    chapters: [...state.chapters, chapter],
+    outlines: markChapterOutlineAsExpanded(state.outlines, chapter),
   })),
   updateChapter: (id, updatedChapter) => set((state) => ({
     chapters: state.chapters.map((c) => 

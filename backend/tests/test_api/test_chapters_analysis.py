@@ -17,7 +17,6 @@ from tests.test_api.chapters_test_support import (
     reset_chapters_runtime_caches,
 )
 
-pytestmark = pytest.mark.asyncio
 
 async def test_should_return_empty_batch_analysis_status_when_chapter_ids_missing(
 ):

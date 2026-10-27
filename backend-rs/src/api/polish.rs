@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::models::generation_history;
 use crate::services::auth::Claims;
 use crate::services::{
-    book_polish_generation_service::generate_book_polish_candidate,
+    book_polish_generation_service::{generate_book_polish_candidate, BookPolishGenerationRequest},
     settings_service::SettingsService,
 };
 
@@ -16,6 +16,71 @@ const POLISH_TEXT_ROUTE: &str = "/polish";
 const POLISH_BATCH_ROUTE: &str = "/polish/batch";
 
 struct PolishService;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PolishExecutionOptions<'a> {
+    style: Option<&'a str>,
+    focus_mode: &'a str,
+    preserve_paragraphs: bool,
+    retain_hooks: bool,
+    provider_override: Option<&'a str>,
+    model_override: Option<&'a str>,
+    temperature_override: Option<f64>,
+}
+
+impl<'a> PolishExecutionOptions<'a> {
+    fn from_request(request: &'a PolishRequest) -> Self {
+        Self {
+            style: request.style.as_deref(),
+            focus_mode: &request.focus_mode,
+            preserve_paragraphs: request.preserve_paragraphs,
+            retain_hooks: request.retain_hooks,
+            provider_override: request.provider.as_deref(),
+            model_override: request.model.as_deref(),
+            temperature_override: request.temperature,
+        }
+    }
+
+    fn from_batch_request(request: &'a PolishBatchRequest) -> Self {
+        Self {
+            style: request.style.as_deref(),
+            focus_mode: &request.focus_mode,
+            preserve_paragraphs: request.preserve_paragraphs,
+            retain_hooks: request.retain_hooks,
+            provider_override: request.provider.as_deref(),
+            model_override: request.model.as_deref(),
+            temperature_override: request.temperature,
+        }
+    }
+
+    async fn resolve_ai_config(
+        self,
+        db: &DatabaseConnection,
+        user_id: &str,
+    ) -> Result<crate::ai::AIConfig, String> {
+        SettingsService::build_ai_config(
+            db,
+            user_id,
+            self.provider_override,
+            self.model_override,
+            self.temperature_override,
+        )
+        .await
+    }
+
+    fn generation_request<'request>(
+        &'request self,
+        original_text: &'request str,
+    ) -> BookPolishGenerationRequest<'request> {
+        BookPolishGenerationRequest::new(
+            original_text,
+            self.style,
+            self.focus_mode,
+            self.preserve_paragraphs,
+            self.retain_hooks,
+        )
+    }
+}
 
 #[cfg(test)]
 fn build_polish_route_owner_contract() -> Value {
@@ -124,33 +189,13 @@ impl PolishService {
         user_id: &str,
         project_id: Option<i64>,
         original_text: &str,
-        style: Option<&str>,
-        focus_mode: &str,
-        preserve_paragraphs: bool,
-        retain_hooks: bool,
-        provider_override: Option<&str>,
-        model_override: Option<&str>,
-        temperature_override: Option<f64>,
+        options: PolishExecutionOptions<'_>,
     ) -> Result<Value, String> {
-        let config = SettingsService::build_ai_config(
-            db,
-            user_id,
-            provider_override,
-            model_override,
-            temperature_override,
-        )
-        .await?;
-        let candidate = generate_book_polish_candidate(
-            original_text,
-            style,
-            focus_mode,
-            preserve_paragraphs,
-            retain_hooks,
-            config,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let config = options.resolve_ai_config(db, user_id).await?;
+        let candidate =
+            generate_book_polish_candidate(options.generation_request(original_text), config)
+                .await
+                .map_err(|error| error.to_string())?;
         let polished_text = candidate.content;
 
         if let Some(project_id) = project_id {
@@ -159,7 +204,7 @@ impl PolishService {
                 project_id,
                 original_text,
                 &polished_text,
-                model_override,
+                options.model_override,
             )
             .await?;
         }
@@ -176,36 +221,16 @@ impl PolishService {
         db: &DatabaseConnection,
         user_id: &str,
         texts: &[String],
-        style: Option<&str>,
-        focus_mode: &str,
-        preserve_paragraphs: bool,
-        retain_hooks: bool,
-        provider_override: Option<&str>,
-        model_override: Option<&str>,
-        temperature_override: Option<f64>,
+        options: PolishExecutionOptions<'_>,
     ) -> Result<Value, String> {
-        let config = SettingsService::build_ai_config(
-            db,
-            user_id,
-            provider_override,
-            model_override,
-            temperature_override,
-        )
-        .await?;
+        let config = options.resolve_ai_config(db, user_id).await?;
 
         let mut results = Vec::new();
         for (index, text) in texts.iter().enumerate() {
-            let candidate = generate_book_polish_candidate(
-                text,
-                style,
-                focus_mode,
-                preserve_paragraphs,
-                retain_hooks,
-                config.clone(),
-                None,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+            let candidate =
+                generate_book_polish_candidate(options.generation_request(text), config.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
 
             results.push(json!({
                 "index": index,
@@ -279,13 +304,7 @@ pub(crate) async fn execute_polish_text_task(
         user_id,
         body.project_id,
         &original,
-        body.style.as_deref(),
-        &body.focus_mode,
-        body.preserve_paragraphs,
-        body.retain_hooks,
-        body.provider.as_deref(),
-        body.model.as_deref(),
-        body.temperature,
+        PolishExecutionOptions::from_request(&body),
     )
     .await
     .map_err(|error| format!("AI去味失败: {}", error))
@@ -311,13 +330,7 @@ pub(crate) async fn execute_polish_batch_task(
         db,
         user_id,
         &normalized,
-        body.style.as_deref(),
-        &body.focus_mode,
-        body.preserve_paragraphs,
-        body.retain_hooks,
-        body.provider.as_deref(),
-        body.model.as_deref(),
-        body.temperature,
+        PolishExecutionOptions::from_batch_request(&body),
     )
     .await
     .map_err(|error| format!("批量AI去味失败: {}", error))
@@ -368,9 +381,61 @@ pub fn routes() -> Router {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_polish_route_owner_contract, PolishService, POLISH_BATCH_ROUTE, POLISH_TEXT_ROUTE,
+        build_polish_route_owner_contract, PolishBatchRequest, PolishExecutionOptions,
+        PolishRequest, PolishService, POLISH_BATCH_ROUTE, POLISH_TEXT_ROUTE,
     };
     use serde_json::json;
+
+    #[test]
+    fn polish_execution_options_preserve_single_and_batch_request_controls() {
+        let single = PolishRequest {
+            original_text: "原文".to_string(),
+            project_id: Some(7),
+            provider: Some("openai".to_string()),
+            model: Some("model-a".to_string()),
+            temperature: Some(0.4),
+            style: Some("简洁".to_string()),
+            focus_mode: "dialogue".to_string(),
+            preserve_paragraphs: false,
+            retain_hooks: true,
+        };
+        let batch = PolishBatchRequest {
+            texts: vec!["第一段".to_string()],
+            project_id: Some(8),
+            provider: None,
+            model: Some("model-b".to_string()),
+            temperature: None,
+            style: None,
+            focus_mode: "pacing".to_string(),
+            preserve_paragraphs: true,
+            retain_hooks: false,
+        };
+
+        assert_eq!(
+            PolishExecutionOptions::from_request(&single),
+            PolishExecutionOptions {
+                style: Some("简洁"),
+                focus_mode: "dialogue",
+                preserve_paragraphs: false,
+                retain_hooks: true,
+                provider_override: Some("openai"),
+                model_override: Some("model-a"),
+                temperature_override: Some(0.4),
+            }
+        );
+        assert_eq!(
+            PolishExecutionOptions::from_batch_request(&batch),
+            PolishExecutionOptions {
+                style: None,
+                focus_mode: "pacing",
+                preserve_paragraphs: true,
+                retain_hooks: false,
+                provider_override: None,
+                model_override: Some("model-b"),
+                temperature_override: None,
+            }
+        );
+    }
 
     #[test]
     fn should_publish_polish_route_owner_contract() {

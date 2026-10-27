@@ -18,7 +18,6 @@ from tests.test_support.prompt_template_render_test_support import (
 )
 
 
-pytestmark = pytest.mark.asyncio
 
 
 def test_should_prepare_template_marker_once():

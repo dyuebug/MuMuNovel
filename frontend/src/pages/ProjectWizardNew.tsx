@@ -15,8 +15,8 @@ import {
 } from '../components/GenerationExecutionSettings';
 import type { WizardBasicInfo } from '../types';
 import { isProjectWizardCompleted } from '../utils/projectWizardState';
-import { syncProjectToStoreById } from '../store/hooks';
-import { invalidateAllProjectCollectionFreshness } from '../store/projectCollectionRefresh';
+import { syncProjectToStoreById } from '../features/projects/storeSync';
+import { invalidateAllProjectCollectionFreshness } from '../features/projects/collectionRefresh';
 import { invalidateProjectCareers } from '../services/projectCareers';
 import { isRequestCancelledError } from '../services/core/httpClient';
 import {

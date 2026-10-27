@@ -1,4 +1,4 @@
-import { authApi } from '../services/modularApi';
+import { authApi } from '../services/modules/auth';
 import { sessionManager } from './sessionManager';
 import { isServiceUnavailableError } from './httpError';
 

@@ -1,5 +1,9 @@
-import type { BackgroundTaskRuntimeStatus, BackgroundTaskStatus } from '../services/modules/backgroundTaskTypes';
-import type { ActiveStoryRepairPayload } from '../types';
+import type {
+  BackgroundTaskRuntimeStatus,
+  BackgroundTaskFailedChapter,
+  BackgroundTaskUpsertInput,
+  ActiveStoryRepairPayload,
+} from '../types';
 
 export interface TrackedBackgroundTask {
   taskId: string;
@@ -14,7 +18,7 @@ export interface TrackedBackgroundTask {
   executionMode?: 'interactive' | 'auto';
   workflowScope?: string;
   checkpoint?: Record<string, unknown> | null;
-  failedChapters?: Array<Record<string, unknown>>;
+  failedChapters?: BackgroundTaskFailedChapter[];
   activeStoryRepairPayload?: ActiveStoryRepairPayload | null;
   terminalReason?: string | null;
   terminalLabel?: string | null;
@@ -25,10 +29,7 @@ export interface TrackedBackgroundTask {
   completedAt?: number;
 }
 
-export type UpsertTaskPayload = Partial<BackgroundTaskStatus> & {
-  task_id: string;
-  failed_chapters?: Array<Record<string, unknown>>;
-};
+export type UpsertTaskPayload = BackgroundTaskUpsertInput;
 
 export type ActiveTaskScope = 'background' | 'chapter_batch';
 
@@ -162,7 +163,7 @@ export const mergeTrackedBackgroundTask = (
     ? task.error
     : isActiveStatus ? null : (existing?.error ?? null);
   const failedChapters = task.failed_chapters !== undefined
-    ? task.failed_chapters
+    ? (task.failed_chapters ?? [])
     : incomingStatus === 'failed' ? (existing?.failedChapters ?? []) : [];
 
   return {

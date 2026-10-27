@@ -488,13 +488,14 @@ impl InspirationService {
     async fn refine_options(
         db: &DatabaseConnection,
         user_id: &str,
-        step: &str,
-        context: &Value,
-        feedback: &str,
-        previous_options: &[String],
-        enable_web_research: bool,
-        web_research_query: Option<&str>,
+        request: &RefineOptionsRequest,
     ) -> Result<Value, String> {
+        let step = request.step.as_str();
+        let context = &request.context;
+        let feedback = request.feedback.as_str();
+        let previous_options = request.previous_options.as_slice();
+        let enable_web_research = request.enable_web_research.unwrap_or(false);
+        let web_research_query = request.web_research_query.as_deref();
         let (system_key, user_key) =
             Self::template_keys(step).ok_or(format!("不支持的步骤: {}", step))?;
 
@@ -856,17 +857,7 @@ pub(crate) async fn execute_refine_options_task(
     let body = serde_json::from_value::<RefineOptionsRequest>(payload)
         .map_err(|error| format!("无效的灵感优化任务参数: {}", error))?;
 
-    InspirationService::refine_options(
-        db,
-        user_id,
-        &body.step,
-        &body.context,
-        &body.feedback,
-        &body.previous_options,
-        body.enable_web_research.unwrap_or(false),
-        body.web_research_query.as_deref(),
-    )
-    .await
+    InspirationService::refine_options(db, user_id, &body).await
 }
 
 pub(crate) async fn execute_quick_generate_task(
@@ -959,9 +950,25 @@ mod tests {
 
     use super::{
         build_inspiration_route_owner_contract, inspiration_error_status, InspirationService,
-        INSPIRATION_GENERATE_OPTIONS_ROUTE, INSPIRATION_QUICK_GENERATE_ROUTE,
+        RefineOptionsRequest, INSPIRATION_GENERATE_OPTIONS_ROUTE, INSPIRATION_QUICK_GENERATE_ROUTE,
         INSPIRATION_REFINE_OPTIONS_ROUTE,
     };
+
+    #[test]
+    fn should_deserialize_refine_options_request_with_default_previous_options() {
+        let request: RefineOptionsRequest = serde_json::from_value(json!({
+            "step": "title",
+            "context": {"theme": "成长"},
+            "feedback": "更克制一些",
+            "enable_web_research": true,
+            "web_research_query": "克制风格书名"
+        }))
+        .expect("refine options request should deserialize");
+
+        assert!(request.previous_options.is_empty());
+        assert_eq!(request.enable_web_research, Some(true));
+        assert_eq!(request.web_research_query.as_deref(), Some("克制风格书名"));
+    }
 
     #[test]
     fn should_publish_inspiration_route_owner_contract() {

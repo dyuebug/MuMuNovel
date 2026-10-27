@@ -116,14 +116,16 @@ mod tests {
         ChapterCandidateFinalizeState,
     };
 
-    fn build_dependencies() -> ChapterCandidateFinalizeDependencies<
-        impl FnMut(Value, super::ChapterCandidateFinalizeMetadataContext) -> Value,
-        impl FnMut(Value, Value) -> Value,
-        impl FnMut(Value, i64, i64, Value) -> Value,
-        impl FnMut(Vec<Value>, i64, Option<i64>) -> Value,
-        impl FnMut(Vec<Value>) -> Option<Value>,
-        impl FnMut(Value, Value) -> bool,
-    > {
+    type TestFinalizeDependencies = ChapterCandidateFinalizeDependencies<
+        fn(Value, super::ChapterCandidateFinalizeMetadataContext) -> Value,
+        fn(Value, Value) -> Value,
+        fn(Value, i64, i64, Value) -> Value,
+        fn(Vec<Value>, i64, Option<i64>) -> Value,
+        fn(Vec<Value>) -> Option<Value>,
+        fn(Value, Value) -> bool,
+    >;
+
+    fn build_dependencies() -> TestFinalizeDependencies {
         ChapterCandidateFinalizeDependencies {
             build_candidate_selection_metadata_fn:
                 |_quality_metrics: Value,

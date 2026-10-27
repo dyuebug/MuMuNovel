@@ -90,6 +90,20 @@ pub(crate) struct ChapterCandidateTargetedFinalRepairDependencies<
     pub(crate) should_apply_followup_targeted_final_repair_fn: ShouldFollowup,
 }
 
+pub(crate) type ChapterCandidateTargetedFinalRepairDefaultDependencies<CollectOutput, BuildRecord> =
+    ChapterCandidateTargetedFinalRepairDependencies<
+        fn(ChapterCandidateTargetedFinalRepairSuffixInput) -> Option<String>,
+        fn(f64, Option<Value>) -> f64,
+        fn(i64, i64) -> i64,
+        CollectOutput,
+        fn(i64) -> Option<i64>,
+        BuildRecord,
+        fn(Value, Value) -> bool,
+        fn(Value, Value) -> bool,
+        fn(Value, Value) -> bool,
+        fn(Value) -> bool,
+    >;
+
 pub(crate) fn build_default_targeted_final_repair_dependencies<
     CollectOutput,
     CollectFuture,
@@ -97,18 +111,7 @@ pub(crate) fn build_default_targeted_final_repair_dependencies<
 >(
     collect_generation_candidate_output_fn: CollectOutput,
     build_generation_candidate_record_fn: BuildRecord,
-) -> ChapterCandidateTargetedFinalRepairDependencies<
-    impl FnMut(ChapterCandidateTargetedFinalRepairSuffixInput) -> Option<String>,
-    impl FnMut(f64, Option<Value>) -> f64,
-    impl FnMut(i64, i64) -> i64,
-    CollectOutput,
-    impl FnMut(i64) -> Option<i64>,
-    BuildRecord,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Value) -> bool,
->
+) -> ChapterCandidateTargetedFinalRepairDefaultDependencies<CollectOutput, BuildRecord>
 where
     CollectOutput: FnMut(ChapterCandidateTargetedFinalRepairOutputCollectInput) -> CollectFuture,
     CollectFuture: Future<Output = Result<ChapterCandidateOutput, String>>,
@@ -1069,32 +1072,20 @@ mod tests {
         should_adopt: bool,
         should_prefer: bool,
         should_followup: bool,
-    ) -> ChapterCandidateTargetedFinalRepairDependencies<
-        SuffixFn,
-        impl FnMut(f64, Option<Value>) -> f64,
-        impl FnMut(i64, i64) -> i64,
-        impl FnMut(
-            ChapterCandidateTargetedFinalRepairOutputCollectInput,
-        ) -> std::future::Ready<Result<ChapterCandidateOutput, String>>,
-        impl FnMut(i64) -> Option<i64>,
-        impl FnMut(ChapterCandidateTargetedFinalRepairRecordBuildInput) -> Result<Value, String>,
-        impl FnMut(Value, Value) -> bool,
-        impl FnMut(Value, Value) -> bool,
-        impl FnMut(Value, Value) -> bool,
-        impl FnMut(Value) -> bool,
-    >
+    ) -> TestTargetedFinalRepairDependencies<'static, SuffixFn>
     where
         SuffixFn: FnMut(ChapterCandidateTargetedFinalRepairSuffixInput) -> Option<String>,
         CollectFn: FnMut(
-            ChapterCandidateTargetedFinalRepairOutputCollectInput,
-        ) -> Result<ChapterCandidateOutput, String>,
+                ChapterCandidateTargetedFinalRepairOutputCollectInput,
+            ) -> Result<ChapterCandidateOutput, String>
+            + 'static,
     {
         let mut collect_output = collect_output;
         ChapterCandidateTargetedFinalRepairDependencies {
             build_targeted_final_repair_suffix_fn: build_suffix,
             resolve_targeted_final_repair_temperature_fn: |_base, _plan| 0.52,
             resolve_targeted_final_repair_max_tokens_fn: |_target, _current| 1500,
-            collect_generation_candidate_output_fn:
+            collect_generation_candidate_output_fn: Box::new(
                 move |input: ChapterCandidateTargetedFinalRepairOutputCollectInput| {
                     assert_eq!(input.candidate_index, 3);
                     assert_eq!(input.max_output_chars, Some(1700));
@@ -1107,6 +1098,7 @@ mod tests {
                     assert_eq!(input.generate_kwargs["max_tokens"], json!(1500));
                     std::future::ready(collect_output(input))
                 },
+            ),
             resolve_targeted_final_repair_char_limit_fn: |_target| Some(1700),
             build_generation_candidate_record_fn:
                 |input: ChapterCandidateTargetedFinalRepairRecordBuildInput| {
@@ -1125,10 +1117,40 @@ mod tests {
                         "quality_gate_plan": {"quality_gate": {"decision": "allow_save"}}
                     }))
                 },
-            should_keep_targeted_final_repair_candidate_fn: move |_seed, _repair| should_keep,
-            should_adopt_targeted_final_repair_candidate_fn: move |_seed, _repair| should_adopt,
-            should_prefer_targeted_final_repair_candidate_fn: move |_winner, _repair| should_prefer,
-            should_apply_followup_targeted_final_repair_fn: move |_repair| should_followup,
+            should_keep_targeted_final_repair_candidate_fn: Box::new(move |_seed, _repair| {
+                should_keep
+            }),
+            should_adopt_targeted_final_repair_candidate_fn: Box::new(move |_seed, _repair| {
+                should_adopt
+            }),
+            should_prefer_targeted_final_repair_candidate_fn: Box::new(move |_winner, _repair| {
+                should_prefer
+            }),
+            should_apply_followup_targeted_final_repair_fn: Box::new(move |_repair| {
+                should_followup
+            }),
         }
     }
+
+    type TestTargetedFinalRepairCollectOutput<'a> = Box<
+        dyn FnMut(
+                ChapterCandidateTargetedFinalRepairOutputCollectInput,
+            ) -> std::future::Ready<Result<ChapterCandidateOutput, String>>
+            + 'a,
+    >;
+    type TestTargetedFinalRepairBinaryDecision<'a> = Box<dyn FnMut(Value, Value) -> bool + 'a>;
+    type TestTargetedFinalRepairUnaryDecision<'a> = Box<dyn FnMut(Value) -> bool + 'a>;
+    type TestTargetedFinalRepairDependencies<'a, SuffixFn> =
+        ChapterCandidateTargetedFinalRepairDependencies<
+            SuffixFn,
+            fn(f64, Option<Value>) -> f64,
+            fn(i64, i64) -> i64,
+            TestTargetedFinalRepairCollectOutput<'a>,
+            fn(i64) -> Option<i64>,
+            fn(ChapterCandidateTargetedFinalRepairRecordBuildInput) -> Result<Value, String>,
+            TestTargetedFinalRepairBinaryDecision<'a>,
+            TestTargetedFinalRepairBinaryDecision<'a>,
+            TestTargetedFinalRepairBinaryDecision<'a>,
+            TestTargetedFinalRepairUnaryDecision<'a>,
+        >;
 }

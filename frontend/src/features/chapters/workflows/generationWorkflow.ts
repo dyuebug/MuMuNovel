@@ -1,6 +1,8 @@
 import { useCallback } from 'react';
 import { useStore } from '../../../store';
-import { startChapterGenerationWorkflow } from '../../../store/chapterGenerationWorkflow';
+import { syncProjectToStoreById } from '../../projects/storeSync';
+import { refreshSingleChapterGenerationData } from './generationDataRefresh';
+import { startDefaultChapterGenerationWorkflow } from './generationRuntimeAdapter';
 import type {
   CreativeMode,
   PlotStage,
@@ -11,9 +13,18 @@ import type {
 export function useChapterGenerationWorkflow({
   refreshChapters,
 }: {
-  refreshChapters: () => Promise<unknown>;
+  refreshChapters: (projectId?: string) => Promise<unknown>;
 }) {
   const currentProjectId = useStore((state) => state.currentProject?.id);
+  const refreshGenerationData = useCallback(async () => {
+    await refreshSingleChapterGenerationData(currentProjectId, {
+      refreshChapters,
+      refreshProject: (projectId) => syncProjectToStoreById(
+        projectId,
+        { preserveDifferentCurrentProject: true },
+      ),
+    });
+  }, [currentProjectId, refreshChapters]);
 
   const generateChapterContentStream = useCallback(async (
     chapterId: string,
@@ -35,10 +46,10 @@ export function useChapterGenerationWorkflow({
     onChunk?: (content: string) => void,
     onReasoningChunk?: (content: string) => void,
   ) => {
-    return startChapterGenerationWorkflow({
+    return startDefaultChapterGenerationWorkflow({
       chapterId,
       projectId: currentProjectId,
-      refreshChapters,
+      refreshGenerationData,
       onProgress,
       onChunk,
       onReasoningChunk,
@@ -57,7 +68,7 @@ export function useChapterGenerationWorkflow({
       storyRepairTargets,
       storyPreserveStrengths,
     });
-  }, [refreshChapters, currentProjectId]);
+  }, [currentProjectId, refreshGenerationData]);
 
   return {
     generateChapterContentStream,

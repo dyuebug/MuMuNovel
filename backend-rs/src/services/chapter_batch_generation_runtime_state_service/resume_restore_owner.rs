@@ -351,7 +351,7 @@ impl BatchGenerationPersistedRuntimeContext {
             .unwrap_or(BusinessCheckpointRead::Missing);
         let generation_contract_snapshot = workflow_runtime_state.as_ref().and_then(|state| {
             match read_generation_contract_runtime_snapshot(state) {
-                GenerationContractSnapshotRead::Valid(snapshot) => Some(snapshot),
+                GenerationContractSnapshotRead::Valid(snapshot) => Some(*snapshot),
                 GenerationContractSnapshotRead::Missing
                 | GenerationContractSnapshotRead::Legacy
                 | GenerationContractSnapshotRead::UnsupportedVersion(_)

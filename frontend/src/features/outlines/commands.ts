@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
-import { backgroundTaskApi, outlineApi } from '../../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../background-tasks/trackedClient';
+import { outlineApi } from '../../services/modules/outlines';
 import type { GenerateOutlineRequest, Outline, OutlineCreate, OutlineUpdate } from '../../types';
 import { useStore } from '../../store';
 import { useEntityCrudSync } from '../../store/entityCrudSyncHooks';

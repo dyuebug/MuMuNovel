@@ -8,7 +8,7 @@ use crate::{
             generate_chapter_analysis_candidate_for_autopilot, ChapterAnalysisCandidate,
             ChapterAnalysisGenerationError,
         },
-        chapter_analysis_runtime_service::persistence_owner::synchronize_chapter_analysis_derivatives,
+        chapter_analysis_runtime_service::analysis_payload_owner::rebuild_analysis_memory_vector_index,
         cooperative_cancellation_service::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
@@ -49,32 +49,46 @@ impl ChapterAnalysisAdapterError {
 pub(crate) enum ChapterAnalysisAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ChapterAnalysisStepContext<'a> {
+    db: &'a DatabaseConnection,
+    record: &'a TaskRecord,
+    step: &'a AutopilotStepPlan,
+}
+
+impl<'a> ChapterAnalysisStepContext<'a> {
+    pub(crate) const fn new(
+        db: &'a DatabaseConnection,
+        record: &'a TaskRecord,
+        step: &'a AutopilotStepPlan,
+    ) -> Self {
+        Self { db, record, step }
+    }
+}
+
 pub(crate) async fn execute_chapter_analysis_step(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterAnalysisStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     additional_guidance: Option<&str>,
     output_observer: &NovelAutopilotOutputObserver,
     cancellation_token: &CooperativeCancellationToken,
 ) -> Result<ChapterAnalysisAdapterOutcome, ChapterAnalysisAdapterError> {
     ensure_not_cancelled(cancellation_token)?;
-    let (Some(chapter_id), Some(chapter_number)) =
-        (step.chapter_id.as_deref(), step.chapter_number)
-    else {
+    let (Some(chapter_id), Some(chapter_number)) = (
+        context.step.chapter_id.as_deref(),
+        context.step.chapter_number,
+    ) else {
         return finish_failure(
-            db,
-            record,
+            context,
             claimed,
-            step,
             CHAPTER_ANALYSIS_FACTS_INVALID,
             Some(NovelAutopilotFailureDiagnostic::context_invalid(
                 "invalid_input",
@@ -84,22 +98,18 @@ pub(crate) async fn execute_chapter_analysis_step(
         )
         .await;
     };
-    let expected_chapter = ChapterBusinessSnapshot::load(db, &claimed.run.project_id, chapter_id)
-        .await
-        .map_err(ChapterAnalysisAdapterError::Repository)?;
-    if expected_chapter.chapter_number != i32::try_from(chapter_number).unwrap_or_default()
-        || expected_chapter
-            .content
-            .as_deref()
-            .is_none_or(|content| content.trim().is_empty())
+    let expected_chapter =
+        ChapterBusinessSnapshot::load(context.db, &claimed.run.project_id, chapter_id)
+            .await
+            .map_err(ChapterAnalysisAdapterError::Repository)?;
+    if !expected_chapter.matches_chapter_reference(chapter_id, chapter_number)
+        || !expected_chapter.has_non_empty_content()
         || claimed.step.chapter_id.as_deref() != Some(chapter_id)
         || claimed.step.chapter_number != Some(expected_chapter.chapter_number)
     {
         return finish_failure(
-            db,
-            record,
+            context,
             claimed,
-            step,
             CHAPTER_ANALYSIS_FACTS_INVALID,
             Some(NovelAutopilotFailureDiagnostic::context_invalid(
                 "invalid_input",
@@ -111,8 +121,8 @@ pub(crate) async fn execute_chapter_analysis_step(
     }
 
     let generated = match generate_chapter_analysis_candidate_for_autopilot(
-        db,
-        &record.user_id,
+        context.db,
+        &context.record.user_id,
         chapter_id,
         additional_guidance,
         Some(cancellation_token),
@@ -144,15 +154,13 @@ pub(crate) async fn execute_chapter_analysis_step(
                 run_id = %claimed.run.id,
                 step_id = %claimed.step.id,
                 attempt = claimed.step.attempt,
-                background_task_id = %record.task_id,
+                background_task_id = %context.record.task_id,
                 chapter_id,
                 "durable chapter analysis candidate generation failed"
             );
             return finish_failure(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 &reason_code,
                 Some(diagnostic),
                 if counts_as_provider_failure {
@@ -171,10 +179,8 @@ pub(crate) async fn execute_chapter_analysis_step(
         || generated.chapter_number != expected_chapter.chapter_number
     {
         return finish_failure(
-            db,
-            record,
+            context,
             claimed,
-            step,
             CHAPTER_ANALYSIS_FACTS_INVALID,
             Some(NovelAutopilotFailureDiagnostic::context_invalid(
                 "invalid_result",
@@ -184,24 +190,12 @@ pub(crate) async fn execute_chapter_analysis_step(
         )
         .await;
     }
-    commit_generated_analysis(
-        db,
-        record,
-        claimed,
-        step,
-        config,
-        expected_chapter,
-        generated,
-    )
-    .await
+    commit_generated_analysis(context, claimed, config, expected_chapter, generated).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_generated_analysis(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterAnalysisStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     expected_chapter: ChapterBusinessSnapshot,
     generated: ChapterAnalysisCandidate,
@@ -221,13 +215,13 @@ async fn commit_generated_analysis(
     let overall_score = generated.overall_score;
     let payload = generated.payload.clone();
     let committed = NovelAutopilotRepository::commit_chapter_analysis_step(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        &context.step.step_key,
+        Some(&context.record.task_id),
         &expected_chapter,
         NovelAutopilotChapterAnalysisCommit {
             payload: generated.payload,
@@ -240,20 +234,24 @@ async fn commit_generated_analysis(
     .map_err(ChapterAnalysisAdapterError::Repository)?;
 
     if let Ok(Some(chapter_model)) = chapter::Entity::find_by_id(&expected_chapter.chapter_id)
-        .one(db)
+        .one(context.db)
         .await
     {
-        if let Err(error) =
-            synchronize_chapter_analysis_derivatives(db, &record.user_id, &chapter_model, &payload)
-                .await
+        if let Err(error) = rebuild_analysis_memory_vector_index(
+            context.db,
+            &context.record.user_id,
+            &chapter_model,
+            &payload,
+        )
+        .await
         {
             tracing::warn!(
-                event = "novel_book_autopilot_chapter_analysis_derivative_sync_failed",
+                event = "novel_book_autopilot_chapter_analysis_vector_projection_failed",
                 run_id = %committed.run.id,
                 step_id = %committed.step.id,
                 chapter_id = %expected_chapter.chapter_id,
                 error = %error,
-                "chapter analysis core commit succeeded but derivative synchronization failed"
+                "chapter analysis database commit succeeded but vector projection refresh failed"
             );
         }
     }
@@ -289,16 +287,14 @@ async fn commit_generated_analysis(
     } else {
         Ok(ChapterAnalysisAdapterOutcome::StepCompleted {
             result,
-            run: committed.run,
+            run: Box::new(committed.run),
         })
     }
 }
 
 async fn finish_failure(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterAnalysisStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     error_code: &str,
     failure_diagnostic: Option<NovelAutopilotFailureDiagnostic>,
     failure_counter_kind: NovelAutopilotFailureCounterKind,
@@ -308,13 +304,13 @@ async fn finish_failure(
         .as_ref()
         .and_then(NovelAutopilotFailureDiagnostic::retry_after_seconds);
     let terminal = NovelAutopilotRepository::finish_chapter_analysis_failure(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        &context.step.step_key,
+        Some(&context.record.task_id),
         error_code,
         failure_counter_kind,
         retry_after_seconds,
@@ -348,7 +344,7 @@ async fn finish_failure(
     } else {
         Ok(ChapterAnalysisAdapterOutcome::StepCompleted {
             result,
-            run: terminal.run,
+            run: Box::new(terminal.run),
         })
     }
 }

@@ -8,7 +8,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::ai::types::{
     retry_after_seconds_from_headers, AIRequestError, AIResponse, AIStreamChunk, ChatMessage,
-    ToolCall, ToolCallFunction, ToolChoice, ToolDef,
+    CompletionRequestRef, OwnedCompletionRequest, ToolCall, ToolCallFunction, ToolChoice, ToolDef,
 };
 
 pub struct OpenAIClient {
@@ -354,27 +354,22 @@ impl OpenAIClient {
     }
 
     fn build_chat_completion_body(
-        messages: &[ChatMessage],
-        model: &str,
-        temperature: f64,
-        max_tokens: u32,
-        tools: Option<&[ToolDef]>,
-        tool_choice: Option<&ToolChoice>,
+        request: &CompletionRequestRef<'_>,
         stream: bool,
     ) -> Result<Value, String> {
         let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
+            "model": request.model,
+            "messages": request.messages,
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
         });
         if stream {
             body["stream"] = serde_json::json!(true);
         }
 
-        if let Some(t) = tools {
+        if let Some(t) = request.tools {
             body["tools"] = serde_json::to_value(t).map_err(|e| format!("{}", e))?;
-            match tool_choice {
+            match request.tool_choice {
                 Some(tool_choice) => {
                     if let Some(tool_choice) = Self::serialize_tool_choice(Some(tool_choice)) {
                         body["tool_choice"] = tool_choice;
@@ -544,6 +539,7 @@ impl OpenAIClient {
         included.iter().any(|needle| model.contains(needle))
     }
 
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub async fn chat_completion(
         &self,
         messages: &[ChatMessage],
@@ -555,39 +551,45 @@ impl OpenAIClient {
         prefer_normalized_v1_candidate: bool,
         transport_max_retries: Option<u32>,
     ) -> Result<AIResponse, String> {
-        if max_tokens > Self::NON_STREAM_MAX_TOKENS_LIMIT {
-            return self
-                .chat_completion_via_stream(
-                    messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools,
-                    tool_choice,
-                    prefer_normalized_v1_candidate,
-                    transport_max_retries,
-                )
-                .await;
-        }
+        self.chat_completion_request(
+            CompletionRequestRef {
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                system_prompt: None,
+                tools,
+                tool_choice,
+            },
+            prefer_normalized_v1_candidate,
+            transport_max_retries,
+        )
+        .await
+    }
 
-        let body = Self::build_chat_completion_body(
-            messages,
-            model,
-            temperature,
-            max_tokens,
-            tools,
-            tool_choice,
-            false,
-        )?;
+    pub(crate) async fn chat_completion_request(
+        &self,
+        request: CompletionRequestRef<'_>,
+        prefer_normalized_v1_candidate: bool,
+        transport_max_retries: Option<u32>,
+    ) -> Result<AIResponse, String> {
         let request_options = OpenAIRequestOptions {
             prefer_normalized_v1_candidate,
             transport_max_retries,
         };
+        if request.max_tokens > Self::NON_STREAM_MAX_TOKENS_LIMIT {
+            return self
+                .chat_completion_via_stream(&request, request_options)
+                .await;
+        }
+
+        let body = Self::build_chat_completion_body(&request, false)?;
         self.chat_completion_with_candidates(&body, request_options)
             .await
             .map_err(|error| error.message)
     }
 
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub async fn chat_completion_detailed(
         &self,
         messages: &[ChatMessage],
@@ -599,64 +601,51 @@ impl OpenAIClient {
         prefer_normalized_v1_candidate: bool,
         transport_max_retries: Option<u32>,
     ) -> Result<AIResponse, AIRequestError> {
-        if max_tokens > Self::NON_STREAM_MAX_TOKENS_LIMIT {
-            return self
-                .chat_completion_via_stream(
-                    messages,
-                    model,
-                    temperature,
-                    max_tokens,
-                    tools,
-                    tool_choice,
-                    prefer_normalized_v1_candidate,
-                    transport_max_retries,
-                )
-                .await
-                .map_err(AIRequestError::new);
-        }
-
-        let body = Self::build_chat_completion_body(
-            messages,
-            model,
-            temperature,
-            max_tokens,
-            tools,
-            tool_choice,
-            false,
+        self.chat_completion_request_detailed(
+            CompletionRequestRef {
+                messages,
+                model,
+                temperature,
+                max_tokens,
+                system_prompt: None,
+                tools,
+                tool_choice,
+            },
+            prefer_normalized_v1_candidate,
+            transport_max_retries,
         )
-        .map_err(AIRequestError::new)?;
+        .await
+    }
+
+    pub(crate) async fn chat_completion_request_detailed(
+        &self,
+        request: CompletionRequestRef<'_>,
+        prefer_normalized_v1_candidate: bool,
+        transport_max_retries: Option<u32>,
+    ) -> Result<AIResponse, AIRequestError> {
         let request_options = OpenAIRequestOptions {
             prefer_normalized_v1_candidate,
             transport_max_retries,
         };
+        if request.max_tokens > Self::NON_STREAM_MAX_TOKENS_LIMIT {
+            return self
+                .chat_completion_via_stream(&request, request_options)
+                .await
+                .map_err(AIRequestError::new);
+        }
+
+        let body =
+            Self::build_chat_completion_body(&request, false).map_err(AIRequestError::new)?;
         self.chat_completion_with_candidates(&body, request_options)
             .await
     }
 
     async fn chat_completion_via_stream(
         &self,
-        messages: &[ChatMessage],
-        model: &str,
-        temperature: f64,
-        max_tokens: u32,
-        tools: Option<&[ToolDef]>,
-        tool_choice: Option<&ToolChoice>,
-        prefer_normalized_v1_candidate: bool,
-        transport_max_retries: Option<u32>,
+        request: &CompletionRequestRef<'_>,
+        request_options: OpenAIRequestOptions,
     ) -> Result<AIResponse, String> {
-        let body = Self::build_chat_completion_body(
-            messages,
-            model,
-            temperature,
-            max_tokens,
-            tools,
-            tool_choice,
-            true,
-        )?;
-        let request_options = OpenAIRequestOptions {
-            prefer_normalized_v1_candidate,
-            transport_max_retries,
-        };
+        let body = Self::build_chat_completion_body(request, true)?;
         self.chat_completion_with_candidates(&body, request_options)
             .await
             .map_err(|error| error.message)
@@ -1013,6 +1002,7 @@ impl OpenAIClient {
         ))
     }
 
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn chat_completion_stream(
         &self,
         messages: Vec<ChatMessage>,
@@ -1022,25 +1012,28 @@ impl OpenAIClient {
         tools: Option<Vec<ToolDef>>,
         tool_choice: Option<ToolChoice>,
     ) -> ReceiverStream<Result<AIStreamChunk, AIRequestError>> {
+        self.chat_completion_stream_request(OwnedCompletionRequest {
+            messages,
+            model,
+            temperature,
+            max_tokens,
+            system_prompt: None,
+            tools,
+            tool_choice,
+        })
+    }
+
+    pub(crate) fn chat_completion_stream_request(
+        &self,
+        request: OwnedCompletionRequest,
+    ) -> ReceiverStream<Result<AIStreamChunk, AIRequestError>> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AIStreamChunk, AIRequestError>>(32);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
 
         tokio::spawn(async move {
-            let result = Self::stream_inner(
-                client,
-                api_key,
-                base_url,
-                messages,
-                model,
-                temperature,
-                max_tokens,
-                tools,
-                tool_choice,
-                tx.clone(),
-            )
-            .await;
+            let result = Self::stream_inner(client, api_key, base_url, request, tx.clone()).await;
             if let Err(e) = result {
                 let _ = tx.send(Err(e)).await;
             }
@@ -1053,38 +1046,12 @@ impl OpenAIClient {
         client: Client,
         api_key: String,
         base_url: String,
-        messages: Vec<ChatMessage>,
-        model: String,
-        temperature: f64,
-        max_tokens: u32,
-        tools: Option<Vec<ToolDef>>,
-        tool_choice: Option<ToolChoice>,
+        request: OwnedCompletionRequest,
         tx: tokio::sync::mpsc::Sender<Result<AIStreamChunk, AIRequestError>>,
     ) -> Result<(), AIRequestError> {
         let url = format!("{}/chat/completions", base_url);
-
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": true,
-        });
-
-        if let Some(ref t) = tools {
-            body["tools"] =
-                serde_json::to_value(t).map_err(|error| AIRequestError::new(error.to_string()))?;
-            match tool_choice.as_ref() {
-                Some(tool_choice) => {
-                    if let Some(tool_choice) = Self::serialize_tool_choice(Some(tool_choice)) {
-                        body["tool_choice"] = tool_choice;
-                    }
-                }
-                None => {
-                    body["tool_choice"] = serde_json::json!("auto");
-                }
-            }
-        }
+        let body = Self::build_chat_completion_body(&request.as_ref(), true)
+            .map_err(AIRequestError::new)?;
 
         let resp = client
             .post(&url)
@@ -1446,7 +1413,9 @@ mod tests {
     use serde_json::json;
 
     use super::OpenAIClient;
-    use crate::ai::types::{ToolChoice, ToolChoiceFunction};
+    use crate::ai::types::{
+        ChatMessage, CompletionRequestRef, ToolChoice, ToolChoiceFunction, ToolDef, ToolFunction,
+    };
 
     #[test]
     fn parses_explicit_reasoning_from_chat_completion_response() {
@@ -1521,6 +1490,54 @@ mod tests {
                 }
             }))
         );
+    }
+
+    #[test]
+    fn sync_and_stream_bodies_share_one_request_contract() {
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hello".to_string(),
+        }];
+        let tools = vec![ToolDef {
+            tool_type: "function".to_string(),
+            function: ToolFunction {
+                name: "get_weather".to_string(),
+                description: "Get weather".to_string(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let tool_choice = ToolChoice::Required;
+        let request = CompletionRequestRef {
+            messages: &messages,
+            model: "gpt-test",
+            temperature: 0.7,
+            max_tokens: 1024,
+            system_prompt: Some("provider-specific ignored value"),
+            tools: Some(&tools),
+            tool_choice: Some(&tool_choice),
+        };
+
+        let sync =
+            OpenAIClient::build_chat_completion_body(&request, false).expect("build sync body");
+        let mut stream =
+            OpenAIClient::build_chat_completion_body(&request, true).expect("build stream body");
+
+        assert_eq!(stream["stream"], true);
+        stream
+            .as_object_mut()
+            .expect("stream body")
+            .remove("stream");
+        assert_eq!(stream, sync);
+        assert_eq!(sync["tool_choice"], "required");
+        assert!(sync.get("system").is_none());
+
+        let without_tools = CompletionRequestRef {
+            tools: None,
+            ..request
+        };
+        let body = OpenAIClient::build_chat_completion_body(&without_tools, false)
+            .expect("build body without tools");
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]

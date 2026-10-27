@@ -12,6 +12,7 @@ import {
   getTaskDestination,
   terminalStatuses,
 } from '../../../components/backgroundTaskPresentation';
+import { requestCompletedTaskReplay } from '../taskReplay';
 
 export const useTaskNotifications = (params: {
   knownProjectIds: Set<string>;
@@ -34,7 +35,7 @@ export const useTaskNotifications = (params: {
     useShallow(
       useCallback(
         (state) => selectVisibleBackgroundTaskStatusSignatures(state.tasks, knownProjectIds),
-        [knownProjectIds, statusPriority],
+        [knownProjectIds],
       ),
     ),
   );
@@ -76,6 +77,7 @@ export const useTaskNotifications = (params: {
               size: 'small',
               onClick: () => {
                 notification.destroy(notificationKey);
+                requestCompletedTaskReplay(task);
                 onNavigate(targetRoute);
               },
             },

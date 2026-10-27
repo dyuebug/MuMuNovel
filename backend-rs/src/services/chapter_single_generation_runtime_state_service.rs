@@ -63,7 +63,7 @@ pub(crate) fn build_single_generation_runtime_state_owner_contract() -> Value {
             ],
             "runtime_generation_entrypoints": [
                 "SingleGenerationRuntimeLaunchInput::execute_generation_with_gateway_config",
-                "generate_and_persist_chapter_content_with_candidate_route_gateway"
+                "generate_and_persist_single_chapter_content_with_candidate_route_gateway"
             ],
             "checkpoint_entrypoints": [
                 "build_single_generation_runtime_checkpoint_for_stage",

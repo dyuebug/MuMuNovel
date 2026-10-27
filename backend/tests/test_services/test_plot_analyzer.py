@@ -9,7 +9,6 @@ from tests.test_support.ai_gateway.ai_service import clean_json_response
 from tests.test_support import plot_analyzer_test_support
 from tests.test_support.plot_analyzer_test_support import PlotAnalyzer
 
-pytestmark = pytest.mark.asyncio
 
 
 class FakeAIService:

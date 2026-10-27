@@ -11,9 +11,11 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::career_service::CareerService;
-use super::chapter_service::ChapterService;
-use super::character_service::CharacterService;
+use super::career_service::{CareerService, CreateCareerInput};
+use super::chapter_service::{ChapterCreateAttributes, ChapterService};
+use super::character_service::{
+    CharacterCreateAttributes, CharacterFullCreateAttributes, CharacterService,
+};
 use super::novel_workflow_service::{resolve_internal_writing_transition, NovelWorkflowError};
 use super::outline_service::OutlineService;
 use super::project_service::{CreateProjectParams, ProjectService};
@@ -33,6 +35,36 @@ pub struct BookImportProjectSuggestion {
 pub struct BookImportChapterImportSummary {
     pub chapter_count: usize,
     pub total_words: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct BookImportApplyInput {
+    task_id: String,
+    user_id: String,
+    project_suggestion: Value,
+    chapters: Vec<Value>,
+    outlines: Vec<Value>,
+    import_mode: String,
+}
+
+impl BookImportApplyInput {
+    pub(crate) fn new(
+        task_id: String,
+        user_id: String,
+        project_suggestion: Value,
+        chapters: Vec<Value>,
+        outlines: Vec<Value>,
+        import_mode: String,
+    ) -> Self {
+        Self {
+            task_id,
+            user_id,
+            project_suggestion,
+            chapters,
+            outlines,
+            import_mode,
+        }
+    }
 }
 
 pub fn read_book_import_project_suggestion(
@@ -145,14 +177,16 @@ pub async fn import_book_import_chapters(
             db,
             project_id,
             user_id,
-            title,
-            (i + 1) as i32,
-            Some(content),
-            None,
-            None,
-            None,
-            None,
-            None,
+            ChapterCreateAttributes {
+                title,
+                chapter_number: (i + 1) as i32,
+                content: Some(content),
+                summary: None,
+                status: None,
+                outline_id: None,
+                sub_index: None,
+                expansion_plan: None,
+            },
         )
         .await;
     }
@@ -232,6 +266,16 @@ pub struct BookImportAiExecutionContext<'a> {
     pub description: &'a str,
     pub theme: Option<&'a str>,
     pub genre: Option<&'a str>,
+}
+
+impl BookImportProjectSuggestion {
+    fn ai_execution_context(&self) -> BookImportAiExecutionContext<'_> {
+        BookImportAiExecutionContext {
+            description: &self.description,
+            theme: self.theme.as_deref(),
+            genre: self.genre.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,23 +489,29 @@ async fn persist_career_system(
                 .unwrap_or("未命名主职业");
             if CareerService::create_full(
                 db,
-                &project.id,
-                name,
-                "main",
-                main.get("description").and_then(|value| value.as_str()),
-                main.get("category").and_then(|value| value.as_str()),
-                main.get("stages")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(""),
-                main.get("max_stage")
-                    .and_then(|value| value.as_i64())
-                    .unwrap_or(1) as i32,
-                main.get("requirements").and_then(|value| value.as_str()),
-                main.get("special_abilities")
-                    .and_then(|value| value.as_str()),
-                main.get("worldview_rules").and_then(|value| value.as_str()),
-                main.get("attribute_bonuses")
-                    .and_then(|value| value.as_str()),
+                CreateCareerInput {
+                    project_id: &project.id,
+                    name,
+                    career_type: "main",
+                    description: main.get("description").and_then(|value| value.as_str()),
+                    category: main.get("category").and_then(|value| value.as_str()),
+                    stages: main
+                        .get("stages")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or(""),
+                    max_stage: main
+                        .get("max_stage")
+                        .and_then(|value| value.as_i64())
+                        .unwrap_or(1) as i32,
+                    requirements: main.get("requirements").and_then(|value| value.as_str()),
+                    special_abilities: main
+                        .get("special_abilities")
+                        .and_then(|value| value.as_str()),
+                    worldview_rules: main.get("worldview_rules").and_then(|value| value.as_str()),
+                    attribute_bonuses: main
+                        .get("attribute_bonuses")
+                        .and_then(|value| value.as_str()),
+                },
             )
             .await
             .is_ok()
@@ -479,23 +529,29 @@ async fn persist_career_system(
                 .unwrap_or("未命名副职业");
             if CareerService::create_full(
                 db,
-                &project.id,
-                name,
-                "sub",
-                sub.get("description").and_then(|value| value.as_str()),
-                sub.get("category").and_then(|value| value.as_str()),
-                sub.get("stages")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(""),
-                sub.get("max_stage")
-                    .and_then(|value| value.as_i64())
-                    .unwrap_or(1) as i32,
-                sub.get("requirements").and_then(|value| value.as_str()),
-                sub.get("special_abilities")
-                    .and_then(|value| value.as_str()),
-                sub.get("worldview_rules").and_then(|value| value.as_str()),
-                sub.get("attribute_bonuses")
-                    .and_then(|value| value.as_str()),
+                CreateCareerInput {
+                    project_id: &project.id,
+                    name,
+                    career_type: "sub",
+                    description: sub.get("description").and_then(|value| value.as_str()),
+                    category: sub.get("category").and_then(|value| value.as_str()),
+                    stages: sub
+                        .get("stages")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or(""),
+                    max_stage: sub
+                        .get("max_stage")
+                        .and_then(|value| value.as_i64())
+                        .unwrap_or(1) as i32,
+                    requirements: sub.get("requirements").and_then(|value| value.as_str()),
+                    special_abilities: sub
+                        .get("special_abilities")
+                        .and_then(|value| value.as_str()),
+                    worldview_rules: sub.get("worldview_rules").and_then(|value| value.as_str()),
+                    attribute_bonuses: sub
+                        .get("attribute_bonuses")
+                        .and_then(|value| value.as_str()),
+                },
             )
             .await
             .is_ok()
@@ -535,29 +591,33 @@ async fn persist_characters(
         if CharacterService::create_full(
             db,
             &project.id,
-            name,
-            character
-                .get("is_organization")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false),
-            character.get("role_type").and_then(|value| value.as_str()),
-            character
-                .get("personality")
-                .and_then(|value| value.as_str()),
-            character.get("background").and_then(|value| value.as_str()),
-            character.get("appearance").and_then(|value| value.as_str()),
-            age_str.as_deref(),
-            character.get("gender").and_then(|value| value.as_str()),
-            character.get("traits").and_then(|value| value.as_str()),
-            character
-                .get("organization_type")
-                .and_then(|value| value.as_str()),
-            character
-                .get("organization_purpose")
-                .and_then(|value| value.as_str()),
-            character
-                .get("relationships_text")
-                .and_then(|value| value.as_str()),
+            CharacterFullCreateAttributes {
+                core: CharacterCreateAttributes {
+                    name,
+                    is_organization: character
+                        .get("is_organization")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    role_type: character.get("role_type").and_then(|value| value.as_str()),
+                    personality: character
+                        .get("personality")
+                        .and_then(|value| value.as_str()),
+                    background: character.get("background").and_then(|value| value.as_str()),
+                    appearance: character.get("appearance").and_then(|value| value.as_str()),
+                    age: age_str.as_deref(),
+                    gender: character.get("gender").and_then(|value| value.as_str()),
+                },
+                traits: character.get("traits").and_then(|value| value.as_str()),
+                organization_type: character
+                    .get("organization_type")
+                    .and_then(|value| value.as_str()),
+                organization_purpose: character
+                    .get("organization_purpose")
+                    .and_then(|value| value.as_str()),
+                relationships: character
+                    .get("relationships_text")
+                    .and_then(|value| value.as_str()),
+            },
         )
         .await
         .is_ok()
@@ -1186,7 +1246,7 @@ impl BookImportService {
             }
         }
 
-        if chapters_data.len() as usize > selected_total {
+        if chapters_data.len() > selected_total {
             warnings.push(json!({
                 "code": "trimmed_to_last_ten_chapters",
                 "message": format!(
@@ -1202,10 +1262,9 @@ impl BookImportService {
         let sampled_chapters: Vec<&Value> = chapters.iter().take(3).collect();
         let sampled_text: String = sampled_chapters
             .iter()
-            .filter_map(|c| {
+            .map(|c| {
                 let content = c["content"].as_str().unwrap_or("");
-                let snippet: String = content.chars().take(2000).collect();
-                Some(snippet)
+                content.chars().take(2000).collect::<String>()
             })
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -1327,58 +1386,41 @@ impl BookImportService {
         project: &crate::models::project::Model,
         ai_service: &crate::ai::service::AIService,
         step: BookImportAiStepKind,
-        description: &str,
-        theme: Option<&str>,
-        genre: Option<&str>,
+        context: BookImportAiExecutionContext<'_>,
     ) -> Result<Option<Value>, String> {
-        execute_book_import_ai_step(
-            db,
-            project,
-            ai_service,
-            step,
-            BookImportAiExecutionContext {
-                description,
-                theme,
-                genre,
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            BookImportAiStepExecutionError::PromptFormat(detail)
-            | BookImportAiStepExecutionError::Ai(detail) => detail,
-        })
+        execute_book_import_ai_step(db, project, ai_service, step, context)
+            .await
+            .map_err(|error| match error {
+                BookImportAiStepExecutionError::PromptFormat(detail)
+                | BookImportAiStepExecutionError::Ai(detail) => detail,
+            })
     }
 
     pub async fn apply_import(
         &self,
         db: &sea_orm::DatabaseConnection,
-        task_id: &str,
-        user_id: &str,
-        project_suggestion: &Value,
-        chapters: &[Value],
-        outlines: &[Value],
-        import_mode: &str,
+        input: BookImportApplyInput,
     ) -> Result<Value, String> {
-        let task = self.get_task(task_id, user_id).await?;
+        let task = self.get_task(&input.task_id, &input.user_id).await?;
         if task.status != "completed" {
             return Err("任务尚未完成解析，无法导入".to_string());
         }
 
-        let suggestion = read_book_import_project_suggestion(project_suggestion);
-        let project = create_book_import_project(db, user_id, import_mode, &suggestion).await?;
-        self.set_imported_project_id(task_id, &project.id).await;
-        import_book_import_outlines(db, &project.id, user_id, outlines).await;
+        let suggestion = read_book_import_project_suggestion(&input.project_suggestion);
+        let project =
+            create_book_import_project(db, &input.user_id, &input.import_mode, &suggestion).await?;
+        self.set_imported_project_id(&input.task_id, &project.id)
+            .await;
+        import_book_import_outlines(db, &project.id, &input.user_id, &input.outlines).await;
         let _chapter_summary =
-            import_book_import_chapters(db, &project.id, user_id, chapters).await;
+            import_book_import_chapters(db, &project.id, &input.user_id, &input.chapters).await;
 
         // --- Step 4-6: AI Wizard generation ---
         let ai_result = Self::run_wizard_generation(
             db,
-            user_id,
+            &input.user_id,
             &project,
-            &suggestion.description,
-            suggestion.theme.as_deref(),
-            suggestion.genre.as_deref(),
+            suggestion.ai_execution_context(),
             None,
             None,
         )
@@ -1387,7 +1429,7 @@ impl BookImportService {
         // --- Update task ---
         {
             let mut tasks = self.tasks.lock().await;
-            if let Some(t) = tasks.get_mut(task_id) {
+            if let Some(t) = tasks.get_mut(&input.task_id) {
                 t.status = "imported".to_string();
                 t.progress = 100;
                 t.message = Some("导入完成".to_string());
@@ -1410,19 +1452,14 @@ impl BookImportService {
     pub async fn apply_import_stream(
         &self,
         db: &sea_orm::DatabaseConnection,
-        task_id: &str,
-        user_id: &str,
-        project_suggestion: &Value,
-        chapters: &[Value],
-        outlines: &[Value],
-        import_mode: &str,
+        input: BookImportApplyInput,
         channel: &crate::utils::sse::SseChannel,
     ) {
         use crate::ai::service::AIService;
         use crate::services::prompt_template_service::PromptTemplateService;
         use crate::services::settings_service::SettingsService;
 
-        let task = match self.get_task(task_id, user_id).await {
+        let task = match self.get_task(&input.task_id, &input.user_id).await {
             Ok(t) => t,
             Err(e) => {
                 channel.error(&e, 400).await;
@@ -1436,7 +1473,7 @@ impl BookImportService {
             return;
         }
 
-        if import_mode != "append" && import_mode != "overwrite" {
+        if input.import_mode != "append" && input.import_mode != "overwrite" {
             channel
                 .error("import_mode 仅支持 append 或 overwrite", 400)
                 .await;
@@ -1444,27 +1481,30 @@ impl BookImportService {
             return;
         }
 
-        let suggestion = read_book_import_project_suggestion(project_suggestion);
+        let suggestion = read_book_import_project_suggestion(&input.project_suggestion);
         channel
             .progress("开始导入拆书数据...", 0, "processing")
             .await;
 
         // --- Step 1: Create project (0-5%) ---
         channel.progress("正在创建项目...", 2, "processing").await;
-        let project = match create_book_import_project(db, user_id, import_mode, &suggestion).await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                channel.error(&e, 500).await;
-                channel.done().await;
-                return;
-            }
-        };
-        self.set_imported_project_id(task_id, &project.id).await;
+        let project =
+            match create_book_import_project(db, &input.user_id, &input.import_mode, &suggestion)
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    channel.error(&e, 500).await;
+                    channel.done().await;
+                    return;
+                }
+            };
+        self.set_imported_project_id(&input.task_id, &project.id)
+            .await;
         channel.progress("项目创建完成", 5, "processing").await;
 
         // --- Step 2: Import outlines (5-10%) ---
-        let outline_count = outlines.len();
+        let outline_count = input.outlines.len();
         channel
             .progress(
                 &format!("正在导入 {} 个大纲...", outline_count),
@@ -1472,7 +1512,7 @@ impl BookImportService {
                 "processing",
             )
             .await;
-        import_book_import_outlines(db, &project.id, user_id, outlines).await;
+        import_book_import_outlines(db, &project.id, &input.user_id, &input.outlines).await;
         channel
             .progress(
                 &format!("已导入 {} 个大纲", outline_count),
@@ -1482,7 +1522,7 @@ impl BookImportService {
             .await;
 
         // --- Step 3: Import chapters (10-20%) ---
-        let chapter_count = chapters.len();
+        let chapter_count = input.chapters.len();
         channel
             .progress(
                 &format!("正在导入 {} 个章节...", chapter_count),
@@ -1490,7 +1530,8 @@ impl BookImportService {
                 "processing",
             )
             .await;
-        let chapter_summary = import_book_import_chapters(db, &project.id, user_id, chapters).await;
+        let chapter_summary =
+            import_book_import_chapters(db, &project.id, &input.user_id, &input.chapters).await;
         let total_words = chapter_summary.total_words;
         channel
             .progress(
@@ -1501,16 +1542,17 @@ impl BookImportService {
             .await;
 
         // --- Build AI config ---
-        let ai_config = match SettingsService::build_ai_config(db, user_id, None, None, None).await
-        {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                channel.error(&format!("AI配置加载失败: {}", e), 500).await;
-                channel.done().await;
-                return;
-            }
-        };
+        let ai_config =
+            match SettingsService::build_ai_config(db, &input.user_id, None, None, None).await {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    channel.error(&format!("AI配置加载失败: {}", e), 500).await;
+                    channel.done().await;
+                    return;
+                }
+            };
         let ai_service = AIService::new(ai_config);
+        let ai_context = suggestion.ai_execution_context();
         let mut failed_steps: Vec<Value> = Vec::new();
 
         // --- Step 4: World building (20-40%) ---
@@ -1532,9 +1574,7 @@ impl BookImportService {
                 &project,
                 &ai_service,
                 BookImportAiStepKind::WorldBuilding,
-                &suggestion.description,
-                suggestion.theme.as_deref(),
-                suggestion.genre.as_deref(),
+                ai_context,
             )
             .await
             {
@@ -1592,9 +1632,7 @@ impl BookImportService {
                 &project,
                 &ai_service,
                 BookImportAiStepKind::CareerSystem,
-                &suggestion.description,
-                suggestion.theme.as_deref(),
-                suggestion.genre.as_deref(),
+                ai_context,
             )
             .await
             {
@@ -1657,9 +1695,7 @@ impl BookImportService {
                 &project,
                 &ai_service,
                 BookImportAiStepKind::Characters,
-                &suggestion.description,
-                suggestion.theme.as_deref(),
-                suggestion.genre.as_deref(),
+                ai_context,
             )
             .await
             {
@@ -1723,7 +1759,7 @@ impl BookImportService {
         // Update task + store failed_steps for retry
         {
             let mut tasks = self.tasks.lock().await;
-            if let Some(t) = tasks.get_mut(task_id) {
+            if let Some(t) = tasks.get_mut(&input.task_id) {
                 t.status = "imported".to_string();
                 t.progress = 100;
                 t.message = Some("导入完成".to_string());
@@ -1893,9 +1929,11 @@ impl BookImportService {
                             &project,
                             &ai_service,
                             step_kind,
-                            project.description.as_deref().unwrap_or_default(),
-                            project.theme.as_deref(),
-                            project.genre.as_deref(),
+                            BookImportAiExecutionContext {
+                                description: project.description.as_deref().unwrap_or_default(),
+                                theme: project.theme.as_deref(),
+                                genre: project.genre.as_deref(),
+                            },
                         )
                         .await
                         .map(|value| value.unwrap_or(Value::Null))
@@ -1984,9 +2022,7 @@ impl BookImportService {
         db: &sea_orm::DatabaseConnection,
         user_id: &str,
         project: &crate::models::project::Model,
-        description: &str,
-        theme: Option<&str>,
-        genre: Option<&str>,
+        context: BookImportAiExecutionContext<'_>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> Option<Value> {
@@ -2015,9 +2051,7 @@ impl BookImportService {
                 project,
                 &ai_service,
                 step,
-                description,
-                theme,
-                genre,
+                context,
             )
             .await
             {
@@ -2215,7 +2249,8 @@ mod tests {
     use super::{
         build_book_import_career_system_prompt_params, build_book_import_characters_prompt_params,
         build_book_import_world_building_prompt_params, commit_book_import_project_workflow,
-        BookImportAiExecutionContext, BookImportAiStepKind, TxtParserService,
+        BookImportAiExecutionContext, BookImportAiStepKind, BookImportProjectSuggestion,
+        TxtParserService,
     };
 
     fn sample_project() -> project::Model {
@@ -2348,6 +2383,24 @@ mod tests {
             params.get("description").map(String::as_str),
             Some("外部简介")
         );
+    }
+
+    #[test]
+    fn should_build_ai_execution_context_from_project_suggestion() {
+        let suggestion = BookImportProjectSuggestion {
+            title: "测试导入".to_string(),
+            description: "外部简介".to_string(),
+            theme: Some("复仇".to_string()),
+            genre: Some("悬疑".to_string()),
+            narrative_perspective: Some("第一人称".to_string()),
+            target_words: 120_000,
+        };
+
+        let context = suggestion.ai_execution_context();
+
+        assert_eq!(context.description, "外部简介");
+        assert_eq!(context.theme, Some("复仇"));
+        assert_eq!(context.genre, Some("悬疑"));
     }
 
     #[test]

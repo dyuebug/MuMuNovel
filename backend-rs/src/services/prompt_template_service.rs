@@ -102,7 +102,7 @@ impl PromptTemplateService {
                 "template_name": template_name,
                 "category": category,
                 "has_custom_template": user_template.is_some(),
-                "is_active": user_template.map_or(true, |u| u.is_active),
+                "is_active": user_template.is_none_or(|u| u.is_active),
                 "sync_status": "system_template_missing",
                 "is_diff_from_system": false,
                 "is_legacy_default": false,

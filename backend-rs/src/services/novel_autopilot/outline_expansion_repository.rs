@@ -47,20 +47,17 @@ impl NovelAutopilotRepository {
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
         validate_commit(&commit)?;
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = find_owned_run(db, &step.run_id, user_id).await?;
-        validate_execution_fence(
-            &run,
-            &step,
+        let (run, _step) = NovelAutopilotRepository::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
             expected_run_version,
             expected_run_epoch,
             expected_step_key,
             expected_background_task_id,
-        )?;
+            NovelAutopilotStepType::OutlineExpand,
+        )
+        .await?;
 
         let txn = db.begin().await.map_err(database_error)?;
         let current_project = project::Entity::find_by_id(&run.project_id)
@@ -248,46 +245,6 @@ fn validate_commit(
     Ok(())
 }
 
-fn validate_execution_fence(
-    run: &novel_autopilot_run::Model,
-    step: &novel_autopilot_step_run::Model,
-    expected_run_version: i64,
-    expected_run_epoch: i64,
-    expected_step_key: &str,
-    expected_background_task_id: Option<&str>,
-) -> Result<(), NovelAutopilotRepositoryError> {
-    if run.version != expected_run_version {
-        return Err(NovelAutopilotRepositoryError::StaleVersion);
-    }
-    if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-        return Err(NovelAutopilotRepositoryError::StaleEpoch);
-    }
-    if run.status != NovelAutopilotRunStatus::Running.as_str()
-        || step.status != NovelAutopilotStepStatus::Running.as_str()
-        || run.current_step.as_deref() != Some(expected_step_key)
-        || step.step_key != expected_step_key
-        || step.step_type != NovelAutopilotStepType::OutlineExpand.as_str()
-        || run.active_background_task_id.as_deref() != expected_background_task_id
-        || step.background_task_id.as_deref() != expected_background_task_id
-    {
-        return Err(NovelAutopilotRepositoryError::InvalidTransition);
-    }
-    Ok(())
-}
-
-async fn find_owned_run(
-    db: &DatabaseConnection,
-    run_id: &str,
-    user_id: &str,
-) -> Result<novel_autopilot_run::Model, NovelAutopilotRepositoryError> {
-    novel_autopilot_run::Entity::find_by_id(run_id)
-        .filter(novel_autopilot_run::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .map_err(database_error)?
-        .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)
-}
-
 async fn reload_claimed(
     db: &DatabaseConnection,
     step_id: &str,
@@ -295,7 +252,7 @@ async fn reload_claimed(
     user_id: &str,
 ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
     Ok(ClaimedNovelAutopilotStep {
-        run: find_owned_run(db, run_id, user_id).await?,
+        run: NovelAutopilotRepository::find_owned(db, run_id, user_id).await?,
         step: novel_autopilot_step_run::Entity::find_by_id(step_id)
             .one(db)
             .await

@@ -1,10 +1,8 @@
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, Set,
 };
 use serde_json::{json, Value};
-use tracing::warn;
 use uuid::Uuid;
 
 use crate::models::{
@@ -177,71 +175,66 @@ fn serialize_sub_careers_json(items: &[Value]) -> Option<String> {
     }
 }
 
-pub(crate) async fn sync_analysis_character_states_after_persist(
-    db: &DatabaseConnection,
+pub(crate) async fn sync_analysis_character_states_after_persist<C>(
+    db: &C,
     chapter_model: &chapter::Model,
     payload: &Value,
-) {
+) -> Result<Value, String>
+where
+    C: ConnectionTrait,
+{
     let Some(character_states) = payload.get("character_states").and_then(Value::as_array) else {
-        return;
+        return Ok(json!({"state_updated_count": 0, "status_updated_count": 0}));
     };
     if character_states.is_empty() {
-        return;
+        return Ok(json!({"state_updated_count": 0, "status_updated_count": 0}));
     }
 
-    if let Err(error) = sync_character_states_from_analysis(
+    sync_character_states_from_analysis(
         db,
         &chapter_model.project_id,
         chapter_model.chapter_number,
         character_states,
     )
     .await
-    {
-        warn!(
-            chapter_id = %chapter_model.id,
-            project_id = %chapter_model.project_id,
-            error = %error,
-            "chapter analysis character state sync failed after plot analysis persist"
-        );
-    }
+    .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn sync_analysis_organization_states_after_persist(
-    db: &DatabaseConnection,
+pub(crate) async fn sync_analysis_organization_states_after_persist<C>(
+    db: &C,
     chapter_model: &chapter::Model,
     payload: &Value,
-) {
+) -> Result<Value, String>
+where
+    C: ConnectionTrait,
+{
     let Some(organization_states) = payload.get("organization_states").and_then(Value::as_array)
     else {
-        return;
+        return Ok(json!({"updated_count": 0}));
     };
     if organization_states.is_empty() {
-        return;
+        return Ok(json!({"updated_count": 0}));
     }
 
-    if let Err(error) = sync_organization_states_from_analysis(
+    sync_organization_states_from_analysis(
         db,
         &chapter_model.project_id,
         chapter_model.chapter_number,
         organization_states,
     )
     .await
-    {
-        warn!(
-            chapter_id = %chapter_model.id,
-            project_id = %chapter_model.project_id,
-            error = %error,
-            "chapter analysis organization state sync failed after plot analysis persist"
-        );
-    }
+    .map_err(|error| error.to_string())
 }
 
-pub async fn sync_character_states_from_analysis(
-    db: &DatabaseConnection,
+pub async fn sync_character_states_from_analysis<C>(
+    db: &C,
     project_id: &str,
     chapter_number: i32,
     character_states: &[Value],
-) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>
+where
+    C: ConnectionTrait,
+{
     if character_states.is_empty() {
         return Ok(json!({
             "state_updated_count": 0,
@@ -1012,12 +1005,15 @@ pub async fn sync_character_states_from_analysis(
     }))
 }
 
-pub async fn sync_organization_states_from_analysis(
-    db: &DatabaseConnection,
+pub async fn sync_organization_states_from_analysis<C>(
+    db: &C,
     project_id: &str,
     chapter_number: i32,
     organization_states: &[Value],
-) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>>
+where
+    C: ConnectionTrait,
+{
     if organization_states.is_empty() {
         return Ok(json!({
             "updated_count": 0,

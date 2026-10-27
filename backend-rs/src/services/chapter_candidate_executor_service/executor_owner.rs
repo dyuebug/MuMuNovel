@@ -56,50 +56,53 @@ pub(crate) type ChapterCandidateWordBudgetStageFuture<'request> =
 pub(crate) type ChapterCandidateTargetedRepairStageFuture<'request> =
     Pin<Box<dyn Future<Output = ChapterCandidateTargetedFinalRepairResult> + Send + 'request>>;
 
+type ChapterCandidateGenerationStageFn<'deps> =
+    dyn for<'request> FnMut(
+            &'request mut ChapterCandidateGenerationRequest,
+        ) -> ChapterCandidateGenerationStageFuture<'request>
+        + Send
+        + 'deps;
+type ChapterCandidateWordBudgetStageFn<'deps> =
+    dyn for<'request> FnMut(
+            &'request mut ChapterCandidateWordBudgetRepairRequest,
+            Value,
+            Vec<Value>,
+        ) -> ChapterCandidateWordBudgetStageFuture<'request>
+        + Send
+        + 'deps;
+type ChapterCandidateTargetedRepairStageFn<'deps> =
+    dyn for<'request> FnMut(
+            &'request mut ChapterCandidateTargetedFinalRepairRequest,
+            Value,
+            Vec<Value>,
+        ) -> ChapterCandidateTargetedRepairStageFuture<'request>
+        + Send
+        + 'deps;
+type ChapterCandidateResolveFinalizeFn<'deps> = dyn FnMut(ChapterCandidateExecutorFinalizeInput) -> ChapterCandidateFinalizeState
+    + Send
+    + 'deps;
+type ChapterCandidateFinalizeResultFn<'deps> = dyn for<'request> FnMut(
+        &'request mut ChapterCandidateFinalizeRequest,
+        ChapterCandidateFinalizeState,
+    ) -> Value
+    + Send
+    + 'deps;
+type ChapterCandidatePredicateFn<'deps> = dyn FnMut(Value) -> bool + Send + 'deps;
+type ChapterCandidateSelectTargetedSeedFn<'deps> =
+    dyn FnMut(Value, Vec<Value>) -> Option<Value> + Send + 'deps;
+
 pub(crate) struct ChapterCandidateExecutorBoxedDependencies<'deps> {
-    pub(crate) generate_candidate_pool_fn: Box<
-        dyn for<'request> FnMut(
-                &'request mut ChapterCandidateGenerationRequest,
-            ) -> ChapterCandidateGenerationStageFuture<'request>
-            + Send
-            + 'deps,
-    >,
-    pub(crate) maybe_apply_word_budget_repair_fn: Box<
-        dyn for<'request> FnMut(
-                &'request mut ChapterCandidateWordBudgetRepairRequest,
-                Value,
-                Vec<Value>,
-            ) -> ChapterCandidateWordBudgetStageFuture<'request>
-            + Send
-            + 'deps,
-    >,
-    pub(crate) execute_targeted_final_repair_pass_fn: Box<
-        dyn for<'request> FnMut(
-                &'request mut ChapterCandidateTargetedFinalRepairRequest,
-                Value,
-                Vec<Value>,
-            ) -> ChapterCandidateTargetedRepairStageFuture<'request>
-            + Send
-            + 'deps,
-    >,
-    pub(crate) resolve_candidate_finalize_state_fn: Box<
-        dyn FnMut(ChapterCandidateExecutorFinalizeInput) -> ChapterCandidateFinalizeState
-            + Send
-            + 'deps,
-    >,
-    pub(crate) finalize_selected_candidate_result_fn: Box<
-        dyn for<'request> FnMut(
-                &'request mut ChapterCandidateFinalizeRequest,
-                ChapterCandidateFinalizeState,
-            ) -> Value
-            + Send
-            + 'deps,
-    >,
-    pub(crate) should_apply_targeted_final_repair_fn: Box<dyn FnMut(Value) -> bool + Send + 'deps>,
+    pub(crate) generate_candidate_pool_fn: Box<ChapterCandidateGenerationStageFn<'deps>>,
+    pub(crate) maybe_apply_word_budget_repair_fn: Box<ChapterCandidateWordBudgetStageFn<'deps>>,
+    pub(crate) execute_targeted_final_repair_pass_fn:
+        Box<ChapterCandidateTargetedRepairStageFn<'deps>>,
+    pub(crate) resolve_candidate_finalize_state_fn: Box<ChapterCandidateResolveFinalizeFn<'deps>>,
+    pub(crate) finalize_selected_candidate_result_fn: Box<ChapterCandidateFinalizeResultFn<'deps>>,
+    pub(crate) should_apply_targeted_final_repair_fn: Box<ChapterCandidatePredicateFn<'deps>>,
     pub(crate) should_apply_followup_targeted_final_repair_fn:
-        Box<dyn FnMut(Value) -> bool + Send + 'deps>,
+        Box<ChapterCandidatePredicateFn<'deps>>,
     pub(crate) select_targeted_final_repair_seed_candidate_fn:
-        Box<dyn FnMut(Value, Vec<Value>) -> Option<Value> + Send + 'deps>,
+        Box<ChapterCandidateSelectTargetedSeedFn<'deps>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +111,16 @@ pub(crate) struct ChapterCandidateExecutorFinalizeInput {
     pub(crate) selected_candidate: Value,
     pub(crate) candidates: Vec<Value>,
     pub(crate) allow_word_budget_repair_promotion: bool,
+}
+
+struct ChapterCandidateTargetedRepairStageInput<'request> {
+    base_prompt: &'request str,
+    base_temperature: f64,
+    repair_seed_candidate: Value,
+    selected_candidate: Value,
+    candidates: Vec<Value>,
+    generation_label_suffix: &'request str,
+    allow_followup_seed_defer: bool,
 }
 
 #[cfg(test)]
@@ -182,13 +195,15 @@ where
         let targeted_result = run_targeted_repair_stage(
             request,
             dependencies,
-            &base_prompt,
-            base_temperature,
-            selected_candidate.clone(),
-            selected_candidate,
-            candidates,
-            "targeted-repair",
-            true,
+            ChapterCandidateTargetedRepairStageInput {
+                base_prompt: &base_prompt,
+                base_temperature,
+                repair_seed_candidate: selected_candidate.clone(),
+                selected_candidate,
+                candidates,
+                generation_label_suffix: "targeted-repair",
+                allow_followup_seed_defer: true,
+            },
         )
         .await;
         selected_candidate = targeted_result.selected_candidate;
@@ -212,13 +227,15 @@ where
         let targeted_result = run_targeted_repair_stage(
             request,
             dependencies,
-            &base_prompt,
-            base_temperature,
-            targeted_seed,
-            selected_candidate,
-            candidates,
-            "targeted-repair-post-finalize",
-            false,
+            ChapterCandidateTargetedRepairStageInput {
+                base_prompt: &base_prompt,
+                base_temperature,
+                repair_seed_candidate: targeted_seed,
+                selected_candidate,
+                candidates,
+                generation_label_suffix: "targeted-repair-post-finalize",
+                allow_followup_seed_defer: false,
+            },
         )
         .await;
         selected_candidate = targeted_result.selected_candidate;
@@ -237,13 +254,15 @@ where
             let targeted_result = run_targeted_repair_stage(
                 request,
                 dependencies,
-                &base_prompt,
-                base_temperature,
-                final_state.selected_candidate.clone(),
-                final_state.selected_candidate,
-                candidates,
-                "targeted-repair-followup",
-                false,
+                ChapterCandidateTargetedRepairStageInput {
+                    base_prompt: &base_prompt,
+                    base_temperature,
+                    repair_seed_candidate: final_state.selected_candidate.clone(),
+                    selected_candidate: final_state.selected_candidate,
+                    candidates,
+                    generation_label_suffix: "targeted-repair-followup",
+                    allow_followup_seed_defer: false,
+                },
             )
             .await;
             selected_candidate = targeted_result.selected_candidate;
@@ -298,13 +317,15 @@ pub(crate) async fn generate_best_ranked_candidate_workflow_with_boxed_dependenc
         let targeted_result = run_targeted_repair_stage_boxed(
             request,
             dependencies,
-            &base_prompt,
-            base_temperature,
-            selected_candidate.clone(),
-            selected_candidate,
-            candidates,
-            "targeted-repair",
-            true,
+            ChapterCandidateTargetedRepairStageInput {
+                base_prompt: &base_prompt,
+                base_temperature,
+                repair_seed_candidate: selected_candidate.clone(),
+                selected_candidate,
+                candidates,
+                generation_label_suffix: "targeted-repair",
+                allow_followup_seed_defer: true,
+            },
         )
         .await;
         selected_candidate = targeted_result.selected_candidate;
@@ -328,13 +349,15 @@ pub(crate) async fn generate_best_ranked_candidate_workflow_with_boxed_dependenc
         let targeted_result = run_targeted_repair_stage_boxed(
             request,
             dependencies,
-            &base_prompt,
-            base_temperature,
-            targeted_seed,
-            selected_candidate,
-            candidates,
-            "targeted-repair-post-finalize",
-            false,
+            ChapterCandidateTargetedRepairStageInput {
+                base_prompt: &base_prompt,
+                base_temperature,
+                repair_seed_candidate: targeted_seed,
+                selected_candidate,
+                candidates,
+                generation_label_suffix: "targeted-repair-post-finalize",
+                allow_followup_seed_defer: false,
+            },
         )
         .await;
         selected_candidate = targeted_result.selected_candidate;
@@ -353,13 +376,15 @@ pub(crate) async fn generate_best_ranked_candidate_workflow_with_boxed_dependenc
             let targeted_result = run_targeted_repair_stage_boxed(
                 request,
                 dependencies,
-                &base_prompt,
-                base_temperature,
-                final_state.selected_candidate.clone(),
-                final_state.selected_candidate,
-                candidates,
-                "targeted-repair-followup",
-                false,
+                ChapterCandidateTargetedRepairStageInput {
+                    base_prompt: &base_prompt,
+                    base_temperature,
+                    repair_seed_candidate: final_state.selected_candidate.clone(),
+                    selected_candidate: final_state.selected_candidate,
+                    candidates,
+                    generation_label_suffix: "targeted-repair-followup",
+                    allow_followup_seed_defer: false,
+                },
             )
             .await;
             selected_candidate = targeted_result.selected_candidate;
@@ -500,19 +525,22 @@ async fn run_targeted_repair_stage<
         ShouldFollowupTargetedRepair,
         SelectTargetedSeed,
     >,
-    base_prompt: &str,
-    base_temperature: f64,
-    repair_seed_candidate: Value,
-    selected_candidate: Value,
-    candidates: Vec<Value>,
-    generation_label_suffix: &str,
-    allow_followup_seed_defer: bool,
+    input: ChapterCandidateTargetedRepairStageInput<'_>,
 ) -> ChapterCandidateTargetedFinalRepairResult
 where
     TargetedRepair:
         FnMut(&mut ChapterCandidateTargetedFinalRepairRequest, Value, Vec<Value>) -> TargetedFuture,
     TargetedFuture: Future<Output = ChapterCandidateTargetedFinalRepairResult>,
 {
+    let ChapterCandidateTargetedRepairStageInput {
+        base_prompt,
+        base_temperature,
+        repair_seed_candidate,
+        selected_candidate,
+        candidates,
+        generation_label_suffix,
+        allow_followup_seed_defer,
+    } = input;
     let mut targeted_request = ChapterCandidateTargetedFinalRepairRequest {
         base_generate_kwargs: request.base_generate_kwargs.clone(),
         base_prompt: base_prompt.to_string(),
@@ -588,14 +616,17 @@ async fn run_word_budget_repair_stage_boxed(
 async fn run_targeted_repair_stage_boxed(
     request: &mut ChapterCandidateExecutorRequest,
     dependencies: &mut ChapterCandidateExecutorBoxedDependencies<'_>,
-    base_prompt: &str,
-    base_temperature: f64,
-    repair_seed_candidate: Value,
-    selected_candidate: Value,
-    candidates: Vec<Value>,
-    generation_label_suffix: &str,
-    allow_followup_seed_defer: bool,
+    input: ChapterCandidateTargetedRepairStageInput<'_>,
 ) -> ChapterCandidateTargetedFinalRepairResult {
+    let ChapterCandidateTargetedRepairStageInput {
+        base_prompt,
+        base_temperature,
+        repair_seed_candidate,
+        selected_candidate,
+        candidates,
+        generation_label_suffix,
+        allow_followup_seed_defer,
+    } = input;
     let mut targeted_request = ChapterCandidateTargetedFinalRepairRequest {
         base_generate_kwargs: request.base_generate_kwargs.clone(),
         base_prompt: base_prompt.to_string(),

@@ -13,7 +13,7 @@ import {
   BulbOutlined, EyeOutlined, FlagOutlined,
   ClockCircleOutlined, MoreOutlined, ReloadOutlined, InfoCircleOutlined
 } from '@ant-design/icons';
-import { foreshadowApi } from '../services/modularApi';
+import { foreshadowApi } from '../services/modules/foreshadows';
 import type {
   Foreshadow, ForeshadowCreate, ForeshadowUpdate, ForeshadowStats,
   ForeshadowStatus, ForeshadowCategory, Chapter, Character
@@ -21,7 +21,9 @@ import type {
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { useDeferredMount } from '../hooks/useDeferredMount';
 import { useStore } from '../store';
-import { isProjectCollectionFresh, loadProjectCharacters, loadProjectChapters } from '../store/hooks';
+import { loadProjectChapters } from '../features/chapters/queries';
+import { loadProjectCharacters } from '../features/characters/queries';
+import { isProjectCollectionFresh } from '../features/projects/collectionRefresh';
 import { designDisplayFont } from '../theme/themeConfig';
 
 const { TextArea } = Input;

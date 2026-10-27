@@ -5,7 +5,6 @@ import pytest
 from tests.test_support.task_system import TaskWorkflowRuntimeStateStore
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def test_state_store_set_get_clear():

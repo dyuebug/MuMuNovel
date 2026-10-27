@@ -9,14 +9,27 @@ import { EditOutlined, DeleteOutlined, ThunderboltOutlined, BranchesOutlined, Ap
 
 
 import { useStore } from '../store';
-import { isActiveBackgroundTask, useBackgroundTaskStore } from '../store/backgroundTasks';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
+import { selectLatestActiveBackgroundTask } from '../store/backgroundTaskSelectors';
 
 
-import { useCharacterSync, useOutlineSync } from '../store/hooks';
+import { useCharacterQueries } from '../features/characters/queries';
+import { useOutlineCommands } from '../features/outlines/commands';
+import { useOutlineQueries } from '../features/outlines/queries';
+import {
+  buildParsedOutlineViewData,
+  getPreviewText,
+  parseOutlineStructure,
+  type OutlineCharacterEntry,
+  type ParsedOutlineViewData,
+} from '../features/outlines/viewModel';
 
 
-import { outlineApi, chapterApi } from '../services/modularApi';
-import { backgroundTaskApi, projectApi, settingsApi } from '../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
+import { chapterApi } from '../services/modules/chapters';
+import { outlineApi } from '../services/modules/outlines';
+import { projectApi } from '../services/modules/projects';
+import { settingsApi } from '../services/modules/settings';
 import { formatBackgroundTaskError } from '../utils/taskPolling';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { useRestorableBackgroundTaskPolling } from '../hooks/useRestorableBackgroundTaskPolling';
@@ -26,118 +39,51 @@ import { hasUsableApiCredentials } from '../utils/apiKey';
 import InlineErrorBoundary from '../components/InlineErrorBoundary';
 import WorkflowEntryFallback from '../components/WorkflowEntryFallback';
 import { designDisplayFont } from '../theme/themeConfig';
+import {
+  createCompletedTaskRefreshRegistration,
+} from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import {
+  createCompletedTaskReplayStorage,
+  OUTLINE_TASK_REPLAY_HANDLED_KEY_PREFIX,
+  OUTLINE_TASK_REPLAY_REQUEST_KEY_PREFIX,
+  selectCompletedTaskReplaySignature,
+} from '../features/background-tasks/taskReplay';
 
 
-import type { OutlineExpansionResponse, BatchOutlineExpansionResponse, ChapterPlanItem, ApiError, Character, CreativeMode, PlotStage, QualityPreset, StoryFocus } from '../types';
+import type { OutlineExpansionResponse, BatchOutlineExpansionResponse, ChapterPlanItem, Character, CreativeMode, PlotStage, QualityPreset, StoryFocus } from '../types';
+import { getApiErrorMessage } from '../utils/httpError';
 
 const { Title, Paragraph, Text } = Typography;
 
-const OUTLINE_TASK_REPLAY_KEY_PREFIX = 'background-task-replay:outline:';
 const OUTLINE_GENERATE_REFRESH_KEY_PREFIX = 'background-task-refresh:outline-generate:';
-const OUTLINE_TASK_OPEN_REQUEST_KEY_PREFIX = 'background-task-open:outline:';
 const OUTLINE_GENERATE_REFRESH_RETRY_DELAY_MS = 2000;
-
-const hasOutlineTaskReplayBeenHandled = (taskId: string): boolean => {
-  try {
-    return sessionStorage.getItem(`${OUTLINE_TASK_REPLAY_KEY_PREFIX}${taskId}`) === '1';
-  } catch {
-    return false;
-  }
-};
-
-const markOutlineTaskReplayHandled = (taskId: string) => {
-  try {
-    sessionStorage.setItem(`${OUTLINE_TASK_REPLAY_KEY_PREFIX}${taskId}`, '1');
-  } catch {
-    // ignore sessionStorage failures
-  }
-};
-
-const hasOutlineGenerateRefreshBeenHandled = (taskId: string): boolean => {
-  try {
-    return sessionStorage.getItem(`${OUTLINE_GENERATE_REFRESH_KEY_PREFIX}${taskId}`) === '1';
-  } catch {
-    return false;
-  }
-};
-
-const markOutlineGenerateRefreshHandled = (taskId: string) => {
-  try {
-    sessionStorage.setItem(`${OUTLINE_GENERATE_REFRESH_KEY_PREFIX}${taskId}`, '1');
-  } catch {
-    // ignore sessionStorage failures
-  }
-};
-
-const createOutlineRefreshTaskLock = () => {
-  const inFlightTaskIds = new Set<string>();
-
-  return {
-    acquire(taskId: string) {
-      if (!taskId || inFlightTaskIds.has(taskId)) {
-        return false;
-      }
-      inFlightTaskIds.add(taskId);
-      return true;
-    },
-    release(taskId: string) {
-      if (!taskId) {
-        return;
-      }
-      inFlightTaskIds.delete(taskId);
-    },
-  };
-};
-
-const getRequestedOutlineTaskId = (projectId: string): string | null => {
-  try {
-    return sessionStorage.getItem(`${OUTLINE_TASK_OPEN_REQUEST_KEY_PREFIX}${projectId}`);
-  } catch {
-    return null;
-  }
-};
-
-const clearRequestedOutlineTaskId = (projectId: string) => {
-  try {
-    sessionStorage.removeItem(`${OUTLINE_TASK_OPEN_REQUEST_KEY_PREFIX}${projectId}`);
-  } catch {
-    // ignore sessionStorage failures
-  }
-};
+const outlineGenerateRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+  OUTLINE_GENERATE_REFRESH_KEY_PREFIX,
+  (task) => task.taskType === 'outline_generate',
+);
+const outlineTaskReplayStorage = createCompletedTaskReplayStorage({
+  handledKeyPrefix: OUTLINE_TASK_REPLAY_HANDLED_KEY_PREFIX,
+  requestedTaskKeyPrefix: OUTLINE_TASK_REPLAY_REQUEST_KEY_PREFIX,
+});
 
 const selectActiveOutlineGenerateTask = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
   projectId?: string | null,
-) => {
-  if (!projectId) {
-    return null;
-  }
-
-  return Object.values(tasks)
-    .filter(
-      (task) => task.projectId === projectId
-        && task.taskType === 'outline_generate'
-        && isActiveBackgroundTask(task)
-    )
-    .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null;
-};
+) => selectLatestActiveBackgroundTask(
+  tasks,
+  projectId,
+  (task) => task.taskType === 'outline_generate',
+);
 
 const selectActiveOutlineExpandTask = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
   projectId?: string | null,
-) => {
-  if (!projectId) {
-    return null;
-  }
-
-  return Object.values(tasks)
-    .filter(
-      (task) => task.projectId === projectId
-        && (task.taskType === 'outline_expand' || task.taskType === 'outline_batch_expand')
-        && isActiveBackgroundTask(task)
-    )
-    .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null;
-};
+) => selectLatestActiveBackgroundTask(
+  tasks,
+  projectId,
+  (task) => task.taskType === 'outline_expand' || task.taskType === 'outline_batch_expand',
+);
 
 const selectHasActiveOutlineGenerateTask = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
@@ -152,54 +98,19 @@ const selectHasActiveOutlineExpandTask = (
 const selectOutlineReplayTaskSignature = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
   projectId?: string | null,
-): string => {
-  if (!projectId) {
-    return '';
-  }
-
-  const requestedTaskId = getRequestedOutlineTaskId(projectId);
-  const completedTasks = Object.values(tasks).filter(
-    (task) => task.projectId === projectId
-      && (task.taskType === 'outline_expand' || task.taskType === 'outline_batch_expand')
-      && task.status === 'completed'
-      && task.result
-  );
-  const completedTask = requestedTaskId
-    ? completedTasks.find((task) => task.taskId === requestedTaskId)
-    : completedTasks
-      .filter((task) => !hasOutlineTaskReplayBeenHandled(task.taskId))
-      .sort((left, right) => (right.completedAt ?? right.updatedAt) - (left.completedAt ?? left.updatedAt))[0];
-
-  if (!completedTask) {
-    return '';
-  }
-
-  return `${completedTask.taskId}:${requestedTaskId ? 'requested' : 'latest'}:${completedTask.taskType}:${completedTask.completedAt ?? completedTask.updatedAt}`;
-};
+): string => selectCompletedTaskReplaySignature({
+  tasks,
+  projectId,
+  storage: outlineTaskReplayStorage,
+  matchesTask: (task) => task.taskType === 'outline_expand'
+    || task.taskType === 'outline_batch_expand',
+  signatureParts: (task) => [task.taskType],
+});
 
 const selectOutlineGenerateRefreshTaskSignature = (
-  tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
+  tasks: Record<string, TrackedBackgroundTask>,
   projectId?: string | null,
-): string => {
-  if (!projectId) {
-    return '';
-  }
-
-  const completedTask = Object.values(tasks)
-    .filter(
-      (task) => task.projectId === projectId
-        && task.taskType === 'outline_generate'
-        && task.status === 'completed'
-        && !hasOutlineGenerateRefreshBeenHandled(task.taskId)
-    )
-    .sort((left, right) => (right.completedAt ?? right.updatedAt) - (left.completedAt ?? left.updatedAt))[0];
-
-  if (!completedTask) {
-    return '';
-  }
-
-  return `${completedTask.taskId}:${completedTask.completedAt ?? completedTask.updatedAt}`;
-};
+): string => outlineGenerateRefreshRegistration.selectSignature(tasks, projectId);
 
 
 // 大纲生成请求数据类型
@@ -266,235 +177,7 @@ interface OutlineGenerateRequestData {
 
 
 
-// 跳过的大纲信息类型
-
-
-// 场景类型
-
-
-interface SceneInfo {
-
-
-  location: string;
-
-
-  characters: string[];
-
-
-  purpose: string;
-
-
-}
-
-
-// 角色/组织条目类型（新格式）
-
-
-interface CharacterEntry {
-
-
-  name: string;
-
-
-  type: 'character' | 'organization';
-
-
-}
-
-
-/**
-
-
- * 解析 characters 字段，兼容新旧格式
-
-
- * 旧格式: string[] -> 全部当作 character
-
-
- * 新格式: {name: string, type: "character"|"organization"}[]
-
-
- */
-
-
-function parseCharacterEntries(characters: unknown): CharacterEntry[] {
-
-
-  if (!Array.isArray(characters) || characters.length === 0) return [];
-
-
-  
-
-
-  return characters.map((entry) => {
-
-
-    if (typeof entry === 'string') {
-
-
-      // 旧格式：纯字符串，默认为 character
-
-
-      return { name: entry, type: 'character' as const };
-
-
-    }
-
-
-    if (typeof entry === 'object' && entry !== null && 'name' in entry) {
-
-
-      // 新格式：带类型标识的对象
-
-
-      return {
-
-
-        name: (entry as { name: string }).name,
-
-
-        type: ((entry as { type?: string }).type === 'organization' ? 'organization' : 'character') as 'character' | 'organization'
-
-
-      };
-
-
-    }
-
-
-    return null;
-
-
-  }).filter((e): e is CharacterEntry => e !== null);
-
-
-}
-
-
-/** 从 entries 中提取角色名称列表 */
-
-
-function getCharacterNames(entries: CharacterEntry[]): string[] {
-
-
-  return entries.filter(e => e.type === 'character').map(e => e.name);
-
-
-}
-
-
-/** 从 entries 中提取组织名称列表 */
-
-
-function getOrganizationNames(entries: CharacterEntry[]): string[] {
-
-
-  return entries.filter(e => e.type === 'organization').map(e => e.name);
-
-
-}
-
-
-interface OutlineStructureData {
-
-
-  key_events?: string[];
-
-
-  key_points?: string[];
-
-
-  characters_involved?: string[];
-
-
-  characters?: unknown[];
-
-
-  scenes?: string[] | SceneInfo[];
-
-
-  emotion?: string;
-
-
-  goal?: string;
-
-
-}
-
-
-interface ParsedOutlineViewData {
-
-
-  structureData: OutlineStructureData;
-
-
-  characterNames: string[];
-
-
-  organizationNames: string[];
-
-
-}
-
-
-function parseOutlineStructure(structure?: string): OutlineStructureData {
-
-
-  if (!structure) return {};
-
-
-  try {
-
-
-    return JSON.parse(structure) as OutlineStructureData;
-
-
-  } catch (error) {
-
-
-    console.error('parse outline structure failed:', error);
-
-
-    return {};
-
-
-  }
-
-
-}
-
-
-function getPreviewText(text: string | undefined, maxLength: number): string {
-
-
-  if (!text) return '';
-
-
-  const normalizedText = text.replace(/\s+/g, ' ').trim();
-
-
-  if (normalizedText.length <= maxLength) {
-
-
-    return normalizedText;
-
-
-  }
-
-
-  return `${normalizedText.slice(0, maxLength).trimEnd()}...`;
-
-
-}
-
-
 const { TextArea } = Input;
-
-
-const outlineChapterStatusCache = new Map<string, boolean>();
-
-
-const outlineChapterStatusPromises = new Map<string, Promise<boolean>>();
 
 
 const INITIAL_OUTLINE_RENDER_COUNT = 6;
@@ -543,19 +226,6 @@ const outlineLazyFallback = (
   <OutlineDeferredFallback />
 );
 
-type ApiLikeError = {
-  response?: {
-    data?: {
-      detail?: string;
-    };
-  };
-  message?: string;
-};
-
-const getApiErrorMessage = (error: unknown, fallbackMessage: string): string => {
-  const apiError = error as ApiLikeError;
-  return apiError.response?.data?.detail || apiError.message || fallbackMessage;
-};
 export default function Outline() {
 
 
@@ -624,6 +294,12 @@ export default function Outline() {
 
 
   const [outlineExpandStatus, setOutlineExpandStatus] = useState<Record<string, boolean>>({});
+  const outlineChapterStatusPromisesRef = useRef(new Map<string, Promise<boolean>>());
+
+  useEffect(() => {
+    setOutlineExpandStatus({});
+    outlineChapterStatusPromisesRef.current.clear();
+  }, [currentProject?.id]);
 
 
   
@@ -685,9 +361,6 @@ export default function Outline() {
   const outlineGenerateRefreshTaskSignature = useBackgroundTaskStore(
     (state) => selectOutlineGenerateRefreshTaskSignature(state.tasks, currentProject?.id)
   );
-  const completedOutlineRefreshLockRef = useRef(createOutlineRefreshTaskLock());
-  const completedOutlineRefreshRetryTimerRef = useRef<number | null>(null);
-  const [completedOutlineRefreshRetryTick, setCompletedOutlineRefreshRetryTick] = useState(0);
 
   useEffect(() => {
     const handleResize = () => {
@@ -696,17 +369,6 @@ export default function Outline() {
 
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
-  const scheduleCompletedOutlineRefreshRetry = useCallback(() => {
-    if (completedOutlineRefreshRetryTimerRef.current) {
-      clearTimeout(completedOutlineRefreshRetryTimerRef.current);
-    }
-
-    completedOutlineRefreshRetryTimerRef.current = window.setTimeout(() => {
-      completedOutlineRefreshRetryTimerRef.current = null;
-      setCompletedOutlineRefreshRetryTick((value) => value + 1);
-    }, OUTLINE_GENERATE_REFRESH_RETRY_DELAY_MS);
   }, []);
 
   const expandTaskIdRef = useRef<string | null>(null);
@@ -809,7 +471,7 @@ export default function Outline() {
     if (taskType === 'outline_batch_expand') {
       const data = result as unknown as BatchOutlineExpansionResponse;
       if (expandTaskIdRef.current) {
-        markOutlineTaskReplayHandled(expandTaskIdRef.current);
+        outlineTaskReplayStorage.markHandled(expandTaskIdRef.current);
       }
       setCachedBatchExpansionResponse(data);
       setBatchPreviewData(data);
@@ -825,7 +487,7 @@ export default function Outline() {
     }
 
     if (expandTaskIdRef.current) {
-      markOutlineTaskReplayHandled(expandTaskIdRef.current);
+      outlineTaskReplayStorage.markHandled(expandTaskIdRef.current);
     }
     openSingleExpansionPreview(outlineId, response);
   }, [openSingleExpansionPreview]);
@@ -930,12 +592,12 @@ export default function Outline() {
     }
 
     if (replayMode === 'requested') {
-      clearRequestedOutlineTaskId(currentProject.id);
+      outlineTaskReplayStorage.clearRequestedTaskId(currentProject.id);
     }
 
     if (completedTask.taskType === 'outline_batch_expand') {
       const data = completedTask.result as unknown as BatchOutlineExpansionResponse;
-      markOutlineTaskReplayHandled(completedTask.taskId);
+      outlineTaskReplayStorage.markHandled(completedTask.taskId);
       setCachedBatchExpansionResponse(data);
       setBatchPreviewData(data);
       setBatchPreviewVisible(true);
@@ -947,7 +609,7 @@ export default function Outline() {
       return;
     }
 
-    markOutlineTaskReplayHandled(completedTask.taskId);
+    outlineTaskReplayStorage.markHandled(completedTask.taskId);
     openSingleExpansionPreview(response.outline_id, response);
   }, [batchPreviewVisible, currentProject?.id, generateTaskIdRef, openSingleExpansionPreview, outlineReplayTaskSignature, sseModalVisible]);
 
@@ -1043,79 +705,27 @@ export default function Outline() {
   };
 
 
-  // 使用同步 hooks
+  const { refreshOutlines } = useOutlineQueries();
+  const { updateOutline, deleteOutline } = useOutlineCommands();
+  const { refreshCharacters } = useCharacterQueries();
 
 
-  const {
-
-
-    refreshOutlines,
-
-
-    updateOutline,
-
-
-    deleteOutline
-
-
-  } = useOutlineSync();
-
-
-  const { refreshCharacters } = useCharacterSync();
-
-
-  useEffect(() => {
-    if (!currentProject?.id || generateTaskIdRef.current || isGenerating || isExpanding) {
-      return;
-    }
-
-    if (!outlineGenerateRefreshTaskSignature) {
-      return;
-    }
-
-    const [taskId] = outlineGenerateRefreshTaskSignature.split(':');
-    if (!taskId) {
-      return;
-    }
-    if (!completedOutlineRefreshLockRef.current.acquire(taskId)) {
-      return;
-    }
-
-    void Promise.all([
-      refreshOutlines(currentProject.id),
-      projectApi.getProject(currentProject.id).then(setCurrentProject),
-    ])
-      .then(() => {
-        markOutlineGenerateRefreshHandled(taskId);
-      })
-      .catch((error) => {
-        console.error('刷新大纲数据失败:', error);
-        scheduleCompletedOutlineRefreshRetry();
-      })
-      .finally(() => {
-        completedOutlineRefreshLockRef.current.release(taskId);
-      });
-  }, [
-    completedOutlineRefreshRetryTick,
-    currentProject?.id,
-    generateTaskIdRef,
-    isExpanding,
-    isGenerating,
-    outlineGenerateRefreshTaskSignature,
-    refreshOutlines,
-    scheduleCompletedOutlineRefreshRetry,
-    setCurrentProject,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      if (completedOutlineRefreshRetryTimerRef.current) {
-        clearTimeout(completedOutlineRefreshRetryTimerRef.current);
-        completedOutlineRefreshRetryTimerRef.current = null;
-      }
-    };
-  }, []);
-
+  useCompletedTaskRefresh({
+    enabled: Boolean(
+      currentProject?.id
+      && !generateTaskIdRef.current
+      && !isGenerating
+      && !isExpanding
+    ),
+    marker: outlineGenerateRefreshRegistration.marker,
+    signature: outlineGenerateRefreshTaskSignature,
+    retryDelayMs: OUTLINE_GENERATE_REFRESH_RETRY_DELAY_MS,
+    refresh: () => currentProject?.id ? Promise.all([
+        refreshOutlines(currentProject.id, { silent: true, throwOnError: true }),
+        projectApi.getProject(currentProject.id).then(setCurrentProject),
+      ]) : Promise.resolve(),
+    onError: (error) => console.error('刷新大纲数据失败:', error),
+  });
 
   // 确保项目大纲已加载
 
@@ -1208,30 +818,13 @@ export default function Outline() {
 
 
     if (typeof outline.has_chapters === 'boolean') {
-
-
-      outlineChapterStatusCache.set(outline.id, outline.has_chapters);
-
-
       return outline.has_chapters;
 
 
     }
 
-
-    const cachedStatus = outlineChapterStatusCache.get(outline.id);
-
-
-    if (typeof cachedStatus === 'boolean') {
-
-
-      return cachedStatus;
-
-
-    }
-
-
-    const existingRequest = outlineChapterStatusPromises.get(outline.id);
+    const statusPromises = outlineChapterStatusPromisesRef.current;
+    const existingRequest = statusPromises.get(outline.id);
 
 
     if (existingRequest) {
@@ -1247,18 +840,13 @@ export default function Outline() {
 
 
       const chapters = await outlineApi.getOutlineChapters(outline.id);
-
-
-      outlineChapterStatusCache.set(outline.id, chapters.has_chapters);
-
-
       return chapters.has_chapters;
 
 
     })();
 
 
-    outlineChapterStatusPromises.set(outline.id, request);
+    statusPromises.set(outline.id, request);
 
 
     try {
@@ -1270,7 +858,9 @@ export default function Outline() {
     } finally {
 
 
-      outlineChapterStatusPromises.delete(outline.id);
+      if (statusPromises.get(outline.id) === request) {
+        statusPromises.delete(outline.id);
+      }
 
 
     }
@@ -1678,25 +1268,7 @@ export default function Outline() {
     visibleOutlines.forEach((outline) => {
 
 
-      const structureData = parseOutlineStructure(outline.structure);
-
-
-      const characterEntries = parseCharacterEntries(structureData.characters);
-
-
-      parsedMap.set(outline.id, {
-
-
-        structureData,
-
-
-        characterNames: getCharacterNames(characterEntries),
-
-
-        organizationNames: getOrganizationNames(characterEntries),
-
-
-      });
+      parsedMap.set(outline.id, buildParsedOutlineViewData(outline.structure));
 
 
     });
@@ -1723,16 +1295,11 @@ export default function Outline() {
       // 解析structure数据
 
 
-      const structureData = parseOutlineStructure(outline.structure);
-
-
-      const editEntries = parseCharacterEntries(structureData.characters);
-
-
-      const editCharNames = getCharacterNames(editEntries);
-
-
-      const editOrgNames = getOrganizationNames(editEntries);
+      const {
+        structureData,
+        characterNames: editCharNames,
+        organizationNames: editOrgNames,
+      } = buildParsedOutlineViewData(outline.structure);
 
 
       
@@ -2164,7 +1731,7 @@ export default function Outline() {
             // 解析并重构structure数据
 
 
-            const originalStructure = outline.structure ? JSON.parse(outline.structure) : {};
+            const originalStructure = parseOutlineStructure(outline.structure);
 
 
             
@@ -2191,7 +1758,7 @@ export default function Outline() {
               : [];
 
 
-            const characters: CharacterEntry[] = [
+            const characters: OutlineCharacterEntry[] = [
 
 
               ...charNames.map((name: string) => ({ name: name.trim(), type: 'character' as const })),
@@ -2527,21 +2094,6 @@ export default function Outline() {
       setIsGenerating(true);
 
 
-      // 添加详细的调试日志
-
-
-      console.log('=== 大纲生成调试信息 ===');
-
-
-      console.log('1. Form values 原始数据:', values);
-
-
-      console.log('2. values.model:', values.model);
-
-
-      console.log('3. values.provider:', values.provider);
-
-
       // 显示进度Modal
 
 
@@ -2621,17 +2173,6 @@ export default function Outline() {
 
 
         requestData.model = values.model;
-
-
-        console.log('4. 添加model到请求:', values.model);
-
-
-      } else {
-
-
-        console.log('4. values.model为空，不添加到请求');
-
-
       }
 
 
@@ -2644,16 +2185,9 @@ export default function Outline() {
         requestData.provider = values.provider;
 
 
-        console.log('5. 添加provider到请求:', values.provider);
 
 
       }
-
-
-      console.log('6. 最终请求数据:', JSON.stringify(requestData, null, 2));
-
-
-      console.log('=========================');
 
 
       const payload: Record<string, unknown> = { ...requestData };
@@ -3715,10 +3249,7 @@ export default function Outline() {
     } catch (error: unknown) {
 
 
-      const apiError = error as ApiError;
-
-
-      message.error(apiError.response?.data?.detail || '删除章节失败');
+      message.error(getApiErrorMessage(error, '删除章节失败'));
 
 
     }
@@ -4040,7 +3571,6 @@ export default function Outline() {
       );
 
 
-      console.log('✅ 使用缓存的规划创建章节，避免了重复的AI调用');
 
 
       // 刷新大纲和章节列表
@@ -4336,7 +3866,6 @@ export default function Outline() {
       }
 
 
-      console.log('✅ 使用缓存的批量规划数据创建章节，避免重复AI调用');
 
 
       // 逐个大纲创建章节
@@ -4375,13 +3904,7 @@ export default function Outline() {
         } catch (error: unknown) {
 
 
-          const apiError = error as ApiError;
-
-
-          const err = error as Error;
-
-
-          const errorMsg = apiError.response?.data?.detail || err.message || '未知错误';
+          const errorMsg = getApiErrorMessage(error, '未知错误');
 
 
           errors.push(`${result.outline_title}: ${errorMsg}`);
@@ -6768,7 +6291,7 @@ export default function Outline() {
     color-mix(in srgb, ${token.colorFillAlter} 46%, ${token.colorBgContainer} 54%) 100%)`;
   const panelBorder = `1px solid color-mix(in srgb, ${token.colorBorderSecondary} 88%, white 12%)`;
   const outlineModeLabel = currentProject.outline_mode === 'one-to-one' ? '传统模式 (1→1)' : '细化模式 (1→N)';
-  const activeOutlineCount = Object.values(outlineExpandStatus).filter(Boolean).length;
+  const activeOutlineCount = sortedOutlines.filter((outline) => outlineExpandStatus[outline.id]).length;
   const summaryItems: Array<{ label: string; value: number | string; accent: string; compact?: boolean }> = [
     { label: '大纲总数', value: sortedOutlines.length, accent: editorialInk },
     { label: '已展开', value: activeOutlineCount, accent: token.colorSuccess },

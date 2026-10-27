@@ -17,6 +17,7 @@ use crate::services::chapter_analysis_service::{
     apply_analysis_task_state_by_id, build_analysis_task_active_model, AnalysisTaskStage,
     CreateChapterAnalysisTaskError,
 };
+use crate::services::chapter_content_digest_service::chapter_content_digest;
 use crate::services::chapter_generation_contract_prepare_service::{
     build_chapter_review_contract, prepare_chapter_analysis_story_packet,
     project_story_packet_to_analysis_prompt_context,
@@ -323,6 +324,7 @@ async fn execute_and_persist_chapter_review(
     chapter_model: &chapter::Model,
     project_model: &project::Model,
     task_id: &str,
+    expected_persisted_content_digest: &str,
 ) -> Result<Value, String> {
     let prompt = build_chapter_analysis_prompt(db, chapter_model, project_model).await?;
     let executed = execute_chapter_review_prompt(db, user_id, prompt, None)
@@ -331,8 +333,15 @@ async fn execute_and_persist_chapter_review(
     let cleaned = clean_json_response(&executed.content);
     let parsed: Value =
         serde_json::from_str(&cleaned).map_err(|error| format!("JSON解析失败: {}", error))?;
-    let mut persisted =
-        persist_chapter_analysis_result(db, user_id, chapter_model, task_id, &parsed).await?;
+    let mut persisted = persist_chapter_analysis_result(
+        db,
+        user_id,
+        chapter_model,
+        task_id,
+        expected_persisted_content_digest,
+        &parsed,
+    )
+    .await?;
     attach_chapter_review_execution_audit(&mut persisted, &executed.audit)?;
     Ok(persisted)
 }
@@ -341,7 +350,7 @@ async fn mark_analysis_task_running(
     db: &DatabaseConnection,
     task_id: &str,
 ) -> Result<(), sea_orm::DbErr> {
-    let _ = apply_analysis_task_state_by_id(
+    let updated = apply_analysis_task_state_by_id(
         db,
         task_id,
         AnalysisTaskStage::Running,
@@ -349,7 +358,9 @@ async fn mark_analysis_task_running(
         Utc::now().naive_utc(),
     )
     .await?;
-    Ok(())
+    updated
+        .map(|_| ())
+        .ok_or_else(|| sea_orm::DbErr::Custom(AnalysisTaskStage::STATE_CHANGED_ERROR.to_string()))
 }
 
 async fn mark_analysis_task_failed(
@@ -486,6 +497,8 @@ pub async fn analyze_chapter_now_with_overrides(
         .await
         .map_err(CreateChapterAnalysisTaskError::Internal)?
         .ok_or(CreateChapterAnalysisTaskError::ProjectMissing)?;
+    let expected_persisted_content_digest =
+        chapter_content_digest(chapter_model.content.as_deref().unwrap_or_default());
     let effective_chapter_model = build_analysis_runtime_chapter_model(&chapter_model, &overrides);
 
     let chapter_content = effective_chapter_model.content.clone().unwrap_or_default();
@@ -508,6 +521,7 @@ pub async fn analyze_chapter_now_with_overrides(
         &effective_chapter_model,
         &project_model,
         "",
+        &expected_persisted_content_digest,
     )
     .await
     .map_err(CreateChapterAnalysisTaskError::Internal)?;
@@ -570,7 +584,16 @@ async fn perform_prepared_chapter_analysis_trigger(
         return Err("项目不存在".to_string());
     }
 
-    execute_and_persist_chapter_review(db, user_id, &chapter_model, &project_model, task_id).await
+    let expected_persisted_content_digest = chapter_content_digest(&chapter_content);
+    execute_and_persist_chapter_review(
+        db,
+        user_id,
+        &chapter_model,
+        &project_model,
+        task_id,
+        &expected_persisted_content_digest,
+    )
+    .await
 }
 
 pub(crate) async fn execute_prepared_chapter_analysis_trigger(

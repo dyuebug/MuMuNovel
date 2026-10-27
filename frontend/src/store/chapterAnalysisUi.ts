@@ -23,7 +23,7 @@ export const areAnalysisTaskSnapshotsEqual = (
   && leftTask?.quality_profile_summary === rightTask?.quality_profile_summary
 );
 
-const areAnalysisTaskMapsEqual = (
+export const areAnalysisTaskMapsEqual = (
   left: AnalysisTaskMap,
   right: AnalysisTaskMap,
 ) => {

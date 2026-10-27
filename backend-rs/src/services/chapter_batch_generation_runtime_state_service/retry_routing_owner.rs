@@ -11,9 +11,10 @@ use super::{
     build_batch_generation_runtime_checkpoint_for_stage,
     build_retry_quality_runtime_patch_contract_from_workflow_state,
     persist_batch_generation_runtime_plan, upsert_batch_generation_runtime_snapshot,
-    BatchGenerationAttemptProgression, BatchGenerationFailureKind,
-    BatchGenerationRuntimeDriverProgression, BatchGenerationRuntimePersistencePlan,
-    BatchGenerationSnapshotStage, BatchGenerationStepProgress,
+    BatchGenerationAttemptProgression, BatchGenerationFailedChapterContext,
+    BatchGenerationFailureKind, BatchGenerationRuntimeDriverProgression,
+    BatchGenerationRuntimePersistencePlan, BatchGenerationSnapshotStage,
+    BatchGenerationStepProgress,
 };
 
 pub(crate) fn build_batch_generation_retry_routing_owner_contract() -> Value {
@@ -264,6 +265,52 @@ impl BatchGenerationRetryPersistencePlan {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchGenerationStepFailureContext<'a> {
+    chapter_id: &'a str,
+    chapter_number: Option<i32>,
+    chapter_title: Option<&'a str>,
+    progress: &'a BatchGenerationStepProgress,
+    current_retry_count: i32,
+    error_message: &'a str,
+}
+
+impl<'a> BatchGenerationStepFailureContext<'a> {
+    pub(crate) fn new(
+        chapter_id: &'a str,
+        chapter_number: Option<i32>,
+        chapter_title: Option<&'a str>,
+        progress: &'a BatchGenerationStepProgress,
+        current_retry_count: i32,
+        error_message: &'a str,
+    ) -> Self {
+        Self {
+            chapter_id,
+            chapter_number,
+            chapter_title,
+            progress,
+            current_retry_count,
+            error_message,
+        }
+    }
+
+    fn from_chapter(
+        chapter_model: &'a chapter::Model,
+        progress: &'a BatchGenerationStepProgress,
+        current_retry_count: i32,
+        error_message: &'a str,
+    ) -> Self {
+        Self::new(
+            &chapter_model.id,
+            Some(chapter_model.chapter_number),
+            Some(&chapter_model.title),
+            progress,
+            current_retry_count,
+            error_message,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchGenerationGenericFailureRoutingPlan {
     Retry(BatchGenerationRetryPersistencePlan),
@@ -280,53 +327,49 @@ impl BatchGenerationGenericFailureRoutingPlan {
         error_message: &str,
     ) -> Self {
         Self::from_step_context(
-            &chapter_model.id,
-            Some(chapter_model.chapter_number),
-            Some(&chapter_model.title),
-            progress,
-            current_retry_count,
+            BatchGenerationStepFailureContext::from_chapter(
+                chapter_model,
+                progress,
+                current_retry_count,
+                error_message,
+            ),
             max_retries,
             failure_kind,
-            error_message,
         )
     }
 
     pub(crate) fn from_step_context(
-        chapter_id: &str,
-        chapter_number: Option<i32>,
-        chapter_title: Option<&str>,
-        progress: &BatchGenerationStepProgress,
-        current_retry_count: i32,
+        context: BatchGenerationStepFailureContext<'_>,
         max_retries: i32,
         failure_kind: BatchGenerationFailureKind,
-        error_message: &str,
     ) -> Self {
-        let next_retry_count = current_retry_count + 1;
+        let next_retry_count = context.current_retry_count + 1;
         if should_retry_batch_generation_attempt(next_retry_count, max_retries) {
             return Self::Retry(BatchGenerationRetryPersistencePlan::from_step_context(
-                chapter_id,
-                chapter_number,
-                progress,
+                context.chapter_id,
+                context.chapter_number,
+                context.progress,
                 next_retry_count,
                 max_retries,
-                error_message,
+                context.error_message,
                 BatchGenerationRetryPersistenceContract::Generic,
             ));
         }
 
         Self::Stop(BatchGenerationRuntimePersistencePlan::failed(
-            Some(chapter_id),
-            chapter_number,
-            chapter_title,
-            progress.completed,
-            progress.total_chapters,
-            failure_kind,
-            next_retry_count - 1,
-            error_message.to_string(),
-            build_batch_generation_failed_task_error_message(
-                chapter_number,
+            BatchGenerationFailedChapterContext::new(
+                Some(context.chapter_id),
+                context.chapter_number,
+                context.chapter_title,
+                context.progress.clone(),
                 next_retry_count - 1,
-                error_message,
+            ),
+            failure_kind,
+            context.error_message.to_string(),
+            build_batch_generation_failed_task_error_message(
+                context.chapter_number,
+                next_retry_count - 1,
+                context.error_message,
             ),
         ))
     }

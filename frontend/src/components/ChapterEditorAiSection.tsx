@@ -1,7 +1,11 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo } from 'react';
 import { Button, Card, Form, Input, InputNumber, Select, Space, Tag, Typography, theme } from 'antd';
-import { chapterApi } from '../services/modularApi';
-import type { ChapterQualityMetrics, ChapterQualityProfileSummary, CreativeMode, PlotStage, StoryFocus } from '../types';
+import type { ChapterQualityMetrics, CreativeMode, PlotStage, StoryFocus } from '../types';
+import { useChapterQualityMetricsSession } from '../features/chapters/hooks/useChapterQualityMetricsSession';
+import type {
+  PersistedStoryCreationDraft,
+  StoryCreationSnapshot,
+} from '../utils/storyCreationDraft';
 import CompactPromptPreviewPanel from './CompactPromptPreviewPanel';
 import StoryCreationSnapshotPanel from './StoryCreationSnapshotPanel';
 import { renderCompactPresetRecommendationBlock } from './storyCreationPresetUi';
@@ -49,6 +53,7 @@ import {
   CREATION_PLOT_STAGE_OPTIONS,
   CREATION_PRESETS,
   getCreationPresetByModes,
+  type CreationPresetId,
   type StoryAcceptanceCard,
   type StoryCharacterArcCard,
   type StoryCreationControlCard,
@@ -83,17 +88,17 @@ const normalizeAvailableModelOptions = (models: ModelOption[]): NormalizedModelO
   }, []);
 };
 
-type ChapterEditorAiSectionSectionProps = {
+export type ChapterEditorAiSectionSectionProps = {
   currentEditingChapterId: string | null;
   currentEditingChapterNumber: number | null;
-  applySingleCreationPreset: (presetId: string) => void;
+  applySingleCreationPreset: (presetId: CreationPresetId) => void | Promise<void>;
   projectDefaultCreativeMode?: CreativeMode;
   setSelectedCreativeMode: (value?: CreativeMode) => void;
   projectDefaultStoryFocus?: StoryFocus;
   setSelectedStoryFocus: (value?: StoryFocus) => void;
   selectedPlotStage?: PlotStage;
   setSelectedPlotStage: (value?: PlotStage) => void;
-  singleStoryCreationControlCard: StoryCreationControlCard | null;
+  singleStoryCreationControlCard?: StoryCreationControlCard | null;
   isSingleStoryCreationControlCustomized: boolean;
   setSingleStoryCreationBriefDraft: (value: string) => void;
   singleSystemStoryCreationBrief: string;
@@ -107,25 +112,27 @@ type ChapterEditorAiSectionSectionProps = {
   setSingleStorySceneOutlineDraft: (value: StorySceneOutlineDraft | ((prev: StorySceneOutlineDraft) => StorySceneOutlineDraft)) => void;
   singleSuggestedStorySceneOutline: StorySceneOutlineDraft;
   singleStorySceneOutlineDraft: StorySceneOutlineDraft;
-  resolvedSingleStoryCreationBrief: string;
+  resolvedSingleStoryCreationBrief?: string;
   singleStoryCreationPromptLayerLabels: string[];
   singleStoryCreationPromptCharCount: number;
   isSingleStoryCreationPromptVerbose: boolean;
   STORY_CREATION_PROMPT_WARN_THRESHOLD: number;
   copyStoryCreationPrompt: (content: string | undefined, scopeLabel: 'single' | 'batch') => Promise<void>;
-  singleStoryCreationSnapshots: unknown[];
-  singleStoryCreationCurrentDraft: unknown;
+  singleStoryCreationSnapshots: StoryCreationSnapshot[];
+  singleStoryCreationCurrentDraft: PersistedStoryCreationDraft;
   canSaveSingleStoryCreationSnapshot: boolean;
-  saveSingleStoryCreationSnapshot: (reason: 'manual' | 'generate') => Promise<void>;
-  applySingleStoryCreationSnapshot: (snapshot: unknown) => void;
+  saveSingleStoryCreationSnapshot: (
+    reason: 'manual' | 'generate',
+  ) => Promise<StoryCreationSnapshot | null>;
+  applySingleStoryCreationSnapshot: (snapshot: StoryCreationSnapshot) => void;
   deleteSingleStoryCreationSnapshot: (snapshotId: string) => void;
-  singleStoryAcceptanceCard: StoryAcceptanceCard | null;
-  singleStoryCharacterArcCard: StoryCharacterArcCard | null;
-  singleStoryExecutionChecklist: StoryExecutionChecklist | null;
-  singleStoryObjectiveCard: StoryObjectiveCard | null;
-  singleStoryRepairTargetCard: StoryRepairTargetCard | null;
-  singleStoryRepetitionRiskCard: StoryRepetitionRiskCard | null;
-  singleStoryResultCard: StoryResultCard | null;
+  singleStoryAcceptanceCard?: StoryAcceptanceCard | null;
+  singleStoryCharacterArcCard?: StoryCharacterArcCard | null;
+  singleStoryExecutionChecklist?: StoryExecutionChecklist | null;
+  singleStoryObjectiveCard?: StoryObjectiveCard | null;
+  singleStoryRepairTargetCard?: StoryRepairTargetCard | null;
+  singleStoryRepetitionRiskCard?: StoryRepetitionRiskCard | null;
+  singleStoryResultCard?: StoryResultCard | null;
   isMobile: boolean;
   targetWordCount: number;
   CREATIVE_MODE_OPTIONS: PreferenceOption<CreativeMode>[];
@@ -211,81 +218,16 @@ function ChapterEditorAiSection({ sectionProps }: ChapterEditorAiSectionProps) {
       [availableModels],
     );
 
-    const [chapterQualityLoading, setChapterQualityLoading] = useState(false);
-    const [chapterQualityMetrics, setChapterQualityMetrics] = useState<ChapterQualityMetrics | null>(null);
-    const [chapterQualityProfileSummary, setChapterQualityProfileSummary] = useState<ChapterQualityProfileSummary | null>(null);
-    const [chapterQualityGeneratedAt, setChapterQualityGeneratedAt] = useState<string | null>(null);
-    const mountedRef = useRef(false);
-    const chapterQualityRequestIdRef = useRef(0);
-
-    const beginChapterQualityRequest = () => {
-      const nextRequestId = chapterQualityRequestIdRef.current + 1;
-      chapterQualityRequestIdRef.current = nextRequestId;
-      return nextRequestId;
-    };
-
-    const isChapterQualityRequestActive = (requestId: number) => (
-      mountedRef.current && chapterQualityRequestIdRef.current === requestId
-    );
-
-    useEffect(() => {
-      mountedRef.current = true;
-
-      return () => {
-        mountedRef.current = false;
-        chapterQualityRequestIdRef.current += 1;
-      };
-    }, []);
-
-    useEffect(() => {
-      if (!currentEditingChapterId) {
-        chapterQualityRequestIdRef.current += 1;
-        setChapterQualityLoading(false);
-        setChapterQualityMetrics(null);
-        setChapterQualityProfileSummary(null);
-        setChapterQualityGeneratedAt(null);
-        onChapterQualityMetricsChange(null);
-        return undefined;
-      }
-
-      const loadChapterQualityMetrics = async () => {
-        const requestId = beginChapterQualityRequest();
-        setChapterQualityLoading(true);
-
-        try {
-          const result = await chapterApi.getChapterQualityMetrics(currentEditingChapterId);
-          if (!isChapterQualityRequestActive(requestId)) {
-            return;
-          }
-
-          const nextMetrics = result.has_metrics && result.latest_metrics ? result.latest_metrics : null;
-          setChapterQualityMetrics(nextMetrics);
-          setChapterQualityProfileSummary(result.quality_profile_summary ?? null);
-          setChapterQualityGeneratedAt(nextMetrics ? result.generated_at : null);
-          onChapterQualityMetricsChange(nextMetrics);
-        } catch (error) {
-          if (!isChapterQualityRequestActive(requestId)) {
-            return;
-          }
-
-          console.error('Failed to load chapter quality metrics.', error);
-          setChapterQualityMetrics(null);
-          setChapterQualityProfileSummary(null);
-          setChapterQualityGeneratedAt(null);
-          onChapterQualityMetricsChange(null);
-        } finally {
-          if (isChapterQualityRequestActive(requestId)) {
-            setChapterQualityLoading(false);
-          }
-        }
-      };
-
-      void loadChapterQualityMetrics();
-
-      return () => {
-        chapterQualityRequestIdRef.current += 1;
-      };
-    }, [currentEditingChapterId, chapterQualityRefreshToken, onChapterQualityMetricsChange]);
+    const {
+      generatedAt: chapterQualityGeneratedAt,
+      loading: chapterQualityLoading,
+      metrics: chapterQualityMetrics,
+      profileSummary: chapterQualityProfileSummary,
+    } = useChapterQualityMetricsSession({
+      chapterId: currentEditingChapterId,
+      onMetricsChange: onChapterQualityMetricsChange,
+      refreshToken: chapterQualityRefreshToken,
+    });
 
     const activeSingleCreationPreset = useMemo(
       () => getCreationPresetByModes(selectedCreativeMode, selectedStoryFocus),

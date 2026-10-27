@@ -1,6 +1,8 @@
 pub(crate) mod service_owner;
 
-pub(crate) use service_owner::ChapterService;
+pub(crate) use service_owner::{
+    adjust_project_current_words, ChapterCreateAttributes, ChapterService,
+};
 
 #[cfg(test)]
 #[allow(unused_imports)]

@@ -32,6 +32,9 @@ use crate::services::chapter_regeneration_task_service::{
     create_full_regeneration_task, load_latest_chapter_analysis, mark_regeneration_task_completed,
     mark_regeneration_task_failed,
 };
+use crate::services::generation_contract_service::{
+    merge_generation_contract_history_summary, GenerationContractSnapshotV1,
+};
 use crate::services::generation_execution_audit_service::{
     build_generation_execution_audit, merge_generation_execution_audit, GenerationExecutionAuditV1,
 };
@@ -91,6 +94,7 @@ struct OwnedRegenerationStreamLaunchInput {
     prompt: String,
     ai_service: AIService,
     role_policy_context: PreparedRoleModelPolicyContext,
+    generation_contract: GenerationContractSnapshotV1,
     initial_events: Vec<OwnedRegenerationInitialEvent>,
     completion_message: String,
     task_created_event: Option<Value>,
@@ -271,6 +275,13 @@ fn merge_regeneration_audit(
     merge_generation_execution_audit(payload, audit).map_err(|error| error.to_string())
 }
 
+fn merge_regeneration_contract(
+    payload: &mut Value,
+    contract: &GenerationContractSnapshotV1,
+) -> Result<(), String> {
+    merge_generation_contract_history_summary(payload, contract).map_err(|error| error.to_string())
+}
+
 fn apply_owned_regeneration_initial_event(
     tracker: &mut SseProgress,
     step: &OwnedRegenerationInitialEvent,
@@ -313,6 +324,7 @@ where
             prompt,
             ai_service,
             role_policy_context,
+            generation_contract,
             initial_events,
             completion_message,
             task_created_event,
@@ -356,6 +368,15 @@ where
                 return;
             }
         };
+        if merge_regeneration_contract(&mut payload, &generation_contract).is_err() {
+            let _ = tx
+                .send(Ok(sse_error(
+                    "Failed to attach regeneration generation contract",
+                    500,
+                )))
+                .await;
+            return;
+        }
         if merge_regeneration_audit(&mut payload, &output.audit).is_err() {
             let _ = tx
                 .send(Ok(sse_error(
@@ -432,6 +453,7 @@ pub(crate) fn build_chapter_regeneration_stream_workflow_owner_contract() -> Val
                 "execute_regeneration_text_stream",
                 "collect_generation_candidate_output_tracked",
                 "build_generation_execution_audit",
+                "merge_regeneration_contract",
                 "merge_regeneration_audit",
                 "normalize_partial_regeneration_output",
                 "finalize_chapter_regeneration_result",
@@ -464,6 +486,22 @@ pub(crate) fn build_chapter_regeneration_stream_workflow_owner_contract() -> Val
                 "background_result_additive": true,
                 "chapter_content_persistence_unchanged": true,
                 "database_migration_required": false
+            },
+            "generation_contract_policy": {
+                "summary_owner": "merge_generation_contract_history_summary",
+                "workflow_owner": "merge_regeneration_contract",
+                "result_field": "story_packet",
+                "intent_kinds": [
+                    "chapter_regenerate",
+                    "chapter_partial_regenerate"
+                ],
+                "success_paths": [
+                    "full_stream",
+                    "partial_stream",
+                    "full_background_task",
+                    "partial_background_task"
+                ],
+                "safe_summary_only": true
             }
         },
         "source_map_policy": {
@@ -565,6 +603,7 @@ fn build_full_chapter_regeneration_stream_launch_input(
         prompt,
         ai_service,
         role_policy_context,
+        generation_contract,
         ..
     } = input;
 
@@ -573,6 +612,7 @@ fn build_full_chapter_regeneration_stream_launch_input(
         prompt,
         ai_service,
         role_policy_context,
+        generation_contract,
         initial_events: vec![
             OwnedRegenerationInitialEvent::Preparing {
                 message: Some("Building rewrite prompt...".to_string()),
@@ -607,6 +647,7 @@ fn build_full_chapter_regeneration_stream(
             prompt,
             ai_service,
             role_policy_context,
+            generation_contract,
             initial_events,
             completion_message,
             task_created_event,
@@ -677,6 +718,17 @@ fn build_full_chapter_regeneration_stream(
             }
         };
 
+        if merge_regeneration_contract(&mut payload, &generation_contract).is_err() {
+            let failed = build_full_regeneration_task_failed_event(&task_id);
+            let _ = tx.send(Ok(sse_json(&failed))).await;
+            let _ = tx
+                .send(Ok(sse_error(
+                    "Failed to attach regeneration generation contract",
+                    500,
+                )))
+                .await;
+            return;
+        }
         if merge_regeneration_audit(&mut payload, &output.audit).is_err() {
             let failed = build_full_regeneration_task_failed_event(&task_id);
             let _ = tx.send(Ok(sse_json(&failed))).await;
@@ -731,7 +783,7 @@ fn build_partial_chapter_regeneration_stream_launch_input(
         prompt,
         ai_service,
         role_policy_context,
-        ..
+        generation_contract,
     } = input;
 
     (
@@ -740,6 +792,7 @@ fn build_partial_chapter_regeneration_stream_launch_input(
             prompt,
             ai_service,
             role_policy_context,
+            generation_contract,
             initial_events: vec![
                 OwnedRegenerationInitialEvent::Preparing {
                     message: Some("Preparing rewrite context...".to_string()),
@@ -767,7 +820,7 @@ fn build_partial_chapter_regeneration_stream(
     build_owned_regeneration_stream(
         launch_input,
         move |tracker, progress: RegenerationChunkProgress| {
-            if progress.chunk_count % 5 == 0 {
+            if progress.chunk_count.is_multiple_of(5) {
                 Some(tracker.generating(
                     Some(&format!(
                         "Generating rewrite... {}/{} chars",
@@ -862,6 +915,15 @@ pub async fn execute_partial_regeneration_task(
             ),
         )
     })?;
+    merge_regeneration_contract(&mut payload, &launch_input.generation_contract).map_err(
+        |error| {
+            CreatePartialRegenerationStreamWorkflowError::Prepare(
+                PreparePartialRegenerationStreamError::Config(
+                    BuildRegenerationAiServiceError::InvalidConfig(error),
+                ),
+            )
+        },
+    )?;
     let audit = build_generation_execution_audit(
         &launch_input.role_policy_context.resolved_policy,
         &output.execution,
@@ -963,6 +1025,13 @@ pub async fn execute_chapter_regeneration_task(
             }
         };
 
+    merge_regeneration_contract(&mut payload, &launch_input.generation_contract).map_err(
+        |error| {
+            CreateChapterRegenerationStreamWorkflowError::Prepare(
+                BuildRegenerationAiServiceError::InvalidConfig(error),
+            )
+        },
+    )?;
     let audit = build_generation_execution_audit(
         &launch_input.role_policy_context.resolved_policy,
         &output.execution,
@@ -1071,7 +1140,7 @@ mod tests {
         build_partial_chapter_regeneration_stream_launch_input,
         describe_regeneration_finalize_error, finalize_chapter_regeneration_result,
         finalize_partial_regeneration_result, merge_regeneration_audit,
-        normalize_partial_regeneration_output,
+        merge_regeneration_contract, normalize_partial_regeneration_output,
         run_chapter_regeneration_stream_workflow_smoke_suite,
         CreateChapterRegenerationStreamWorkflowError, CreatePartialRegenerationStreamWorkflowError,
         CreateRegenerationStreamWorkflowError, FinalizePartialRegenerationError,
@@ -1120,7 +1189,11 @@ mod tests {
 
     fn build_test_full_generation_contract() -> GenerationContractSnapshotV1 {
         let target = GenerationTarget::chapter("project-1", "chapter-1");
-        let story_packet = StoryPacketV1::new("project-1", target.clone());
+        let mut story_packet = StoryPacketV1::new("project-1", target.clone());
+        story_packet.compatibility_metadata.insert(
+            "prompt".to_string(),
+            serde_json::json!("private full regeneration prompt"),
+        );
         let intent = GenerationIntentV1::new(GenerationIntentKind::ChapterRegenerate, target);
 
         build_generation_contract_snapshot(story_packet, intent)
@@ -1137,7 +1210,11 @@ mod tests {
                 selected_text: Some("选中的原始正文".to_string()),
             },
         );
-        let story_packet = StoryPacketV1::new("project-1", target.clone());
+        let mut story_packet = StoryPacketV1::new("project-1", target.clone());
+        story_packet.compatibility_metadata.insert(
+            "prompt".to_string(),
+            serde_json::json!("private partial regeneration prompt"),
+        );
         let intent =
             GenerationIntentV1::new(GenerationIntentKind::ChapterPartialRegenerate, target);
 
@@ -1245,6 +1322,72 @@ mod tests {
         assert!(payload.get("prompt").is_none());
         assert!(payload.get("authorization").is_none());
         assert!(payload.get("api_key").is_none());
+    }
+
+    #[test]
+    fn should_merge_full_and_partial_regeneration_contract_summaries_safely() {
+        let cases = [
+            (build_test_full_generation_contract(), "chapter_regenerate"),
+            (
+                build_test_partial_generation_contract(),
+                "chapter_partial_regenerate",
+            ),
+        ];
+
+        for (contract, expected_intent_kind) in cases {
+            let mut payload = serde_json::json!({
+                "content": "重生成正文",
+                "new_text": "局部重生成正文",
+                "task_id": "task-1",
+                "start_position": 12,
+                "end_position": 36,
+                "word_count": 2400,
+                "generation_execution_audit": {
+                    "existing": true
+                }
+            });
+
+            merge_regeneration_contract(&mut payload, &contract)
+                .expect("regeneration contract should merge additively");
+
+            assert_eq!(payload["content"], "重生成正文");
+            assert_eq!(payload["new_text"], "局部重生成正文");
+            assert_eq!(payload["task_id"], "task-1");
+            assert_eq!(payload["start_position"], 12);
+            assert_eq!(payload["end_position"], 36);
+            assert_eq!(payload["word_count"], 2400);
+            assert_eq!(payload["generation_execution_audit"]["existing"], true);
+            assert_eq!(
+                payload["story_packet"]["schema_version"],
+                "generation-contract/v1"
+            );
+            assert_eq!(
+                payload["story_packet"]["input_digest"],
+                contract.input_digest
+            );
+            assert_eq!(payload["story_packet"]["intent_kind"], expected_intent_kind);
+            assert_eq!(payload["story_packet"]["target"]["project_id"], "project-1");
+            let summary = payload["story_packet"]
+                .as_object()
+                .expect("generation contract summary should be an object");
+            assert_eq!(summary.len(), 5);
+            for field in [
+                "schema_version",
+                "input_digest",
+                "target",
+                "intent_kind",
+                "sources",
+            ] {
+                assert!(summary.contains_key(field));
+            }
+
+            let serialized = serde_json::to_string(&payload)
+                .expect("regeneration result payload should serialize");
+            assert!(!serialized.contains("private full regeneration prompt"));
+            assert!(!serialized.contains("private partial regeneration prompt"));
+            assert!(!serialized.contains("authorization"));
+            assert!(!serialized.contains("api_key"));
+        }
     }
 
     #[test]
@@ -1415,6 +1558,21 @@ mod tests {
             "result"
         );
         assert_eq!(
+            contract["behavior_contract"]["generation_contract_policy"]["result_field"],
+            "story_packet"
+        );
+        assert_eq!(
+            contract["behavior_contract"]["generation_contract_policy"]["success_paths"]
+                .as_array()
+                .expect("generation contract success paths")
+                .len(),
+            4
+        );
+        assert_eq!(
+            contract["behavior_contract"]["generation_contract_policy"]["safe_summary_only"],
+            true
+        );
+        assert_eq!(
             contract["behavior_contract"]["execution_audit_policy"]
                 ["chapter_content_persistence_unchanged"],
             true
@@ -1549,25 +1707,8 @@ mod tests {
     fn should_build_full_chapter_regeneration_stream_launch_input_contract() {
         let launch_input = build_full_chapter_regeneration_stream_launch_input(
             FullChapterRegenerationStreamInput {
-                chapter: crate::models::chapter::Model {
-                    id: "chapter-1".to_string(),
-                    project_id: "project-1".to_string(),
-                    title: "测试章节".to_string(),
-                    chapter_number: 1,
-                    content: Some("原始内容".to_string()),
-                    summary: None,
-                    word_count: 2400,
-                    status: "draft".to_string(),
-                    outline_id: None,
-                    sub_index: 0,
-                    expansion_plan: None,
-                    created_at: Default::default(),
-                    updated_at: Some(Default::default()),
-                },
-                user_id: "user-1".to_string(),
                 request: crate::services::chapter_regeneration_prepare_service::FullChapterRegenerationStreamRequest::default(),
                 resolved_style_id: None,
-                chapter_id: "chapter-1".to_string(),
                 chapter_word_count: 2400,
                 prompt: "prompt".to_string(),
                 ai_service: crate::ai::service::AIService::new(AIConfig::default()),
@@ -1584,6 +1725,14 @@ mod tests {
         assert_eq!(launch_input.task_label, "Chapter Rewrite");
         assert_eq!(launch_input.prompt, "prompt");
         assert_eq!(launch_input.completion_message, "Rewrite complete");
+        assert_eq!(
+            launch_input.generation_contract.generation_intent.kind,
+            GenerationIntentKind::ChapterRegenerate
+        );
+        assert!(launch_input
+            .generation_contract
+            .input_digest
+            .starts_with("sha256:"));
         assert_eq!(launch_input.initial_events.len(), 2);
         assert!(matches!(
             &launch_input.initial_events[0],
@@ -1633,6 +1782,14 @@ mod tests {
         assert_eq!(launch_input.task_label, "Partial Rewrite");
         assert_eq!(launch_input.prompt, "prompt");
         assert_eq!(launch_input.completion_message, "Rewrite complete");
+        assert_eq!(
+            launch_input.generation_contract.generation_intent.kind,
+            GenerationIntentKind::ChapterPartialRegenerate
+        );
+        assert!(launch_input
+            .generation_contract
+            .input_digest
+            .starts_with("sha256:"));
         assert_eq!(launch_input.initial_events.len(), 2);
         assert!(matches!(
             &launch_input.initial_events[0],

@@ -28,23 +28,23 @@ export default defineConfig([
         paths: [
           {
             name: '../services/api',
-            message: '请改为从 ../services/modularApi 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
+            message: '请直接从 ../services/core/httpClient 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
           },
           {
             name: '../../services/api',
-            message: '请改为从 ../../services/modularApi 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
+            message: '请直接从 ../../services/core/httpClient 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
           },
           {
             name: './services/api',
-            message: '请改为从 ./services/modularApi 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
+            message: '请直接从 ./services/core/httpClient 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
           },
           {
             name: '@/services/api',
-            message: '请改为从 @/services/modularApi 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
+            message: '请直接从 @/services/core/httpClient 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
           },
           {
             name: 'src/services/api',
-            message: '请改为从 src/services/modularApi 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
+            message: '请直接从 src/services/core/httpClient 或对应 modules/* 导入；services/api.ts 仅保留兼容用途。',
           },
         ],
       }],

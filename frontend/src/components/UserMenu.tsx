@@ -1,12 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Dropdown, Avatar, Space, Typography, message, Modal, Form, Input, Button, theme } from 'antd';
 import { UserOutlined, LogoutOutlined, TeamOutlined, CrownOutlined, LockOutlined } from '@ant-design/icons';
-import { authApi } from '../services/modularApi';
+import { authApi } from '../services/modules/auth';
 import { clearAuthStatusCache } from '../utils/authStatus';
+import { sessionManager } from '../utils/sessionManager';
 import type { User } from '../types';
 import type { MenuProps } from 'antd';
 import { useNavigate } from 'react-router-dom';
 import { designDisplayFont } from '../theme/themeConfig';
+import { getApiErrorMessage } from '../utils/httpError';
 
 const { Text } = Typography;
 const passwordGuideSteps = [
@@ -73,11 +75,7 @@ export default function UserMenu({ showFullInfo = false, compact = false }: User
     return mountedRef.current && ref.current === requestId;
   }, []);
 
-  useEffect(() => {
-    void loadCurrentUser();
-  }, []);
-
-  const loadCurrentUser = async () => {
+  const loadCurrentUser = useCallback(async () => {
     const requestId = beginRequest(userRequestIdRef);
     try {
       const user = await authApi.getCurrentUser();
@@ -91,10 +89,15 @@ export default function UserMenu({ showFullInfo = false, compact = false }: User
       }
       console.error('获取用户信息失败:', error);
     }
-  };
+  }, [beginRequest, isRequestActive]);
+
+  useEffect(() => {
+    void loadCurrentUser();
+  }, [loadCurrentUser]);
 
   const handleLogout = async () => {
     const requestId = beginRequest(logoutRequestIdRef);
+    sessionManager.stop();
     try {
       await authApi.logout();
       if (!isRequestActive(logoutRequestIdRef, requestId)) {
@@ -107,6 +110,7 @@ export default function UserMenu({ showFullInfo = false, compact = false }: User
       if (!isRequestActive(logoutRequestIdRef, requestId)) {
         return;
       }
+      sessionManager.start();
       console.error('退出登录失败:', error);
       message.error('退出登录失败');
     }
@@ -136,8 +140,7 @@ export default function UserMenu({ showFullInfo = false, compact = false }: User
         return;
       }
       console.error('修改密码失败:', error);
-      const err = error as { response?: { data?: { detail?: string } } };
-      message.error(err.response?.data?.detail || '修改密码失败');
+      message.error(getApiErrorMessage(error, '修改密码失败'));
     } finally {
       if (isRequestActive(passwordRequestIdRef, requestId)) {
         setChangingPassword(false);

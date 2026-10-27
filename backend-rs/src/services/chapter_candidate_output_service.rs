@@ -155,6 +155,7 @@ where
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_generation_candidate_output_from_stream<S, F, Fut>(
     stream: S,
     candidate_index: i64,
@@ -211,6 +212,7 @@ where
     .map(|collected| collected.output)
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_generation_candidate_output_from_tracked_stream<F, Fut>(
     tracked_stream: TrackedAIStream,
     candidate_index: i64,

@@ -132,7 +132,7 @@ impl SseProgress {
     }
 
     pub fn preparing(&mut self, message: Option<&str>) -> Event {
-        let progress = self.current_progress.max(15).min(20);
+        let progress = self.current_progress.clamp(15, 20);
         self.current_progress = progress;
         let msg = message.unwrap_or("准备中...");
         sse_progress(msg, progress, "processing")

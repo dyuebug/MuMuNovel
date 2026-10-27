@@ -2,14 +2,16 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Card, Button, Space, Typography, message, Progress, Tag, theme } from 'antd';
 import { CheckCircleOutlined, LoadingOutlined } from '@ant-design/icons';
-import { wizardStreamApi } from '../services/modularApi';
-import { backgroundTaskApi, type BackgroundTaskStatus } from '../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
+import type { BackgroundTaskStatus } from '../services/modules/backgroundTasks';
+import { trackedWizardStreamApi as wizardStreamApi } from '../features/projects/wizard/trackedClient';
 import { useBackgroundTaskStore } from '../store/backgroundTasks';
 import { formatBackgroundTaskError, waitForBackgroundTaskCompletion } from '../utils/taskPolling';
 import { isRequestCancelledError } from '../services/core/httpClient';
 import { isProjectWizardCompleted } from '../utils/projectWizardState';
 import type { SSEClientOptions } from '../utils/sseClient';
-import type { ApiError, CreativeMode, PlotStage, QualityPreset, ResearchAssetSummary, StoryFocus } from '../types';
+import type { CreativeMode, PlotStage, QualityPreset, ResearchAssetSummary, StoryFocus } from '../types';
+import { getApiErrorMessage } from '../utils/httpError';
 import { designDisplayFont } from '../theme/themeConfig';
 import { ModelOutputPanel } from './ModelOutputPanel';
 import { useModelOutputStream } from '../hooks/useModelOutputStream';
@@ -606,9 +608,7 @@ export const AIProjectGenerator: React.FC<AIProjectGeneratorProps> = ({
         cancelledError.code = 'TASK_CANCELLED';
         return cancelledError;
       }
-      const apiError = error as ApiError;
-      const errorMessage = apiError.response?.data?.detail || apiError.message || fallbackMessage;
-      return new Error(errorMessage);
+      return new Error(getApiErrorMessage(error, fallbackMessage));
     },
     resolveValue: (latestTask) => ((latestTask.result as T) ?? (true as T)),
   });
@@ -806,8 +806,7 @@ export const AIProjectGenerator: React.FC<AIProjectGeneratorProps> = ({
         operationLockRef.current = false;
         return;
       }
-      const apiError = error as ApiError;
-      const errorMsg = apiError.response?.data?.detail || apiError.message || '恢复世界观任务失败';
+      const errorMsg = getApiErrorMessage(error, '恢复世界观任务失败');
       console.error('Failed to resume world-building task:', errorMsg);
       setErrorDetails(errorMsg);
       message.error('恢复世界观任务失败：' + errorMsg);
@@ -939,8 +938,7 @@ export const AIProjectGenerator: React.FC<AIProjectGeneratorProps> = ({
         operationLockRef.current = false;
         return;
       }
-      const apiError = error as ApiError;
-      const errorMsg = apiError.response?.data?.detail || apiError.message || '未知错误';
+      const errorMsg = getApiErrorMessage(error, '未知错误');
       console.error('恢复生成失败:', errorMsg);
       setErrorDetails(errorMsg);
       message.error('恢复生成失败：' + errorMsg);
@@ -1182,8 +1180,7 @@ export const AIProjectGenerator: React.FC<AIProjectGeneratorProps> = ({
         operationLockRef.current = false;
         return;
       }
-      const apiError = error as ApiError;
-      const errorMsg = apiError.response?.data?.detail || apiError.message || '未知错误';
+      const errorMsg = getApiErrorMessage(error, '未知错误');
       console.error('创建项目失败:', errorMsg);
       setErrorDetails(errorMsg);
       message.error('创建项目失败：' + errorMsg);

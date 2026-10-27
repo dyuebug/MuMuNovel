@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Button, Card, Statistic, Row, Col, message, theme, Tag, Space, Typography } from 'antd';
 import { CheckOutlined, CloseOutlined, SwapOutlined } from '@ant-design/icons';
 import ReactDiffViewer from 'react-diff-viewer-continued';
-import { chapterApi } from '../services/modularApi';
+import { trackedChapterApi } from '../features/chapters/trackedClient';
 import type { ChapterCandidateDraftQualityEvidence, ChapterCandidateDraftQualityFacet, ChapterCandidateDraftQualityHighlights } from '../types';
 import { designDisplayFont } from '../theme/themeConfig';
 
@@ -406,7 +406,7 @@ const ChapterContentComparison: React.FC<ChapterContentComparisonProps> = ({
           if (!mountedRef.current || applyRequestIdRef.current !== requestId) {
             return;
           }
-          await chapterApi.triggerChapterAnalysis(chapterId, projectId);
+          await trackedChapterApi.triggerChapterAnalysis(chapterId, projectId);
           if (!mountedRef.current || applyRequestIdRef.current !== requestId) {
             return;
           }

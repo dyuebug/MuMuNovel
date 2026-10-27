@@ -19,7 +19,7 @@ use super::restore_owner::PreparedSingleChapterGenerationRestoredRuntimeLaunch;
 pub(crate) enum SingleGenerationBackgroundWriteWorkflowEntry {
     ExistingTaskPayload(Value),
     Launch(
-        crate::services::chapter_single_generation_background_launch_service::PreparedSingleGenerationBackgroundLaunchParts,
+        Box<crate::services::chapter_single_generation_background_launch_service::PreparedSingleGenerationBackgroundLaunchParts>,
     ),
 }
 
@@ -68,7 +68,7 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
         )
         .await?;
 
-        Ok(Self::Launch(launch_parts))
+        Ok(Self::Launch(Box::new(launch_parts)))
     }
 
     pub(crate) async fn persist_and_dispatch(
@@ -80,7 +80,7 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
         match self {
             Self::ExistingTaskPayload(payload) => Ok(payload),
             Self::Launch(launch_parts) => {
-                launch_parts
+                (*launch_parts)
                     .persist_and_dispatch(db, candidate_gateway_config, now)
                     .await
             }
@@ -101,7 +101,7 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
         request_runtime_state: crate::services::chapter_generation_execution_contract_service::BatchGenerationRequestRuntimeState,
         runtime_state_payload: Value,
     ) -> Self {
-        Self::Launch(
+        Self::Launch(Box::new(
             crate::services::chapter_single_generation_background_launch_service::build_background_launch_parts_from_prepared_request(
                 task_id,
                 user_id,
@@ -110,7 +110,7 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
                 request_runtime_state,
                 runtime_state_payload,
             ),
-        )
+        ))
     }
 }
 

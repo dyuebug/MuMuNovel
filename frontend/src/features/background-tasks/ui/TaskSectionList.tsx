@@ -12,7 +12,7 @@ import {
   getTaskDisplayMessage,
   getTaskStatusMeta,
 } from '../../../components/backgroundTaskPresentation';
-import { getBatchManualReviewInfo } from '../../../services/modularApi';
+import { getBatchManualReviewInfo } from '../model/chapterTaskProjection';
 import { getTaskTypeLabel } from '../../../store/backgroundTasks';
 import { formatActiveStoryRepairLabel } from '../../../utils/activeStoryRepair';
 

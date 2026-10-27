@@ -9,7 +9,8 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    Set, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -138,6 +139,84 @@ fn build_organizations_route_owner_contract() -> Value {
 
 struct OrganizationService;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrganizationAttributes<'a> {
+    parent_org_id: Option<&'a str>,
+    level: Option<i32>,
+    power_level: Option<i32>,
+    location: Option<&'a str>,
+    motto: Option<&'a str>,
+    color: Option<&'a str>,
+}
+
+impl<'a> OrganizationAttributes<'a> {
+    fn from_create_request(request: &'a CreateRequest) -> Self {
+        Self {
+            parent_org_id: request.parent_org_id.as_deref(),
+            level: request.level,
+            power_level: request.power_level,
+            location: request.location.as_deref(),
+            motto: request.motto.as_deref(),
+            color: request.color.as_deref(),
+        }
+    }
+
+    fn from_update_request(request: &'a UpdateRequest) -> Self {
+        Self {
+            parent_org_id: request.parent_org_id.as_deref(),
+            level: request.level,
+            power_level: request.power_level,
+            location: request.location.as_deref(),
+            motto: request.motto.as_deref(),
+            color: request.color.as_deref(),
+        }
+    }
+
+    fn build_create_active_model(
+        self,
+        id: String,
+        project_id: &str,
+        character_id: &str,
+        now: chrono::NaiveDateTime,
+    ) -> organization::ActiveModel {
+        organization::ActiveModel {
+            id: Set(id),
+            character_id: Set(character_id.to_string()),
+            project_id: Set(project_id.to_string()),
+            parent_org_id: Set(self.parent_org_id.map(str::to_string)),
+            level: Set(self.level.unwrap_or(0)),
+            power_level: Set(self.power_level.unwrap_or(50)),
+            member_count: Set(0),
+            location: Set(self.location.map(str::to_string)),
+            motto: Set(self.motto.map(str::to_string)),
+            color: Set(self.color.map(str::to_string)),
+            created_at: Set(now),
+            updated_at: Set(Some(now)),
+        }
+    }
+
+    fn apply_to_active_model(self, active: &mut organization::ActiveModel) {
+        if let Some(value) = self.parent_org_id {
+            active.parent_org_id = Set(Some(value.to_string()));
+        }
+        if let Some(value) = self.level {
+            active.level = Set(value);
+        }
+        if let Some(value) = self.power_level {
+            active.power_level = Set(value);
+        }
+        if let Some(value) = self.location {
+            active.location = Set(Some(value.to_string()));
+        }
+        if let Some(value) = self.motto {
+            active.motto = Set(Some(value.to_string()));
+        }
+        if let Some(value) = self.color {
+            active.color = Set(Some(value.to_string()));
+        }
+    }
+}
+
 impl OrganizationService {
     async fn verify_project_access(
         db: &DatabaseConnection,
@@ -158,31 +237,18 @@ impl OrganizationService {
         project_id: &str,
         character_id: &str,
         user_id: &str,
-        parent_org_id: Option<&str>,
-        level: Option<i32>,
-        power_level: Option<i32>,
-        location: Option<&str>,
-        motto: Option<&str>,
-        color: Option<&str>,
+        attributes: OrganizationAttributes<'_>,
     ) -> Result<Option<organization::Model>, String> {
         if !Self::verify_project_access(db, project_id, user_id).await? {
             return Ok(None);
         }
         let now = Utc::now().naive_utc();
-        let model = organization::ActiveModel {
-            id: Set(Uuid::new_v4().to_string()),
-            character_id: Set(character_id.to_string()),
-            project_id: Set(project_id.to_string()),
-            parent_org_id: Set(parent_org_id.map(|value| value.to_string())),
-            level: Set(level.unwrap_or(0)),
-            power_level: Set(power_level.unwrap_or(50)),
-            member_count: Set(0),
-            location: Set(location.map(|value| value.to_string())),
-            motto: Set(motto.map(|value| value.to_string())),
-            color: Set(color.map(|value| value.to_string())),
-            created_at: Set(now),
-            updated_at: Set(Some(now)),
-        };
+        let model = attributes.build_create_active_model(
+            Uuid::new_v4().to_string(),
+            project_id,
+            character_id,
+            now,
+        );
         model
             .insert(db)
             .await
@@ -231,36 +297,14 @@ impl OrganizationService {
         db: &DatabaseConnection,
         org_id: &str,
         user_id: &str,
-        parent_org_id: Option<&str>,
-        level: Option<i32>,
-        power_level: Option<i32>,
-        location: Option<&str>,
-        motto: Option<&str>,
-        color: Option<&str>,
+        attributes: OrganizationAttributes<'_>,
     ) -> Result<Option<organization::Model>, String> {
         let existing = Self::get(db, org_id, user_id).await?;
         let Some(model) = existing else {
             return Ok(None);
         };
         let mut active: organization::ActiveModel = model.into();
-        if let Some(value) = parent_org_id {
-            active.parent_org_id = Set(Some(value.to_string()));
-        }
-        if let Some(value) = level {
-            active.level = Set(value);
-        }
-        if let Some(value) = power_level {
-            active.power_level = Set(value);
-        }
-        if let Some(value) = location {
-            active.location = Set(Some(value.to_string()));
-        }
-        if let Some(value) = motto {
-            active.motto = Set(Some(value.to_string()));
-        }
-        if let Some(value) = color {
-            active.color = Set(Some(value.to_string()));
-        }
+        attributes.apply_to_active_model(&mut active);
         active.updated_at = Set(Some(Utc::now().naive_utc()));
         active
             .update(db)
@@ -501,6 +545,29 @@ fn build_organization_generation_user_input(body: &GenerateOrganizationRequest) 
     )
 }
 
+async fn persist_generated_organization(
+    db: &DatabaseConnection,
+    character_model: character::ActiveModel,
+    organization_model: organization::ActiveModel,
+    history_model: generation_history::ActiveModel,
+) -> Result<(), DbErr> {
+    let transaction = db.begin().await?;
+    let write_result = async {
+        character_model.insert(&transaction).await?;
+        organization_model.insert(&transaction).await?;
+        history_model.insert(&transaction).await?;
+        Ok::<(), DbErr>(())
+    }
+    .await;
+
+    if let Err(error) = write_result {
+        let _ = transaction.rollback().await;
+        return Err(error);
+    }
+
+    transaction.commit().await
+}
+
 pub(crate) async fn generate_organization_task(
     db: &DatabaseConnection,
     user_id: &str,
@@ -580,7 +647,7 @@ pub(crate) async fn generate_organization_task(
     let character_id = Uuid::new_v4().to_string();
     let organization_id = Uuid::new_v4().to_string();
 
-    character::ActiveModel {
+    let character_model = character::ActiveModel {
         id: Set(character_id.clone()),
         project_id: Set(project_model.id.clone()),
         name: Set(name.clone()),
@@ -606,12 +673,9 @@ pub(crate) async fn generate_organization_task(
         traits: Set(Some(traits)),
         created_at: Set(now),
         updated_at: Set(Some(now)),
-    }
-    .insert(db)
-    .await
-    .map_err(|error| GenerateOrganizationTaskError::Internal(error.to_string()))?;
+    };
 
-    organization::ActiveModel {
+    let organization_model = organization::ActiveModel {
         id: Set(organization_id),
         character_id: Set(character_id.clone()),
         project_id: Set(project_model.id.clone()),
@@ -624,12 +688,9 @@ pub(crate) async fn generate_organization_task(
         color: Set(color),
         created_at: Set(now),
         updated_at: Set(Some(now)),
-    }
-    .insert(db)
-    .await
-    .map_err(|error| GenerateOrganizationTaskError::Internal(error.to_string()))?;
+    };
 
-    generation_history::ActiveModel {
+    let history_model = generation_history::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         project_id: Set(project_model.id),
         chapter_id: Set(None),
@@ -639,10 +700,10 @@ pub(crate) async fn generate_organization_task(
         tokens_used: Set(None),
         generation_time: Set(None),
         created_at: Set(Some(now)),
-    }
-    .insert(db)
-    .await
-    .map_err(|error| GenerateOrganizationTaskError::Internal(error.to_string()))?;
+    };
+    persist_generated_organization(db, character_model, organization_model, history_model)
+        .await
+        .map_err(|error| GenerateOrganizationTaskError::Internal(error.to_string()))?;
 
     Ok(json!({
         "character": {
@@ -826,12 +887,7 @@ async fn create_org(
         &body.project_id,
         &body.character_id,
         &claims.sub,
-        body.parent_org_id.as_deref(),
-        body.level,
-        body.power_level,
-        body.location.as_deref(),
-        body.motto.as_deref(),
-        body.color.as_deref(),
+        OrganizationAttributes::from_create_request(&body),
     )
     .await
     {
@@ -915,12 +971,7 @@ async fn update_org(
         &db,
         &org_id,
         &claims.sub,
-        body.parent_org_id.as_deref(),
-        body.level,
-        body.power_level,
-        body.location.as_deref(),
-        body.motto.as_deref(),
-        body.color.as_deref(),
+        OrganizationAttributes::from_update_request(&body),
     )
     .await
     {
@@ -1205,14 +1256,151 @@ pub fn routes() -> Router {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+    use sea_orm::{ConnectionTrait, Database, DbBackend, EntityTrait, Schema, Set};
     use serde_json::json;
 
+    use crate::models::{character, generation_history, organization};
+
     use super::{
-        build_organizations_route_owner_contract, GenerateOrganizationTaskError,
+        build_organizations_route_owner_contract, persist_generated_organization, CreateRequest,
+        GenerateOrganizationTaskError, OrganizationAttributes, UpdateRequest,
         ORGANIZATIONS_DETAIL_ROUTE, ORGANIZATIONS_GENERATE_STREAM_ROUTE,
         ORGANIZATIONS_LIST_CREATE_ROUTE, ORGANIZATIONS_MEMBERS_ROUTE,
         ORGANIZATIONS_MEMBER_DETAIL_ROUTE, ORGANIZATIONS_PROJECT_LIST_ROUTE,
     };
+
+    #[tokio::test]
+    async fn generated_organization_persistence_rolls_back_when_history_insert_fails() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect organization persistence test database");
+        let builder = DbBackend::Sqlite;
+        let schema = Schema::new(builder);
+        for statement in [
+            builder.build(&schema.create_table_from_entity(character::Entity)),
+            builder.build(&schema.create_table_from_entity(organization::Entity)),
+        ] {
+            db.execute(statement)
+                .await
+                .expect("create organization persistence test table");
+        }
+
+        let now = Utc::now().naive_utc();
+        let character_id = "generated-organization-character".to_string();
+        let error = persist_generated_organization(
+            &db,
+            character::ActiveModel {
+                id: Set(character_id.clone()),
+                project_id: Set("project-1".to_string()),
+                name: Set("玄灯司".to_string()),
+                age: Set(None),
+                gender: Set(None),
+                is_organization: Set(true),
+                role_type: Set(Some("supporting".to_string())),
+                personality: Set(None),
+                background: Set(None),
+                appearance: Set(None),
+                relationships: Set(None),
+                organization_type: Set(Some("监察机构".to_string())),
+                organization_purpose: Set(None),
+                organization_members: Set(Some("[]".to_string())),
+                status: Set("active".to_string()),
+                status_changed_chapter: Set(None),
+                current_state: Set(None),
+                state_updated_chapter: Set(None),
+                main_career_id: Set(None),
+                main_career_stage: Set(None),
+                sub_careers: Set(None),
+                avatar_url: Set(None),
+                traits: Set(Some("[]".to_string())),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            },
+            organization::ActiveModel {
+                id: Set("generated-organization".to_string()),
+                character_id: Set(character_id),
+                project_id: Set("project-1".to_string()),
+                parent_org_id: Set(None),
+                level: Set(0),
+                power_level: Set(50),
+                member_count: Set(0),
+                location: Set(None),
+                motto: Set(None),
+                color: Set(None),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            },
+            generation_history::ActiveModel {
+                id: Set("generated-organization-history".to_string()),
+                project_id: Set("project-1".to_string()),
+                chapter_id: Set(None),
+                prompt: Set(Some("prompt".to_string())),
+                generated_content: Set(Some("{}".to_string())),
+                model: Set(Some("model-1".to_string())),
+                tokens_used: Set(None),
+                generation_time: Set(None),
+                created_at: Set(Some(now)),
+            },
+        )
+        .await
+        .expect_err("missing history table should fail the transaction");
+
+        let error_message = error.to_string();
+        assert!(error_message.contains("no such table"));
+        assert!(error_message.contains("generation_history"));
+        assert!(character::Entity::find().all(&db).await.unwrap().is_empty());
+        assert!(organization::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn organization_attributes_preserve_create_and_update_request_values() {
+        let create = CreateRequest {
+            project_id: "project-1".to_string(),
+            character_id: "character-1".to_string(),
+            parent_org_id: Some("parent-1".to_string()),
+            level: Some(3),
+            power_level: Some(72),
+            location: Some("北境".to_string()),
+            motto: Some("守望".to_string()),
+            color: Some("#123456".to_string()),
+        };
+        let update = UpdateRequest {
+            parent_org_id: None,
+            level: Some(4),
+            power_level: None,
+            location: Some("中州".to_string()),
+            motto: None,
+            color: Some("#654321".to_string()),
+        };
+
+        assert_eq!(
+            OrganizationAttributes::from_create_request(&create),
+            OrganizationAttributes {
+                parent_org_id: Some("parent-1"),
+                level: Some(3),
+                power_level: Some(72),
+                location: Some("北境"),
+                motto: Some("守望"),
+                color: Some("#123456"),
+            }
+        );
+        assert_eq!(
+            OrganizationAttributes::from_update_request(&update),
+            OrganizationAttributes {
+                parent_org_id: None,
+                level: Some(4),
+                power_level: None,
+                location: Some("中州"),
+                motto: None,
+                color: Some("#654321"),
+            }
+        );
+    }
 
     #[test]
     fn organization_task_error_display_keeps_project_access_message() {

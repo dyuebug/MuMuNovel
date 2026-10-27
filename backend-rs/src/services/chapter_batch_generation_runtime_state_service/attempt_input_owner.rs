@@ -10,7 +10,8 @@ use crate::services::chapter_generation_runtime_service::snapshot_persistence_ow
     build_chapter_generation_snapshot_owner_contract, load_chapter_generation_snapshot,
 };
 use crate::services::chapter_generation_runtime_service::{
-    generate_and_persist_batch_chapter_content_with_candidate_route_gateway, GeneratedChapterResult,
+    generate_and_persist_batch_chapter_content_with_candidate_route_gateway,
+    ChapterGenerationRuntimeRequest, GeneratedChapterResult,
 };
 use crate::services::chapter_single_generation_prepare_service::research_payload_owner::build_single_chapter_research_provider_payload;
 use crate::services::chapter_single_generation_prepare_service::SingleChapterGenerationTarget;
@@ -45,7 +46,7 @@ pub(crate) fn build_batch_generation_attempt_input_owner_contract() -> Value {
             ],
             "execute_entrypoints": [
                 "BatchGenerationAttemptInputPlan::execute",
-                "generate_and_persist_chapter_content_with_candidate_route_gateway"
+                "generate_and_persist_batch_chapter_content_with_candidate_route_gateway"
             ],
             "state_contract": {
                 "snapshot_restore_owner": "attempt input restores compat options from persisted runtime snapshot before prompt/provider assembly",
@@ -105,15 +106,13 @@ impl BatchGenerationAttemptInputPlan {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn resolve_compat_options(
-        db: &DatabaseConnection,
-        task_id: &str,
+    pub(crate) fn resolve_compat_options(
         base_compat_options: &SingleChapterGenerationCompatOptions,
+        persisted_runtime_context: &BatchGenerationPersistedRuntimeContext,
     ) -> SingleChapterGenerationCompatOptions {
-        let persisted_runtime_context = Self::load_persisted_runtime_context(db, task_id).await;
         restore_batch_generation_runtime_compat_options_from_persisted_runtime_context(
             base_compat_options,
-            &persisted_runtime_context,
+            persisted_runtime_context,
         )
     }
 
@@ -125,10 +124,7 @@ impl BatchGenerationAttemptInputPlan {
     ) -> Result<Self, String> {
         let persisted_runtime_context = Self::load_persisted_runtime_context(db, task_id).await;
         let resolved_compat_options =
-            restore_batch_generation_runtime_compat_options_from_persisted_runtime_context(
-                &session.compat_options,
-                &persisted_runtime_context,
-            );
+            Self::resolve_compat_options(&session.compat_options, &persisted_runtime_context);
         let generation_contract_snapshot = persisted_runtime_context
             .generation_contract_snapshot()
             .cloned();
@@ -170,13 +166,16 @@ impl BatchGenerationAttemptInputPlan {
             db,
             &session.user_id,
             &chapter_model.id,
-            session.target_word_count,
-            provider_payload,
-            &prompt_overrides,
-            session.ai_config.clone(),
-            session.candidate_gateway_config.clone(),
+            ChapterGenerationRuntimeRequest {
+                ai_config: session.ai_config.clone(),
+                target_word_count: session.target_word_count,
+                provider_payload,
+                overrides: &prompt_overrides,
+                additional_guidance: None,
+                gateway_config: session.candidate_gateway_config.clone(),
+                role_policy_context: session.role_policy_context.clone(),
+            },
             generation_contract_snapshot.as_ref(),
-            session.role_policy_context.clone(),
         )
         .await
     }
@@ -190,19 +189,6 @@ impl BatchGenerationAttemptInputPlan {
             provider_payload,
             prompt_overrides,
             generation_contract_snapshot: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_sources_with_generation_contract(
-        provider_payload: crate::services::chapter_generation_prompt_service::PromptContextProviderPayload,
-        prompt_overrides: crate::services::chapter_generation_prompt_service::ChapterGenerationPromptOverrides,
-        generation_contract_snapshot: GenerationContractSnapshotV1,
-    ) -> Self {
-        Self {
-            provider_payload,
-            prompt_overrides,
-            generation_contract_snapshot: Some(generation_contract_snapshot),
         }
     }
 }

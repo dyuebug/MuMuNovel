@@ -664,9 +664,9 @@ impl BatchGenerationStreamCursor {
         } else {
             BatchGenerationStreamEventResolution::Continue {
                 events,
-                next_cursor: Self {
+                next_cursor: Box::new(Self {
                     observation: Some(next_observation),
-                },
+                }),
             }
         })
     }
@@ -676,7 +676,7 @@ impl BatchGenerationStreamCursor {
 pub(crate) enum BatchGenerationStreamEventResolution {
     Continue {
         events: Vec<Value>,
-        next_cursor: BatchGenerationStreamCursor,
+        next_cursor: Box<BatchGenerationStreamCursor>,
     },
     Close {
         events: Vec<Value>,
@@ -786,7 +786,7 @@ pub(crate) fn build_batch_generation_status_stream(
                         next_cursor,
                     } => {
                         send_stream_events(&tx, events).await;
-                        cursor = next_cursor;
+                        cursor = *next_cursor;
                         idle_poll_count = 0;
                     }
                     BatchGenerationStreamEventResolution::Close { events } => {

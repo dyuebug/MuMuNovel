@@ -16,6 +16,7 @@ use crate::services::chapter_batch_generation_task_payload_base_service::{
     build_batch_generation_task_response_payload_from_runtime_parts,
     BatchGenerationCommandProgressSummary, BatchGenerationTaskKind,
     BatchGenerationTaskResponsePayloadOptions, BatchGenerationTaskResponseQualityPayload,
+    BatchGenerationTaskRuntimePayloadContext,
 };
 use crate::services::chapter_candidate_route_gateway_service::ChapterCandidateRouteGatewayConfig;
 use crate::services::chapter_generation_execution_contract_service::{
@@ -37,8 +38,8 @@ use super::{
     merge_batch_generation_runtime_state, persist_batch_generation_runtime_snapshot_replace,
     project_merged_batch_generation_runtime_state, upsert_batch_generation_runtime_snapshot,
     BatchGenerationExecutionInput, BatchGenerationResumeTaskResetMutationPlan,
-    BatchGenerationSnapshotStage, BatchGenerationTaskStage, ResumeBatchGenerationCommandState,
-    ResumeResetSemantics,
+    BatchGenerationSnapshotStage, BatchGenerationStepProgress, BatchGenerationTaskStage,
+    BatchGenerationTaskStageMutation, ResumeBatchGenerationCommandState, ResumeResetSemantics,
 };
 
 pub(crate) fn build_batch_generation_startup_and_command_projection_owner_contract() -> Value {
@@ -247,12 +248,14 @@ impl BatchGenerationQueuedSnapshotPlan {
             BatchGenerationTaskKind::Batch
         };
         let payload = build_batch_generation_task_response_payload_from_runtime_parts(
-            batch_id,
-            batch_generation_task_type(task_kind),
-            project_id,
-            "pending",
-            None,
-            None,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                batch_id,
+                batch_generation_task_type(task_kind),
+                project_id,
+                "pending",
+                None,
+                None,
+            ),
             Some(&self.runtime_state),
             BatchGenerationTaskResponsePayloadOptions {
                 quality_payload: Some(BatchGenerationTaskResponseQualityPayload::Batch {
@@ -526,12 +529,13 @@ impl BatchGenerationCancelledPersistencePlan {
         let mut active: batch_generation_task::ActiveModel = task_model.into();
         BatchGenerationTaskStage::Cancelled.apply_to_active_model(
             &mut active,
-            None,
-            None,
-            completed_chapters,
-            total_chapters,
-            None,
-            Utc::now().naive_utc(),
+            BatchGenerationTaskStageMutation::new(
+                None,
+                None,
+                BatchGenerationStepProgress::new(completed_chapters, total_chapters),
+                None,
+                Utc::now().naive_utc(),
+            ),
         );
 
         let update_result = batch_generation_task::Entity::update_many()
@@ -762,12 +766,14 @@ impl BatchGenerationResumeResetPersistencePlan {
             }
         };
         let payload = build_batch_generation_task_response_payload_from_runtime_parts(
-            command_state.batch_id.as_str(),
-            batch_generation_task_type(task_kind),
-            &command_state.project_id,
-            self.status(),
-            self.current_chapter_id(),
-            command_state.created_at,
+            BatchGenerationTaskRuntimePayloadContext::new(
+                command_state.batch_id.as_str(),
+                batch_generation_task_type(task_kind),
+                &command_state.project_id,
+                self.status(),
+                self.current_chapter_id(),
+                command_state.created_at,
+            ),
             Some(self.checkpoint()),
             BatchGenerationTaskResponsePayloadOptions {
                 checkpoint_override: Some((

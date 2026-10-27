@@ -16,7 +16,6 @@ use crate::services::chapter_candidate_executor_default_dependency_service::{
 };
 use crate::services::chapter_candidate_executor_production_adapter_service::{
     build_chapter_candidate_quality_adapter, chapter_candidate_production_execution_path_name,
-    execute_chapter_candidate_production_adapter,
     execute_chapter_candidate_production_adapter_with_executor, CandidateQualityGatePlanInput,
     CandidateQualityRuntimeContextBuildInput, CandidateStoryQualityMetricsInput,
     ChapterCandidateProductionAdapterConfig, ChapterCandidateProductionAdapterOutput,
@@ -49,7 +48,6 @@ pub(crate) fn build_chapter_candidate_route_gateway_owner_contract() -> Value {
             "config_builder": "build_chapter_candidate_route_gateway_config_from_app_config",
             "adapter_config_builder": "build_chapter_candidate_production_adapter_config_from_route_gateway",
             "gateway_entrypoints": [
-                "execute_chapter_candidate_route_gateway",
                 "execute_chapter_candidate_route_gateway_with_executor"
             ],
             "smoke_entrypoints": [
@@ -58,7 +56,7 @@ pub(crate) fn build_chapter_candidate_route_gateway_owner_contract() -> Value {
                 "run_chapter_candidate_route_gateway_smoke_probe"
             ],
             "runtime_owner_chain": [
-                "execute_chapter_candidate_production_adapter",
+                "execute_chapter_candidate_production_adapter_with_executor",
                 "generate_best_ranked_candidate_workflow_with_boxed_dependencies",
                 "generate_candidate_pool_workflow",
                 "maybe_apply_word_budget_repair_workflow",
@@ -114,8 +112,8 @@ pub(crate) fn build_chapter_candidate_route_gateway_owner_contract() -> Value {
             "batch_generation_manifest_probe_count": 11,
             "rust_manifest_probe_count": 18,
             "python_fallback_probe_count": 0,
-            "gateway_owner": "execute_chapter_candidate_route_gateway",
-            "production_adapter_owner": "execute_chapter_candidate_production_adapter",
+            "gateway_owner": "execute_chapter_candidate_route_gateway_with_executor",
+            "production_adapter_owner": "execute_chapter_candidate_production_adapter_with_executor",
             "executor_owner": "generate_best_ranked_candidate_workflow_with_boxed_dependencies",
             "wiring_owner": "chapter_candidate_executor_default_dependency_service",
             "active_route_gateway_consumers": [
@@ -184,44 +182,6 @@ pub(crate) fn build_chapter_candidate_production_adapter_config_from_route_gatew
         disabled_reason: config.disabled_reason.clone(),
         rollback_boundary: config.rollback_boundary.clone(),
     }
-}
-
-pub(crate) async fn execute_chapter_candidate_route_gateway<
-    BuildQualityRuntimeContext,
-    ComputeStoryQualityMetrics,
-    ResolveQualityGatePlan,
-    PythonFallback,
->(
-    request: &mut ChapterCandidateExecutorRequest,
-    ai_config: AIConfig,
-    quality_adapter: ChapterCandidateQualityAdapter<
-        BuildQualityRuntimeContext,
-        ComputeStoryQualityMetrics,
-        ResolveQualityGatePlan,
-    >,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-    python_fallback_fn: PythonFallback,
-) -> Result<ChapterCandidateProductionAdapterOutput, String>
-where
-    BuildQualityRuntimeContext:
-        FnMut(CandidateQualityRuntimeContextBuildInput) -> Value + Send + 'static,
-    ComputeStoryQualityMetrics: FnMut(CandidateStoryQualityMetricsInput) -> Value + Send + 'static,
-    ResolveQualityGatePlan: FnMut(CandidateQualityGatePlanInput) -> Value + Send + 'static,
-    PythonFallback: for<'request> FnOnce(
-        &'request mut ChapterCandidateExecutorRequest,
-        ChapterCandidateProductionFallbackContext,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Value, String>> + Send + 'request>,
-    >,
-{
-    execute_chapter_candidate_production_adapter(
-        request,
-        ai_config,
-        quality_adapter,
-        build_chapter_candidate_production_adapter_config_from_route_gateway(&gateway_config),
-        python_fallback_fn,
-    )
-    .await
 }
 
 pub(crate) async fn execute_chapter_candidate_route_gateway_with_executor<
@@ -455,8 +415,8 @@ fn build_chapter_candidate_route_gateway_readiness_evidence(
                 .unwrap_or(false),
         },
         "runtime_owner_chain": {
-            "production_adapter": "execute_chapter_candidate_production_adapter",
-            "route_gateway": "execute_chapter_candidate_route_gateway",
+            "production_adapter": "execute_chapter_candidate_production_adapter_with_executor",
+            "route_gateway": "execute_chapter_candidate_route_gateway_with_executor",
             "runtime_quality_bridge": "generate_best_ranked_candidate_with_runtime_quality_adapters",
             "default_dependency": "generate_best_ranked_candidate_with_default_dependency_wiring",
             "generation": "generate_candidate_pool_workflow",
@@ -514,8 +474,8 @@ fn build_chapter_candidate_route_gateway_readiness_evidence(
             "batch_generation_manifest_probe_count": 11,
             "rust_manifest_probe_count": 18,
             "python_fallback_probe_count": 0,
-            "gateway_owner": "execute_chapter_candidate_route_gateway",
-            "production_adapter_owner": "execute_chapter_candidate_production_adapter",
+            "gateway_owner": "execute_chapter_candidate_route_gateway_with_executor",
+            "production_adapter_owner": "execute_chapter_candidate_production_adapter_with_executor",
             "executor_owner": "generate_best_ranked_candidate_workflow_with_boxed_dependencies",
             "wiring_owner": "chapter_candidate_executor_default_dependency_service",
             "fallback_freeze_config_validated": probe.name == "chapter-candidate-route-gateway-fallback-freeze-candidate"
@@ -702,7 +662,7 @@ mod tests {
             "backend-rs/src/services/chapter_candidate_route_gateway_service.rs"
         );
         assert_eq!(
-            contract["behavior_contract"]["gateway_entrypoints"][1],
+            contract["behavior_contract"]["gateway_entrypoints"][0],
             "execute_chapter_candidate_route_gateway_with_executor"
         );
         assert_eq!(
@@ -769,7 +729,7 @@ mod tests {
         );
         assert_eq!(
             contract["service_runtime_closeout_status"]["gateway_owner"],
-            "execute_chapter_candidate_route_gateway"
+            "execute_chapter_candidate_route_gateway_with_executor"
         );
         assert_eq!(
             contract["service_runtime_closeout_status"]["fallback_freeze_config_validated"],

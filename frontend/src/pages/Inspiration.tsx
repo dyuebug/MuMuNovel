@@ -3,17 +3,20 @@ import { useBusyNavigationGuard } from '../hooks/useBusyNavigationGuard';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Alert, Card, Input, Button, Space, Typography, message, Modal, Switch, Tag, theme } from 'antd';
 import { SendOutlined, ArrowLeftOutlined, ReloadOutlined, LoadingOutlined } from '@ant-design/icons';
-import { backgroundTaskApi, inspirationApi, type BackgroundTaskStatus } from '../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
+import type { BackgroundTaskStatus } from '../services/modules/backgroundTasks';
+import { trackedInspirationApi as inspirationApi } from '../features/inspiration/trackedClient';
 import { AIProjectGenerator, type GenerationConfig } from '../components/AIProjectGenerator';
 import {
   GenerationExecutionSettingsPanel,
   useGenerationExecutionSettings,
 } from '../components/GenerationExecutionSettings';
-import { syncProjectToStoreById } from '../store/hooks';
-import { invalidateAllProjectCollectionFreshness } from '../store/projectCollectionRefresh';
+import { syncProjectToStoreById } from '../features/projects/storeSync';
+import { invalidateAllProjectCollectionFreshness } from '../features/projects/collectionRefresh';
 import { invalidateProjectCareers } from '../services/projectCareers';
 import type { InspirationOptionResponse, InspirationQuickGenerateResponse } from '../services/modules/inspiration';
 import { waitForBackgroundTaskCompletion } from '../utils/taskPolling';
+import { getApiErrorMessage } from '../utils/httpError';
 import { designDisplayFont } from '../theme/themeConfig';
 
 const { Title, Text, Paragraph } = Typography;
@@ -995,9 +998,7 @@ const Inspiration: React.FC = () => {
         return;
       }
       console.error('优化选项失败:', error);
-      const errMsg = error instanceof Error ? error.message : '优化失败，请重试';
-      const axiosError = error as { response?: { data?: { detail?: string } } };
-      message.error(axiosError.response?.data?.detail || errMsg);
+      message.error(getApiErrorMessage(error, '优化失败，请重试'));
     } finally {
       if (isAsyncRequestActive(requestId)) {
         setRefining(false);
@@ -1070,9 +1071,7 @@ const Inspiration: React.FC = () => {
       }
     } catch (error: unknown) {
       console.error('发送消息失败:', error);
-      const errMsg = error instanceof Error ? error.message : '生成失败，请重试';
-      const axiosError = error as { response?: { data?: { detail?: string } } };
-      message.error(axiosError.response?.data?.detail || errMsg);
+      message.error(getApiErrorMessage(error, '生成失败，请重试'));
     } finally {
       setLoading(false);
     }
@@ -1258,9 +1257,7 @@ const Inspiration: React.FC = () => {
             return;
           }
           console.error('智能补全失败:', error);
-          const errMsg = error instanceof Error ? error.message : '智能补全失败，请重试';
-          const axiosError = error as { response?: { data?: { detail?: string } } };
-          message.error(axiosError.response?.data?.detail || errMsg);
+          message.error(getApiErrorMessage(error, '智能补全失败，请重试'));
         } finally {
           if (isAsyncRequestActive(requestId)) {
             setLoading(false);
@@ -1298,9 +1295,7 @@ const Inspiration: React.FC = () => {
         return;
       }
       console.error('选择选项失败:', error);
-      const errMsg = error instanceof Error ? error.message : '生成失败，请重试';
-      const axiosError = error as { response?: { data?: { detail?: string } } };
-      const detail = axiosError.response?.data?.detail || errMsg;
+      const detail = getApiErrorMessage(error, '生成失败，请重试');
       message.error(detail);
       setMessages(prev => [...prev, {
         type: 'ai',
@@ -1366,9 +1361,7 @@ const Inspiration: React.FC = () => {
         return;
       }
       console.error('处理自定义输入失败:', error);
-      const errMsg = error instanceof Error ? error.message : '处理失败，请重试';
-      const axiosError = error as { response?: { data?: { detail?: string } } };
-      const detail = axiosError.response?.data?.detail || errMsg;
+      const detail = getApiErrorMessage(error, '处理失败，请重试');
       message.error(detail);
       setMessages(prev => [...prev, {
         type: 'ai',

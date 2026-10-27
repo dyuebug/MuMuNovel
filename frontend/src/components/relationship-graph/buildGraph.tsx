@@ -285,9 +285,10 @@ export const buildRelationshipGraph = ({
   };
 
   const baseNodes: Node[] = graphData.nodes.map((node) => {
-    const style = node.type === 'organization' ? getOrganizationNodeStyle() : getCharacterNodeStyle(node.role_type);
+    const roleType = node.role_type ?? 'supporting';
+    const style = node.type === 'organization' ? getOrganizationNodeStyle() : getCharacterNodeStyle(roleType);
     const detail = detailMap[node.id];
-    const baseColor = roleColorMap[node.role_type] || token.colorInfo;
+    const baseColor = roleColorMap[roleType] || token.colorInfo;
 
     const labelContent = node.type === 'organization' ? (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%' }}>
@@ -306,7 +307,7 @@ export const buildRelationshipGraph = ({
         )}
         <div style={{ fontWeight: 600, fontSize: 13, color: token.colorText, maxWidth: '90%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</div>
         <div style={{ fontSize: 11, color: baseColor, marginTop: 2, transform: 'scale(0.9)' }}>
-          {node.role_type === 'protagonist' ? '主角' : node.role_type === 'antagonist' ? '反派' : '配角'}
+          {roleType === 'protagonist' ? '主角' : roleType === 'antagonist' ? '反派' : '配角'}
         </div>
       </div>
     );
@@ -318,7 +319,7 @@ export const buildRelationshipGraph = ({
       data: {
         label: labelContent,
         type: node.type,
-        role_type: node.role_type,
+        role_type: roleType,
       },
       style,
     };

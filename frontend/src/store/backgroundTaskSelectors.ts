@@ -1,8 +1,17 @@
-import type { BackgroundTaskRuntimeStatus } from '../services/modules/backgroundTaskTypes';
+import type { BackgroundTaskRuntimeStatus } from '../types';
 import { isActiveBackgroundTask, type TrackedBackgroundTask } from './backgroundTaskModel';
 import type { BackgroundTaskMap } from './backgroundTaskStateHelpers';
 
 export type BackgroundTaskStatusPriority = Record<BackgroundTaskRuntimeStatus, number>;
+export type TaskFilter = 'overview' | 'active' | 'current' | 'failed';
+
+export type BackgroundTaskSection = {
+  key: string;
+  title: string;
+  description: string;
+  tasks: TrackedBackgroundTask[];
+  accent?: 'current' | 'global' | 'default';
+};
 
 export const selectBackgroundTaskList = (tasksMap: BackgroundTaskMap): TrackedBackgroundTask[] =>
   Object.values(tasksMap);
@@ -12,6 +21,30 @@ export const selectActiveBackgroundTasks = (tasks: TrackedBackgroundTask[]): Tra
 
 export const selectActiveBackgroundTaskCount = (tasksMap: BackgroundTaskMap): number =>
   selectActiveBackgroundTasks(selectBackgroundTaskList(tasksMap)).length;
+
+export const selectLatestActiveBackgroundTask = <TTask extends TrackedBackgroundTask>(
+  tasksMap: Record<string, TTask>,
+  projectId: string | null | undefined,
+  matchesTask: (task: TTask) => boolean,
+): TTask | null => {
+  if (!projectId) {
+    return null;
+  }
+
+  let latestTask: TTask | null = null;
+  Object.values(tasksMap).forEach((task) => {
+    if (
+      task.projectId === projectId
+      && matchesTask(task)
+      && isActiveBackgroundTask(task)
+      && (!latestTask || task.updatedAt > latestTask.updatedAt)
+    ) {
+      latestTask = task;
+    }
+  });
+
+  return latestTask;
+};
 
 export const selectVisibleBackgroundTasks = (
   tasksMap: BackgroundTaskMap,
@@ -109,14 +142,8 @@ export const groupBackgroundTasksByCategory = (
 export const selectBackgroundTaskSections = (
   tasks: TrackedBackgroundTask[],
   focusProjectId: string | null,
-  taskFilter: 'overview' | 'active' | 'current' | 'failed',
-): Array<{
-  key: string;
-  title: string;
-  description: string;
-  tasks: TrackedBackgroundTask[];
-  accent?: 'current' | 'global' | 'default';
-}> => {
+  taskFilter: TaskFilter,
+): BackgroundTaskSection[] => {
   const activeTasks = selectActiveBackgroundTasks(tasks);
   const recentTasks = tasks.filter((task) => !isActiveBackgroundTask(task));
   const currentActive: TrackedBackgroundTask[] = [];
@@ -149,13 +176,7 @@ export const selectBackgroundTaskSections = (
     }
   });
 
-  const sections: Array<{
-    key: string;
-    title: string;
-    description: string;
-    tasks: TrackedBackgroundTask[];
-    accent?: 'current' | 'global' | 'default';
-  }> = [];
+  const sections: BackgroundTaskSection[] = [];
 
   if (focusProjectId) {
     sections.push({

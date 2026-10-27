@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
-import { backgroundTaskApi, characterApi } from '../../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../background-tasks/trackedClient';
+import { characterApi } from '../../services/modules/characters';
 import type { Character, CharacterUpdate, GenerateCharacterRequest } from '../../types';
 import { useStore } from '../../store';
 import { useEntityCrudSync } from '../../store/entityCrudSyncHooks';

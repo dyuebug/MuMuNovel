@@ -9,7 +9,6 @@ from tests.test_support.app_runtime.main import app as main_app
 from tests.test_support.retired_runtime_test_support import settings as config_settings
 
 
-pytestmark = pytest.mark.asyncio
 
 
 LEGACY_SINGLE_GENERATION_MODULES = (
@@ -362,18 +361,31 @@ CHAPTER_CRUD_ROUTE_PATHS = (
     "/api/chapters/project/{project_id}/quality-trend",
 )
 
+IMPORT_GUARD_RESTORE_PREFIXES = (
+    "sqlalchemy",
+    "tests.test_support.foreshadow_test_support",
+)
+
+
+def _is_import_guard_restore_module(module_name: str) -> bool:
+    return any(
+        module_name == prefix or module_name.startswith(f"{prefix}.")
+        for prefix in IMPORT_GUARD_RESTORE_PREFIXES
+    )
+
+
 @pytest.fixture(autouse=True)
-def restore_sqlalchemy_modules():
-    """Keep import-guard tests from leaking sys.modules surgery across files."""
+def restore_import_guard_modules():
+    """Keep import-guard tests from leaking sys.modules surgery across tests."""
     snapshot = {
         module_name: module
         for module_name, module in sys.modules.items()
-        if module_name == "sqlalchemy" or module_name.startswith("sqlalchemy.")
+        if _is_import_guard_restore_module(module_name)
     }
     yield
 
     for module_name in list(sys.modules):
-        if module_name == "sqlalchemy" or module_name.startswith("sqlalchemy."):
+        if _is_import_guard_restore_module(module_name):
             sys.modules.pop(module_name, None)
     sys.modules.update(snapshot)
 
@@ -735,24 +747,14 @@ async def test_legacy_batch_generation_package_root_should_import_as_thin_shell(
 
 async def test_chapters_test_support_should_not_import_legacy_single_generation_shell():
     sys.modules.pop("tests.test_api.chapters_test_support", None)
-    sys.modules.pop("tests.test_support.foreshadow_test_support", None)
-    from tests.test_support.database_test_support import Base
+    _clear_legacy_single_generation_modules()
+    _clear_legacy_batch_generation_modules()
 
-    removed_table = Base.metadata.tables.get("foreshadows")
-    if "foreshadows" in Base.metadata.tables:
-        Base.metadata.remove(removed_table)
-    try:
-        _clear_legacy_single_generation_modules()
-        _clear_legacy_batch_generation_modules()
+    importlib.import_module("tests.test_api.chapters_test_support")
 
-        importlib.import_module("tests.test_api.chapters_test_support")
-
-        for module_name in LEGACY_SINGLE_GENERATION_MODULES:
-            assert module_name not in sys.modules
-        assert not RETIRED_BATCH_GENERATION_DEFAULT_IMPORT_BLOCKLIST
-    finally:
-        if removed_table is not None and "foreshadows" not in Base.metadata.tables:
-            Base.metadata._add_table("foreshadows", None, removed_table)
+    for module_name in LEGACY_SINGLE_GENERATION_MODULES:
+        assert module_name not in sys.modules
+    assert not RETIRED_BATCH_GENERATION_DEFAULT_IMPORT_BLOCKLIST
 
 
 async def test_chapters_api_should_not_import_legacy_batch_generation_shell_by_default():
@@ -1107,10 +1109,11 @@ def test_main_app_should_serve_json_health_routes_before_spa_fallback():
 
 def test_main_app_should_serve_health_routes_with_login_cookies_after_auth_closeout():
     client = TestClient(main_app)
+    client.cookies.set('user_id', 'user-1')
 
-    assert client.get('/health', cookies={'user_id': 'user-1'}).json() == {'status': 'ok'}
-    assert client.get('/livez', cookies={'user_id': 'user-1'}).json() == {'status': 'ok'}
-    assert client.get('/health/db-sessions', cookies={'user_id': 'user-1'}).json()['status'] == 'ok'
+    assert client.get('/health').json() == {'status': 'ok'}
+    assert client.get('/livez').json() == {'status': 'ok'}
+    assert client.get('/health/db-sessions').json()['status'] == 'ok'
 
 
 def test_test_support_runtime_should_keep_static_fallback_path_on_backend_static():

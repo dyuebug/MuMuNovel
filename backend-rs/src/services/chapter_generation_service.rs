@@ -16,6 +16,7 @@ use crate::{
         chapter_generation_runtime_service::runtime_execution_owner::{
             load_generation_context, ChapterGenerationRuntimeContext,
         },
+        chapter_generation_runtime_service::ChapterGenerationRuntimeRequest,
         cooperative_cancellation_service::CooperativeCancellationToken,
     },
 };
@@ -30,6 +31,18 @@ pub(crate) struct ChapterGenerationRetryScope {
     pub(crate) current_step_attempt: i32,
     pub(crate) step_key: String,
     pub(crate) source_chapter_snapshot_digest: String,
+}
+
+pub(crate) struct AutopilotChapterGenerationRequest<'a> {
+    pub(crate) user_id: &'a str,
+    pub(crate) chapter_id: &'a str,
+    pub(crate) target_word_count: i32,
+    pub(crate) compat_options: SingleChapterGenerationCompatOptions,
+    pub(crate) retry_scope: ChapterGenerationRetryScope,
+    pub(crate) execution_config: PreparedGenerationExecutionConfig,
+    pub(crate) additional_guidance: Option<&'a str>,
+    pub(crate) gateway_config: ChapterCandidateRouteGatewayConfig,
+    pub(crate) cancellation_token: Option<&'a CooperativeCancellationToken>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,16 +108,19 @@ impl std::error::Error for ChapterGenerationError {}
 
 pub(crate) async fn generate_chapter_candidate_for_autopilot(
     db: &DatabaseConnection,
-    user_id: &str,
-    chapter_id: &str,
-    target_word_count: i32,
-    compat_options: &SingleChapterGenerationCompatOptions,
-    retry_scope: &ChapterGenerationRetryScope,
-    execution_config: PreparedGenerationExecutionConfig,
-    additional_guidance: Option<&str>,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-    cancellation_token: Option<&CooperativeCancellationToken>,
+    request: AutopilotChapterGenerationRequest<'_>,
 ) -> Result<ChapterGeneratedDraft, ChapterGenerationError> {
+    let AutopilotChapterGenerationRequest {
+        user_id,
+        chapter_id,
+        target_word_count,
+        compat_options,
+        retry_scope,
+        execution_config,
+        additional_guidance,
+        gateway_config,
+        cancellation_token,
+    } = request;
     ensure_not_cancelled(cancellation_token)?;
     if user_id.trim().is_empty() {
         return Err(ChapterGenerationError::InvalidInput("user_id"));
@@ -140,15 +156,15 @@ pub(crate) async fn generate_chapter_candidate_for_autopilot(
         db,
         &context.chapter_model.project_id,
         chapter_id,
-        retry_scope,
+        &retry_scope,
     )
     .await
     .map_err(ChapterGenerationError::Context)?;
     let effective_compat_options = if let Some(baseline) = retry_baseline.as_ref() {
         apply_retry_baseline(&mut context, baseline)?;
-        compat_options_with_retry_feedback(compat_options, baseline)
+        compat_options_with_retry_feedback(&compat_options, baseline)
     } else {
-        compat_options.clone()
+        compat_options
     };
 
     let overrides = build_prompt_overrides_from_compat_options(&effective_compat_options);
@@ -158,15 +174,15 @@ pub(crate) async fn generate_chapter_candidate_for_autopilot(
         role_policy_context,
     } = execution_config;
     let generated = context
-        .generate_candidate_only_with_guidance(
+        .generate_candidate_only_with_guidance(ChapterGenerationRuntimeRequest {
             ai_config,
             target_word_count,
             provider_payload,
-            &overrides,
+            overrides: &overrides,
             additional_guidance,
             gateway_config,
             role_policy_context,
-        )
+        })
         .await
         .map_err(ChapterGenerationError::Generation)?;
     ensure_not_cancelled(cancellation_token)?;

@@ -4,49 +4,54 @@ import { Card, Tag, Button, Space, message, Modal, Form, Select, InputNumber, In
 import { PlusOutlined, UserOutlined, EditOutlined, DeleteOutlined, UnorderedListOutlined, BankOutlined } from '@ant-design/icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../store';
-import { useCharacterSync } from '../store/hooks';
-import axios from 'axios';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
+import { loadProjectCharacters, useCharacterQueries } from '../features/characters/queries';
+import { createCompletedTaskRefreshRegistration } from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
 import { useDeferredMount } from '../hooks/useDeferredMount';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { designDisplayFont } from '../theme/themeConfig';
+import { silentRequestConfig } from '../services/core/httpClient';
+import {
+  organizationApi,
+  type Organization,
+  type OrganizationMember,
+  type OrganizationMemberCreate,
+  type OrganizationMemberUpdate,
+  type OrganizationUpdate,
+} from '../services/modules/organizations';
 
 const LazyDeferredAntdTable = lazy(() => import('../components/DeferredAntdTable'));
 
-interface Organization {
-  id: string;
-  character_id: string;
-  name: string;
-  type: string;
-  purpose: string;
-  member_count: number;
-  power_level: number;
-  location?: string;
-  motto?: string;
-  color?: string;
-}
-
-interface OrganizationMember {
-  id: string;
-  character_id: string;
-  character_name: string;
-  position: string;
-  rank: number;
-  loyalty: number;
-  contribution: number;
-  status: string;
-  joined_at?: string;
-  left_at?: string;
-  notes?: string;
+interface LoadOrganizationsOptions {
+  silent?: boolean;
+  throwOnError?: boolean;
 }
 
 const { Title, Paragraph, Text } = Typography;
+const ORGANIZATION_TASK_REFRESH_KEY_PREFIX = 'background-task-refresh:organizations:';
+const ORGANIZATION_TASK_REFRESH_RETRY_DELAY_MS = 2000;
+const organizationTaskRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+  ORGANIZATION_TASK_REFRESH_KEY_PREFIX,
+  (task) => (
+    task.taskType === 'organization_generate'
+    || isNovelAutopilotDataTaskType(task.taskType)
+  ),
+  (task) => [task.taskType],
+);
+
+const selectCompletedOrganizationRefreshTaskSignature = organizationTaskRefreshRegistration.selectSignature;
 
 export default function Organizations() {
   const { projectId } = useParams<{ projectId: string }>();
   const projectCharacters = useStore(
     useShallow((state) => state.characters.filter((character) => character.project_id === projectId)),
   );
-  const { refreshCharacters } = useCharacterSync();
+  const { refreshCharacters } = useCharacterQueries();
+  const completedOrganizationRefreshTaskSignature = useBackgroundTaskStore(
+    (state) => selectCompletedOrganizationRefreshTaskSignature(state.tasks, projectId),
+  );
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [selectedOrg, setSelectedOrg] = useState<Organization | null>(null);
   const [members, setMembers] = useState<OrganizationMember[]>([]);
@@ -85,18 +90,20 @@ export default function Organizations() {
     activeProjectIdRef.current = projectId ?? null;
   }, [projectId]);
 
-  const loadOrganizations = useCallback(async () => {
+  const loadOrganizations = useCallback(async (options: LoadOrganizationsOptions = {}) => {
     if (!projectId) return;
 
     const requestId = ++organizationsRequestIdRef.current;
     const targetProjectId = projectId;
     setLoading(true);
     try {
-      const res = await axios.get(`/api/organizations/project/${projectId}`);
+      const nextOrganizations = await organizationApi.getProjectOrganizations(
+        projectId,
+        silentRequestConfig(),
+      );
       if (activeProjectIdRef.current !== targetProjectId || organizationsRequestIdRef.current !== requestId) {
         return;
       }
-      const nextOrganizations = res.data as Organization[];
       setOrganizations(nextOrganizations);
 
       const currentSelectedOrgId = selectedOrgIdRef.current;
@@ -115,8 +122,13 @@ export default function Organizations() {
         void loadMembers(nextSelectedOrg.id);
       }
     } catch (error) {
-      message.error('加载组织列表失败');
+      if (!options.silent) {
+        message.error('加载组织列表失败');
+      }
       console.error(error);
+      if (options.throwOnError) {
+        throw error;
+      }
     } finally {
       if (organizationsRequestIdRef.current === requestId) {
         setLoading(false);
@@ -137,15 +149,44 @@ export default function Organizations() {
     }
   }, [projectId, loadOrganizations, refreshCharacters]);
 
+  useCompletedTaskRefresh({
+    enabled: Boolean(projectId),
+    marker: organizationTaskRefreshRegistration.marker,
+    signature: completedOrganizationRefreshTaskSignature,
+    retryDelayMs: ORGANIZATION_TASK_REFRESH_RETRY_DELAY_MS,
+    refresh: ({ signatureParts }) => {
+      if (!projectId) {
+        return Promise.resolve();
+      }
+
+      const refreshes: Promise<unknown>[] = [
+        loadOrganizations({ silent: true, throwOnError: true }),
+      ];
+      // Autopilot 的项目级同步 owner 已负责角色集合；普通组织任务仍需
+      // 由组织页补齐角色缓存。
+      if (!isNovelAutopilotDataTaskType(signatureParts[0])) {
+        refreshes.push(loadProjectCharacters(projectId, {
+          silent: true,
+          throwOnError: true,
+        }));
+      }
+      return Promise.all(refreshes);
+    },
+    onError: (error) => console.error('刷新组织与角色数据失败:', error),
+  });
+
   const loadMembers = async (orgId: string) => {
     const requestId = ++membersRequestIdRef.current;
     const targetProjectId = activeProjectIdRef.current;
     try {
-      const res = await axios.get(`/api/organizations/${orgId}/members`);
+      const nextMembers = await organizationApi.getMembers(
+        orgId,
+        silentRequestConfig(),
+      );
       if (activeProjectIdRef.current !== targetProjectId || membersRequestIdRef.current !== requestId) {
         return;
       }
-      setMembers(res.data);
+      setMembers(nextMembers);
     } catch (error) {
       message.error('加载成员列表失败');
       console.error(error);
@@ -157,11 +198,15 @@ export default function Organizations() {
     loadMembers(org.id);
   };
 
-  const handleAddMember = async (values: Record<string, unknown>) => {
+  const handleAddMember = async (values: OrganizationMemberCreate) => {
     if (!selectedOrg) return;
 
     try {
-      await axios.post(`/api/organizations/${selectedOrg.id}/members`, values);
+      await organizationApi.addMember(
+        selectedOrg.id,
+        values,
+        silentRequestConfig(),
+      );
       message.success('成员添加成功');
       setIsAddMemberModalOpen(false);
       form.resetFields();
@@ -183,7 +228,7 @@ export default function Organizations() {
       cancelText: '取消',
       onOk: async () => {
         try {
-          await axios.delete(`/api/organizations/members/${memberId}`);
+          await organizationApi.deleteMember(memberId, silentRequestConfig());
           message.success('成员移除成功');
           if (selectedOrg) {
             loadMembers(selectedOrg.id);
@@ -211,11 +256,15 @@ export default function Organizations() {
     setIsEditMemberModalOpen(true);
   };
 
-  const handleUpdateMember = async (values: Record<string, unknown>) => {
+  const handleUpdateMember = async (values: OrganizationMemberUpdate) => {
     if (!editingMember) return;
 
     try {
-      await axios.put(`/api/organizations/members/${editingMember.id}`, values);
+      await organizationApi.updateMember(
+        editingMember.id,
+        values,
+        silentRequestConfig(),
+      );
       message.success('成员信息更新成功');
       setIsEditMemberModalOpen(false);
       editMemberForm.resetFields();
@@ -1036,23 +1085,21 @@ export default function Organizations() {
         <Form
           form={editOrgForm}
           layout="vertical"
-          onFinish={async (values) => {
+          onFinish={async (values: OrganizationUpdate) => {
             if (!selectedOrg) return;
             try {
-              await axios.put(`/api/organizations/${selectedOrg.id}`, values);
+              const updatedOrganization = await organizationApi.updateOrganization(
+                selectedOrg.id,
+                values,
+                silentRequestConfig(),
+              );
               message.success('组织信息更新成功');
               setIsEditOrgModalOpen(false);
               editOrgForm.resetFields();
 
               // 重新获取更新后的组织列表
-              const res = await axios.get(`/api/organizations/project/${projectId}`);
-              setOrganizations(res.data);
-
-              // 更新当前选中的组织详情
-              const updatedOrg = res.data.find((org: Organization) => org.id === selectedOrg.id);
-              if (updatedOrg) {
-                setSelectedOrg(updatedOrg);
-              }
+              await loadOrganizations({ silent: true, throwOnError: true });
+              setSelectedOrg(updatedOrganization);
 
               // 刷新全局 store
               await refreshCharacters(projectId);

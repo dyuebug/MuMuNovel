@@ -21,7 +21,6 @@ from tests.test_support import (
     batch_generation_run_wiring_test_adapter as batch_generation_run_wiring_service,
 )
 
-pytestmark = pytest.mark.asyncio
 
 task_workflow_lock = workflow_runtime_state_store.lock
 task_workflow_state_cache = workflow_runtime_state_store.cache

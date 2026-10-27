@@ -1,4 +1,5 @@
 import type { SSEClientOptions } from './sseClient';
+import { startSerialPolling, type SerialPollingTimer } from './serialPolling';
 
 export const MAX_CONSECUTIVE_TASK_POLL_ERRORS = 3;
 
@@ -25,6 +26,8 @@ interface WaitForBackgroundTaskCompletionOptions<
   pollErrorFallbackMessage?: string;
   createPollError?: (error: unknown, fallbackMessage: string) => Error;
   resolveValue?: (task: TTask) => TResult;
+  now?: () => number;
+  timer?: SerialPollingTimer;
 }
 
 interface StartBackgroundTaskPollingOptions<TTask extends PollableBackgroundTask> {
@@ -36,6 +39,8 @@ interface StartBackgroundTaskPollingOptions<TTask extends PollableBackgroundTask
   onFailed?: (task: TTask) => void;
   onCancelled?: (task: TTask) => void;
   onPollingError?: (error: unknown) => void;
+  now?: () => number;
+  timer?: SerialPollingTimer;
 }
 
 const hasTerminalResult = (task: Pick<PollableBackgroundTask, 'result'>) => (
@@ -74,103 +79,122 @@ export const waitForBackgroundTaskCompletion = <
       error instanceof Error ? error : new Error(fallbackMessage)
     ),
     resolveValue = (latestTask) => ((latestTask.result as TResult) ?? (true as TResult)),
+    now,
+    timer,
   }: WaitForBackgroundTaskCompletionOptions<TTask, TResult>
 ): Promise<TResult> => {
-  sseOptions?.onTaskCreated?.(task.task_id);
-  sseOptions?.onProgress?.(task.message || progressMessage, task.progress || 0, initialStatus);
-
   return new Promise<TResult>((resolve, reject) => {
-    let timer: number | null = null;
     let consecutivePollErrors = 0;
     let settled = false;
-    let polling = false;
+    let stopRuntime: () => void = () => undefined;
 
     const stopPolling = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
+      stopRuntime();
+    };
+
+    const rejectOnce = (error: unknown, notify?: () => void) => {
+      if (settled) return;
+      settled = true;
+      stopPolling();
+      try {
+        notify?.();
+      } catch (callbackError) {
+        reject(callbackError);
+        return;
       }
+      reject(error);
     };
 
     const resolveWithTaskResult = (latestTask: TTask) => {
-      stopPolling();
+      if (settled) return;
       settled = true;
-      if (hasTerminalResult(latestTask)) {
-        sseOptions?.onResult?.(latestTask.result as TResult);
-      }
-      sseOptions?.onComplete?.();
-      resolve(resolveValue(latestTask));
-    };
-
-    const scheduleNextPoll = () => {
-      if (settled) {
-        return;
-      }
-      timer = window.setTimeout(() => {
-        void poll();
-      }, pollIntervalMs);
-    };
-
-    const poll = async () => {
-      if (settled || polling) {
-        return;
-      }
-
-      polling = true;
+      stopPolling();
       try {
-        const latestTask = await pollTask(task.task_id);
-        consecutivePollErrors = 0;
-        sseOptions?.onProgress?.(latestTask.message || '', latestTask.progress || 0, latestTask.status);
-
-        if (latestTask.status === 'completed' || hasTerminalResult(latestTask)) {
-          resolveWithTaskResult(latestTask);
-          return;
+        if (hasTerminalResult(latestTask)) {
+          sseOptions?.onResult?.(latestTask.result as TResult);
         }
-
-        if (latestTask.status === 'failed') {
-          stopPolling();
-          settled = true;
-          const errorMessage = formatBackgroundTaskError(
-            latestTask.error,
-            latestTask.message,
-            failureFallbackMessage,
-          );
-          sseOptions?.onError?.(errorMessage);
-          reject(new Error(errorMessage));
-          return;
-        }
-
-        if (latestTask.status === 'cancelled') {
-          stopPolling();
-          settled = true;
-          const errorMessage = latestTask.message || cancelledFallbackMessage;
-          sseOptions?.onCancelled?.(errorMessage);
-          const cancelledError = new Error(errorMessage) as Error & { code?: string };
-          cancelledError.name = 'TaskCancelledError';
-          cancelledError.code = 'TASK_CANCELLED';
-          reject(cancelledError);
-          return;
-        }
-      } catch (error) {
-        consecutivePollErrors += 1;
-        if (consecutivePollErrors < MAX_CONSECUTIVE_TASK_POLL_ERRORS) {
-          return;
-        }
-
-        stopPolling();
-        settled = true;
-        const pollError = createPollError(error, pollErrorFallbackMessage);
-        sseOptions?.onError?.(pollError.message || pollErrorFallbackMessage);
-        reject(pollError);
-      } finally {
-        polling = false;
-        if (!settled) {
-          scheduleNextPoll();
-        }
+        sseOptions?.onComplete?.();
+        resolve(resolveValue(latestTask));
+      } catch (callbackError) {
+        reject(callbackError);
       }
     };
 
-    void poll();
+    const poll = async (isOwnerActive: () => boolean) => {
+      let latestTask: TTask;
+      try {
+        latestTask = await pollTask(task.task_id);
+      } catch (error) {
+        if (!isOwnerActive() || settled) return;
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors < MAX_CONSECUTIVE_TASK_POLL_ERRORS) return;
+
+        let pollError: Error;
+        try {
+          pollError = createPollError(error, pollErrorFallbackMessage);
+        } catch (createError) {
+          rejectOnce(createError);
+          return;
+        }
+        rejectOnce(pollError, () => {
+          sseOptions?.onError?.(pollError.message || pollErrorFallbackMessage);
+        });
+        return;
+      }
+
+      if (!isOwnerActive() || settled) return;
+      consecutivePollErrors = 0;
+      try {
+        sseOptions?.onProgress?.(latestTask.message || '', latestTask.progress || 0, latestTask.status);
+      } catch (callbackError) {
+        rejectOnce(callbackError);
+        return;
+      }
+
+      if (latestTask.status === 'completed' || hasTerminalResult(latestTask)) {
+        resolveWithTaskResult(latestTask);
+        return;
+      }
+
+      if (latestTask.status === 'failed') {
+        const errorMessage = formatBackgroundTaskError(
+          latestTask.error,
+          latestTask.message,
+          failureFallbackMessage,
+        );
+        rejectOnce(new Error(errorMessage), () => {
+          sseOptions?.onError?.(errorMessage);
+        });
+        return;
+      }
+
+      if (latestTask.status === 'cancelled') {
+        const errorMessage = latestTask.message || cancelledFallbackMessage;
+        const cancelledError = new Error(errorMessage) as Error & { code?: string };
+        cancelledError.name = 'TaskCancelledError';
+        cancelledError.code = 'TASK_CANCELLED';
+        rejectOnce(cancelledError, () => {
+          sseOptions?.onCancelled?.(errorMessage);
+        });
+      }
+    };
+
+    try {
+      sseOptions?.onTaskCreated?.(task.task_id);
+      sseOptions?.onProgress?.(task.message || progressMessage, task.progress || 0, initialStatus);
+    } catch (callbackError) {
+      settled = true;
+      reject(callbackError);
+      return;
+    }
+
+    stopRuntime = startSerialPolling(poll, {
+      intervalMs: pollIntervalMs,
+      scheduleMode: 'fixed-delay',
+      now,
+      timer,
+      onError: rejectOnce,
+    });
   });
 };
 
@@ -185,80 +209,82 @@ export const startBackgroundTaskPolling = <TTask extends PollableBackgroundTask>
     onFailed,
     onCancelled,
     onPollingError,
+    now,
+    timer,
   }: StartBackgroundTaskPollingOptions<TTask>
 ): (() => void) => {
-  let timer: number | null = null;
   let stopped = false;
-  let polling = false;
   let consecutivePollErrors = 0;
+  let stopRuntime: () => void = () => undefined;
 
   const stop = () => {
+    if (stopped) return;
     stopped = true;
-    if (timer !== null) {
-      window.clearTimeout(timer);
-      timer = null;
-    }
+    stopRuntime();
   };
 
-  const scheduleNextPoll = () => {
-    if (stopped) {
-      return;
-    }
-    timer = window.setTimeout(() => {
-      void poll();
-    }, pollIntervalMs);
+  const stopWithPollingError = (error: unknown) => {
+    stop();
+    onPollingError?.(error);
   };
 
-  const poll = async () => {
-    if (stopped || polling) {
-      return;
-    }
-
-    polling = true;
+  const poll = async (isOwnerActive: () => boolean) => {
+    let task: TTask;
     try {
-      const task = await pollTask(taskId);
-      if (stopped) {
-        return;
-      }
-      consecutivePollErrors = 0;
-      onTask?.(task);
-
-      if (task.status === 'completed') {
-        stop();
-        onCompleted?.(task);
-        return;
-      }
-
-      if (task.status === 'failed') {
-        stop();
-        onFailed?.(task);
-        return;
-      }
-
-      if (task.status === 'cancelled') {
-        stop();
-        onCancelled?.(task);
-        return;
-      }
+      task = await pollTask(taskId);
     } catch (error) {
-      if (stopped) {
-        return;
-      }
+      if (!isOwnerActive() || stopped) return;
       consecutivePollErrors += 1;
-      if (consecutivePollErrors < maxConsecutiveErrors) {
-        return;
-      }
-      stop();
-      onPollingError?.(error);
+      if (consecutivePollErrors < maxConsecutiveErrors) return;
+      stopWithPollingError(error);
       return;
-    } finally {
-      polling = false;
-      if (!stopped) {
-        scheduleNextPoll();
+    }
+
+    if (!isOwnerActive() || stopped) return;
+    consecutivePollErrors = 0;
+    try {
+      onTask?.(task);
+    } catch (callbackError) {
+      stopWithPollingError(callbackError);
+      return;
+    }
+
+    if (task.status === 'completed') {
+      stop();
+      try {
+        onCompleted?.(task);
+      } catch (callbackError) {
+        onPollingError?.(callbackError);
+      }
+      return;
+    }
+
+    if (task.status === 'failed') {
+      stop();
+      try {
+        onFailed?.(task);
+      } catch (callbackError) {
+        onPollingError?.(callbackError);
+      }
+      return;
+    }
+
+    if (task.status === 'cancelled') {
+      stop();
+      try {
+        onCancelled?.(task);
+      } catch (callbackError) {
+        onPollingError?.(callbackError);
       }
     }
   };
 
-  void poll();
+  stopRuntime = startSerialPolling(poll, {
+    intervalMs: pollIntervalMs,
+    scheduleMode: 'fixed-delay',
+    now,
+    timer,
+  });
+  if (stopped) stopRuntime();
   return stop;
 };

@@ -13,6 +13,47 @@ use crate::services::chapter_generation_runtime_service::quality_runtime_context
     apply_generation_quality_runtime_context_to_payload,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchGenerationTaskRuntimePayloadContext<'a> {
+    batch_id: &'a str,
+    task_type: &'a str,
+    project_id: &'a str,
+    status: &'a str,
+    current_chapter_id: Option<&'a str>,
+    created_at: Option<NaiveDateTime>,
+}
+
+impl<'a> BatchGenerationTaskRuntimePayloadContext<'a> {
+    pub(crate) fn new(
+        batch_id: &'a str,
+        task_type: &'a str,
+        project_id: &'a str,
+        status: &'a str,
+        current_chapter_id: Option<&'a str>,
+        created_at: Option<NaiveDateTime>,
+    ) -> Self {
+        Self {
+            batch_id,
+            task_type,
+            project_id,
+            status,
+            current_chapter_id,
+            created_at,
+        }
+    }
+
+    fn from_task(task: &'a batch_generation_task::Model) -> Self {
+        Self::new(
+            &task.id,
+            task_type(task),
+            &task.project_id,
+            &task.status,
+            task.current_chapter_id.as_deref(),
+            task.created_at,
+        )
+    }
+}
+
 fn checkpoint_with_task_metadata(
     workflow_runtime_state: Option<&Value>,
     task: &batch_generation_task::Model,
@@ -152,30 +193,24 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 }
 
 pub(crate) fn build_batch_generation_task_runtime_payload(
-    batch_id: impl Into<String>,
-    task_type: impl Into<String>,
-    project_id: impl Into<String>,
-    status: impl Into<String>,
-    current_chapter_id: Option<&str>,
-    created_at: Option<NaiveDateTime>,
+    context: BatchGenerationTaskRuntimePayloadContext<'_>,
     checkpoint: Map<String, Value>,
     stage_code: impl Into<String>,
     execution_mode: impl Into<String>,
 ) -> Map<String, Value> {
     let mut payload = Map::new();
-    payload.insert("batch_id".to_string(), json!(batch_id.into()));
-    payload.insert("task_type".to_string(), json!(task_type.into()));
-    payload.insert("project_id".to_string(), json!(project_id.into()));
-    let status = status.into();
-    payload.insert("status".to_string(), json!(status));
+    payload.insert("batch_id".to_string(), json!(context.batch_id));
+    payload.insert("task_type".to_string(), json!(context.task_type));
+    payload.insert("project_id".to_string(), json!(context.project_id));
+    payload.insert("status".to_string(), json!(context.status));
     payload.insert("stage_code".to_string(), json!(stage_code.into()));
     payload.insert("execution_mode".to_string(), json!(execution_mode.into()));
     payload.insert(
         "current_chapter_id".to_string(),
-        json!(current_chapter_id.map(str::to_string)),
+        json!(context.current_chapter_id),
     );
     payload.insert("checkpoint".to_string(), Value::Object(checkpoint));
-    payload.insert("created_at".to_string(), json!(to_iso(created_at)));
+    payload.insert("created_at".to_string(), json!(to_iso(context.created_at)));
     payload
 }
 
@@ -188,20 +223,11 @@ pub(crate) fn apply_batch_generation_loading_stage_fields(payload: &mut Map<Stri
 }
 
 pub(crate) fn build_batch_generation_task_response_payload_from_runtime_parts(
-    batch_id: impl Into<String>,
-    task_type: impl Into<String>,
-    project_id: impl Into<String>,
-    status: impl Into<String>,
-    current_chapter_id: Option<&str>,
-    created_at: Option<NaiveDateTime>,
+    context: BatchGenerationTaskRuntimePayloadContext<'_>,
     workflow_runtime_state: Option<&Value>,
     options: BatchGenerationTaskResponsePayloadOptions,
 ) -> Map<String, Value> {
-    let batch_id = batch_id.into();
-    let task_type = task_type.into();
-    let project_id = project_id.into();
-    let status = status.into();
-    let stage_code = batch_generation_stage_code(&status);
+    let stage_code = batch_generation_stage_code(context.status);
     let execution_mode = task_execution_mode();
     let mut checkpoint =
         checkpoint_with_runtime_metadata(workflow_runtime_state, stage_code, execution_mode);
@@ -211,12 +237,7 @@ pub(crate) fn build_batch_generation_task_response_payload_from_runtime_parts(
     }
 
     let mut payload = build_batch_generation_task_runtime_payload(
-        batch_id,
-        task_type,
-        project_id,
-        status,
-        current_chapter_id,
-        created_at,
+        context,
         checkpoint,
         stage_code,
         execution_mode,
@@ -224,10 +245,8 @@ pub(crate) fn build_batch_generation_task_response_payload_from_runtime_parts(
 
     insert_runtime_candidate_gateway_projection(&mut payload, workflow_runtime_state);
 
-    if let Some(summary_payload) = options.summary_payload {
-        if let Value::Object(summary_fields) = summary_payload {
-            payload.extend(summary_fields);
-        }
+    if let Some(Value::Object(summary_fields)) = options.summary_payload {
+        payload.extend(summary_fields);
     }
 
     if let Some(quality_payload) = options.quality_payload {
@@ -293,12 +312,7 @@ pub(crate) fn build_batch_generation_task_runtime_payload_from_task_state(
     );
 
     let mut payload = build_batch_generation_task_runtime_payload(
-        &task.id,
-        task_type(task),
-        &task.project_id,
-        &task.status,
-        task.current_chapter_id.as_deref(),
-        task.created_at,
+        BatchGenerationTaskRuntimePayloadContext::from_task(task),
         checkpoint,
         stage_code,
         execution_mode,

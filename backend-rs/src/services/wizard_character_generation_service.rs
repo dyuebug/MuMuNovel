@@ -171,24 +171,6 @@ impl WizardCharacterGenerationError {
             Self::Observer => "character_generation_observer_failed",
         }
     }
-
-    pub(crate) const fn user_message(&self) -> &'static str {
-        match self {
-            Self::Cancelled => "角色生成已取消",
-            Self::InvalidRequestedCount => "角色生成数量必须大于零",
-            Self::ProjectNotFoundOrAccessDenied => "项目不存在或无权访问",
-            Self::ProjectRead => "加载项目失败",
-            Self::CareerRead => "加载职业体系失败",
-            Self::AiConfig => "AI配置失败",
-            Self::TemplateMissing => "CHARACTERS_BATCH_GENERATION模板未找到",
-            Self::PromptFormat => "角色提示词格式化失败",
-            Self::Provider => "角色模型调用失败",
-            Self::EmptyResponse => "AI多次返回为空，请稍后重试",
-            Self::InvalidResponse => "AI多次返回无效角色数据，请稍后重试",
-            Self::IncompleteResponse => "AI多次返回不完整角色数据，请稍后重试",
-            Self::Observer => "角色生成进度输出失败",
-        }
-    }
 }
 
 impl fmt::Display for WizardCharacterGenerationError {
@@ -205,34 +187,6 @@ struct CareerCatalogEntry {
     career_type: String,
     max_stage: i32,
 }
-pub(crate) async fn generate_character_graph_for_project<P, PFut, C, CFut, R, RFut>(
-    db: &DatabaseConnection,
-    request: GenerateCharacterGraphForProject<'_>,
-    cancellation_token: Option<&CooperativeCancellationToken>,
-    on_progress: P,
-    on_content: C,
-    on_reasoning: R,
-) -> Result<GeneratedCharacterGraph, WizardCharacterGenerationError>
-where
-    P: FnMut(CharacterGenerationProgress) -> PFut,
-    PFut: Future<Output = Result<(), String>>,
-    C: FnMut(String) -> CFut,
-    CFut: Future<Output = Result<(), String>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<(), String>>,
-{
-    generate_character_graph_for_project_with_guidance(
-        db,
-        request,
-        None,
-        cancellation_token,
-        on_progress,
-        on_content,
-        on_reasoning,
-    )
-    .await
-}
-
 pub(crate) async fn generate_character_graph_for_project_with_guidance<P, PFut, C, CFut, R, RFut>(
     db: &DatabaseConnection,
     request: GenerateCharacterGraphForProject<'_>,
@@ -398,7 +352,7 @@ where
                                 .await
                                 .map_err(|_| WizardCharacterGenerationError::Observer)?;
                             chunk_count += 1;
-                            if chunk_count % 10 == 0 {
+                            if chunk_count.is_multiple_of(10) {
                                 let extra = (accumulated.chars().count() as f64
                                     / ESTIMATED_CHARACTER_OUTPUT_CHARS as f64
                                     * 40.0) as u32;

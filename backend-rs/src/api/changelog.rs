@@ -221,7 +221,7 @@ fn changelog_smoke_probe_enabled(headers: &HeaderMap) -> bool {
 }
 
 fn build_smoke_changelog_commits(page: u32, per_page: u32) -> Vec<Value> {
-    let commits = vec![
+    let commits = [
         json!({
             "sha": "smokecommit0001",
             "commit": {
@@ -374,6 +374,47 @@ fn map_changelog_query_error(error: ChangelogQueryRequestError) -> (StatusCode, 
     };
 
     (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail })))
+}
+
+async fn refresh_changelog(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if changelog_smoke_probe_enabled(&headers) {
+        let commits = build_smoke_changelog_commits(1, CHANGELOG_PER_PAGE_DEFAULT);
+        let count = commits.len();
+        let now = Utc::now();
+        write_cache(commits);
+        return Ok(Json(json!({
+            "success": true,
+            "message": "缓存已刷新",
+            "commit_count": count,
+            "cache_time": now.to_rfc3339(),
+        })));
+    }
+
+    // Clear cache
+    if let Ok(mut guard) = CACHE.write() {
+        *guard = None;
+    }
+
+    match fetch_github_commits(1, 30).await {
+        Ok(commits) => {
+            let count = commits.len();
+            let now = Utc::now();
+            write_cache(commits);
+            Ok(Json(json!({
+                "success": true,
+                "message": "缓存已刷新",
+                "commit_count": count,
+                "cache_time": now.to_rfc3339(),
+            })))
+        }
+        Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({"detail": e})))),
+    }
+}
+
+pub fn routes() -> Router {
+    Router::new()
+        .route(CHANGELOG_LIST_ROUTE, get(get_changelog))
+        .route(CHANGELOG_REFRESH_ROUTE, post(refresh_changelog))
 }
 
 #[cfg(test)]
@@ -611,45 +652,4 @@ mod tests {
             true
         );
     }
-}
-
-async fn refresh_changelog(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if changelog_smoke_probe_enabled(&headers) {
-        let commits = build_smoke_changelog_commits(1, CHANGELOG_PER_PAGE_DEFAULT);
-        let count = commits.len();
-        let now = Utc::now();
-        write_cache(commits);
-        return Ok(Json(json!({
-            "success": true,
-            "message": "缓存已刷新",
-            "commit_count": count,
-            "cache_time": now.to_rfc3339(),
-        })));
-    }
-
-    // Clear cache
-    if let Ok(mut guard) = CACHE.write() {
-        *guard = None;
-    }
-
-    match fetch_github_commits(1, 30).await {
-        Ok(commits) => {
-            let count = commits.len();
-            let now = Utc::now();
-            write_cache(commits);
-            Ok(Json(json!({
-                "success": true,
-                "message": "缓存已刷新",
-                "commit_count": count,
-                "cache_time": now.to_rfc3339(),
-            })))
-        }
-        Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({"detail": e})))),
-    }
-}
-
-pub fn routes() -> Router {
-    Router::new()
-        .route(CHANGELOG_LIST_ROUTE, get(get_changelog))
-        .route(CHANGELOG_REFRESH_ROUTE, post(refresh_changelog))
 }

@@ -10,6 +10,7 @@ pub mod character_career;
 pub mod foreshadow;
 pub mod generation_history;
 pub mod mcp_plugin;
+pub mod novel_autopilot_human_decision;
 pub mod novel_autopilot_run;
 pub mod novel_autopilot_step_run;
 pub mod organization;

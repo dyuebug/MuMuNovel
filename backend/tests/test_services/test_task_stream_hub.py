@@ -3,7 +3,6 @@ import pytest
 from tests.test_support.task_system import TaskStreamHub
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def test_task_stream_hub_subscribe_unsubscribe_and_fanout():

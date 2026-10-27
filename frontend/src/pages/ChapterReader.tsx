@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { MAX_CONSECUTIVE_TASK_POLL_ERRORS } from '../utils/taskPolling';
 import { isAnalysisTaskRetrying } from '../utils/analysisTasks';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Card, Alert, Button, Space, Switch, Drawer, message, Progress, theme, Typography, Row, Col, Tag } from 'antd';
@@ -12,17 +11,25 @@ import {
   LeftOutlined,
   RightOutlined,
 } from '@ant-design/icons';
-import { api, chapterApi } from '../services/modularApi';
+import { api } from '../services/core/httpClient';
+import { trackedChapterApi } from '../features/chapters/trackedClient';
+import { startChapterAnalysisPolling } from '../features/chapters/analysisPollingRuntime';
+import {
+  claimBackgroundTaskPolling,
+  releaseBackgroundTaskPolling,
+} from '../features/background-tasks/commands';
 import { isRequestCancelledError } from '../services/core/httpClient';
 import type { AnalysisTask } from '../types';
 import AnnotatedText, { type MemoryAnnotation } from '../components/AnnotatedText';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import MemorySidebar from '../components/MemorySidebar';
 import { designDisplayFont } from '../theme/themeConfig';
+import { getApiErrorMessage } from '../utils/httpError';
 
 const { Title, Paragraph, Text } = Typography;
 const CHAPTER_ANALYSIS_POLL_INTERVAL_MS = 2000;
 const CHAPTER_ANALYSIS_POLL_TIMEOUT_MS = 16 * 60 * 1000;
+let nextChapterReaderPollingOwnerId = 0;
 
 type ActiveAnalysisTask = Pick<AnalysisTask, 'status' | 'error_code' | 'progress'>;
 type AnalysisTaskActivityState = ActiveAnalysisTask | null | undefined;
@@ -97,12 +104,18 @@ const ChapterReader: React.FC = () => {
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [navigation, setNavigation] = useState<NavigationData | null>(null);
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768);
-  const analysisPollIntervalRef = useRef<number | null>(null);
+  const stopAnalysisPollingRuntimeRef = useRef<(() => void) | null>(null);
+  const analysisPollingTaskIdRef = useRef<string | null>(null);
+  const analysisPollingOwnerIdRef = useRef<string | null>(null);
   const analysisPollTimeoutRef = useRef<number | null>(null);
-  const analysisPollErrorCountRef = useRef(0);
   const analyzingRef = useRef(false);
   const loadAbortRef = useRef<AbortController | null>(null);
   const chapterIdRef = useRef<string | undefined>(chapterId);
+
+  if (analysisPollingOwnerIdRef.current === null) {
+    nextChapterReaderPollingOwnerId += 1;
+    analysisPollingOwnerIdRef.current = `chapter-reader-session:${nextChapterReaderPollingOwnerId}`;
+  }
 
   const sanitizeAnnotationsData = useCallback(
     (loadedAnnotationsData: AnnotationsData | null, chapterContent: string) => {
@@ -135,109 +148,104 @@ const ChapterReader: React.FC = () => {
     loadAbortRef.current = null;
   }, []);
 
-  const stopAnalysisPolling = () => {
-    if (analysisPollIntervalRef.current) {
-      window.clearInterval(analysisPollIntervalRef.current);
-      analysisPollIntervalRef.current = null;
+  const stopAnalysisPolling = useCallback(() => {
+    const activeTaskId = analysisPollingTaskIdRef.current;
+    stopAnalysisPollingRuntimeRef.current?.();
+    stopAnalysisPollingRuntimeRef.current = null;
+    analysisPollingTaskIdRef.current = null;
+    if (activeTaskId && analysisPollingOwnerIdRef.current) {
+      releaseBackgroundTaskPolling(activeTaskId, analysisPollingOwnerIdRef.current);
     }
     if (analysisPollTimeoutRef.current) {
       window.clearTimeout(analysisPollTimeoutRef.current);
       analysisPollTimeoutRef.current = null;
     }
-    analysisPollErrorCountRef.current = 0;
-  };
+  }, []);
 
   useEffect(() => {
     chapterIdRef.current = chapterId;
   }, [chapterId]);
 
   const startAnalysisPolling = useCallback(
-    (resolvedProjectId?: string, chapterContent?: string) => {
-      if (!chapterId) {
+    (taskId: string | null, resolvedProjectId?: string, chapterContent?: string) => {
+      if (!chapterId || !taskId || !analysisPollingOwnerIdRef.current) {
         return;
       }
 
       stopAnalysisPolling();
-      analysisPollErrorCountRef.current = 0;
+      analysisPollingTaskIdRef.current = taskId;
+      claimBackgroundTaskPolling(taskId, analysisPollingOwnerIdRef.current);
+      const isCurrentChapter = (isOwnerActive: () => boolean) => (
+        isOwnerActive() && chapterIdRef.current === chapterId
+      );
 
-      const poll = async () => {
-        try {
-          if (chapterIdRef.current !== chapterId) {
-            stopAnalysisPolling();
-            return;
+      stopAnalysisPollingRuntimeRef.current = startChapterAnalysisPolling({
+        pollTask: (isOwnerActive) => trackedChapterApi.getChapterAnalysisStatus(
+          chapterId,
+          resolvedProjectId,
+          undefined,
+          () => isCurrentChapter(isOwnerActive),
+        ),
+        isRetrying: isAnalysisTaskRetrying,
+        isCancelledError: isRequestCancelledError,
+        onTask: (statusRes) => {
+          setAnalysisProgress(statusRes.progress || 0);
+          if (statusRes.status === 'failed' && isAnalysisTaskRetrying(statusRes)) {
+            message.loading({
+              content: statusRes.error_message || '章节分析正在自动重试，请稍候...',
+              key: 'analyze',
+              duration: 0,
+            });
           }
-          const statusRes = await chapterApi.getChapterAnalysisStatus(chapterId, resolvedProjectId);
-          analysisPollErrorCountRef.current = 0;
-          const { status, progress, error_message, auto_recovered } = statusRes;
+        },
+        onMissingTask: () => {
+          setAnalyzing(false);
+          setAnalysisProgress(0);
+          message.destroy('analyze');
+          stopAnalysisPolling();
+        },
+        onCompleted: async (_statusRes, isOwnerActive) => {
+          const annotationsRes = await api.get<unknown, AnnotationsData>(
+            `/chapters/${chapterId}/annotations`,
+          );
+          if (!isCurrentChapter(isOwnerActive)) return;
 
-          setAnalysisProgress(progress || 0);
-
-          if (status === 'completed') {
-            stopAnalysisPolling();
-            setAnalyzing(false);
-            message.success({ content: '分析完成！', key: 'analyze' });
-
-            const annotationsRes = await api.get<unknown, AnnotationsData>(
-              `/chapters/${chapterId}/annotations`,
-            );
-            if (chapterIdRef.current !== chapterId) {
-              return;
-            }
-            const nextChapterContent = chapterContent ?? chapter?.content ?? '';
-            setAnnotationsData(sanitizeAnnotationsData(annotationsRes, nextChapterContent));
-            return;
-          }
-
-          if (status === 'failed') {
-            if (isAnalysisTaskRetrying(statusRes)) {
-              message.loading({
-                content: error_message || '章节分析正在自动重试，请稍候...',
-                key: 'analyze',
-                duration: 0,
-              });
-              return;
-            }
-
-            stopAnalysisPolling();
-            setAnalyzing(false);
-
-            if (auto_recovered) {
-              message.warning({
-                content: `分析任务已自动恢复：${error_message || '请稍后重试'}`,
-                key: 'analyze',
-              });
-              return;
-            }
-
+          setAnnotationsData(sanitizeAnnotationsData(annotationsRes, chapterContent ?? ''));
+          setAnalysisProgress(100);
+          setAnalyzing(false);
+          message.success({ content: '分析完成！', key: 'analyze' });
+          stopAnalysisPolling();
+        },
+        onFailed: (statusRes) => {
+          setAnalyzing(false);
+          if (statusRes.auto_recovered) {
+            message.warning({
+              content: `分析任务已自动恢复：${statusRes.error_message || '请稍后重试'}`,
+              key: 'analyze',
+            });
+          } else {
             message.error({
-              content: `分析失败：${error_message || '未知错误'}`,
+              content: `分析失败：${statusRes.error_message || '未知错误'}`,
               key: 'analyze',
             });
           }
-        } catch (err) {
-          if (isRequestCancelledError(err)) {
-            return;
-          }
-
-          analysisPollErrorCountRef.current += 1;
-          console.error('轮询分析状态失败:', err);
-          if (analysisPollErrorCountRef.current < MAX_CONSECUTIVE_TASK_POLL_ERRORS) {
-            return;
-          }
-
           stopAnalysisPolling();
+        },
+        onPollingError: (err, exhausted) => {
+          console.error('轮询分析状态失败:', err);
+          if (!exhausted || chapterIdRef.current !== chapterId) return;
+
           setAnalyzing(false);
           message.error({
             content: '章节分析状态同步失败，请刷新页面确认最新结果',
             key: 'analyze',
           });
-        }
-      };
-
-      void poll();
-      analysisPollIntervalRef.current = window.setInterval(() => {
-        void poll();
-      }, CHAPTER_ANALYSIS_POLL_INTERVAL_MS);
+          stopAnalysisPolling();
+        },
+      }, {
+        intervalMs: CHAPTER_ANALYSIS_POLL_INTERVAL_MS,
+        stopOnMissingTask: true,
+      });
 
       analysisPollTimeoutRef.current = window.setTimeout(() => {
         stopAnalysisPolling();
@@ -247,7 +255,7 @@ const ChapterReader: React.FC = () => {
         }
       }, CHAPTER_ANALYSIS_POLL_TIMEOUT_MS);
     },
-    [chapter?.content, chapterId, sanitizeAnnotationsData],
+    [chapterId, sanitizeAnnotationsData, stopAnalysisPolling],
   );
 
   const loadChapterData = useCallback(async () => {
@@ -289,7 +297,7 @@ const ChapterReader: React.FC = () => {
           console.warn('Failed to load chapter navigation:', err);
           return null;
         }),
-        chapterApi.getChapterAnalysisStatus(chapterId, undefined, requestConfig).catch(err => {
+        trackedChapterApi.getChapterAnalysisStatus(chapterId, undefined, requestConfig).catch(err => {
           if (isRequestCancelledError(err)) {
             throw err;
           }
@@ -301,11 +309,6 @@ const ChapterReader: React.FC = () => {
       if (abortController.signal.aborted || loadAbortRef.current !== abortController) {
         return;
       }
-
-      console.log('Chapter payload:', chapterData);
-      console.log('Annotations payload:', loadedAnnotationsData);
-      console.log('Navigation payload:', navigationData);
-      console.log('Chapter analysis status payload:', analysisStatus);
 
       // Validate chapter payload
       if (!chapterData || !chapterData.content) {
@@ -320,7 +323,7 @@ const ChapterReader: React.FC = () => {
         setAnalyzing(true);
         setAnalysisProgress(analysisStatus.progress || 0);
         message.loading({ content: '正在恢复章节分析状态...', key: 'analyze', duration: 0 });
-        startAnalysisPolling(chapterData.project_id, chapterData.content);
+        startAnalysisPolling(analysisStatus.task_id, chapterData.project_id, chapterData.content);
       } else {
         setAnalyzing(false);
         setAnalysisProgress(0);
@@ -330,8 +333,7 @@ const ChapterReader: React.FC = () => {
         return;
       }
       console.error('Failed to load chapter reader data:', err);
-      const loadError = err as { response?: { data?: { detail?: string } }; message?: string };
-      setError(loadError.response?.data?.detail || loadError.message || '\u52a0\u8f7d\u5931\u8d25');
+      setError(getApiErrorMessage(err, '\u52a0\u8f7d\u5931\u8d25'));
     } finally {
       if (loadAbortRef.current === abortController) {
         loadAbortRef.current = null;
@@ -363,7 +365,7 @@ const ChapterReader: React.FC = () => {
       abortPendingLoad();
       stopAnalysisPolling();
     };
-  }, [abortPendingLoad, chapterId, loadChapterData]);
+  }, [abortPendingLoad, chapterId, loadChapterData, stopAnalysisPolling]);
 
   const handleAnnotationClick = (annotation: MemoryAnnotation) => {
     setActiveAnnotationId(annotation.id);
@@ -395,7 +397,14 @@ const ChapterReader: React.FC = () => {
     stopAnalysisPolling();
 
     try {
-      const existingStatus = await chapterApi.getChapterAnalysisStatus(chapterId, chapter?.project_id);
+      const isCurrentChapter = () => chapterIdRef.current === chapterId;
+      const existingStatus = await trackedChapterApi.getChapterAnalysisStatus(
+        chapterId,
+        chapter?.project_id,
+        undefined,
+        isCurrentChapter,
+      );
+      if (!isCurrentChapter()) return;
       if (isAnalysisTaskActive(existingStatus)) {
         setAnalyzing(true);
         setAnalysisProgress(existingStatus.progress || 0);
@@ -404,7 +413,7 @@ const ChapterReader: React.FC = () => {
           key: 'analyze',
           duration: 0,
         });
-        startAnalysisPolling(chapter?.project_id, chapter?.content);
+        startAnalysisPolling(existingStatus.task_id, chapter?.project_id, chapter?.content);
         return;
       }
 
@@ -412,14 +421,15 @@ const ChapterReader: React.FC = () => {
       setAnalysisProgress(0);
       message.loading({ content: '开始分析章节...', key: 'analyze', duration: 0 });
 
-      await chapterApi.triggerChapterAnalysis(chapterId, chapter?.project_id);
-      startAnalysisPolling(chapter?.project_id, chapter?.content);
+      const created = await trackedChapterApi.triggerChapterAnalysis(chapterId, chapter?.project_id);
+      if (!isCurrentChapter()) return;
+      startAnalysisPolling(created.task_id, chapter?.project_id, chapter?.content);
     } catch (err: unknown) {
+      if (chapterIdRef.current !== chapterId) return;
       stopAnalysisPolling();
       setAnalyzing(false);
-      const error = err as { response?: { data?: { detail?: string } } };
       message.error({
-        content: error.response?.data?.detail || '触发分析失败',
+        content: getApiErrorMessage(err, '触发分析失败'),
         key: 'analyze'
       });
     }

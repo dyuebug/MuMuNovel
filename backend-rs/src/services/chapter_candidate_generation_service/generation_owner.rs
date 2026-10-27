@@ -45,7 +45,12 @@ pub(crate) struct ChapterCandidateRecordBuildInput {
     pub(crate) attempt_kind: String,
 }
 
-pub(crate) struct ChapterCandidateGenerationDependencies<
+pub(crate) struct ChapterCandidateGenerationDependencies<CollectOutput, BuildRecord> {
+    pub(crate) collect_generation_candidate_output_fn: CollectOutput,
+    pub(crate) build_generation_candidate_record_fn: BuildRecord,
+}
+
+pub(super) struct ChapterCandidateGenerationWorkflowDependencies<
     CollectOutput,
     BuildRecord,
     ShouldAdd,
@@ -54,40 +59,22 @@ pub(crate) struct ChapterCandidateGenerationDependencies<
     RetryTemp,
     SelectBest,
 > {
-    pub(crate) collect_generation_candidate_output_fn: CollectOutput,
-    pub(crate) build_generation_candidate_record_fn: BuildRecord,
-    pub(crate) should_generate_additional_candidate_fn: ShouldAdd,
-    pub(crate) build_candidate_retry_prompt_suffix_fn: RetryPrompt,
-    pub(crate) build_candidate_retry_strategy_suffix_fn: RetryStrategy,
-    pub(crate) resolve_candidate_retry_temperature_fn: RetryTemp,
-    pub(crate) select_best_generation_candidate_fn: SelectBest,
+    pub(super) collect_generation_candidate_output_fn: CollectOutput,
+    pub(super) build_generation_candidate_record_fn: BuildRecord,
+    pub(super) should_generate_additional_candidate_fn: ShouldAdd,
+    pub(super) build_candidate_retry_prompt_suffix_fn: RetryPrompt,
+    pub(super) build_candidate_retry_strategy_suffix_fn: RetryStrategy,
+    pub(super) resolve_candidate_retry_temperature_fn: RetryTemp,
+    pub(super) select_best_generation_candidate_fn: SelectBest,
 }
 
-pub(crate) fn build_default_generation_dependencies<CollectOutput, CollectFuture, BuildRecord>(
+pub(crate) fn build_default_generation_dependencies<CollectOutput, BuildRecord>(
     collect_generation_candidate_output_fn: CollectOutput,
     build_generation_candidate_record_fn: BuildRecord,
-) -> ChapterCandidateGenerationDependencies<
-    CollectOutput,
-    BuildRecord,
-    impl FnMut(Value, usize, i64) -> bool,
-    impl FnMut(Option<Value>, i64) -> Option<String>,
-    impl FnMut(Option<Value>, Option<Value>, i64, String) -> Option<String>,
-    impl FnMut(f64, Option<Value>, Option<Value>, i64) -> Option<f64>,
-    impl FnMut(Vec<Value>) -> Option<Value>,
->
-where
-    CollectOutput: FnMut(ChapterCandidateOutputCollectInput) -> CollectFuture,
-    CollectFuture: Future<Output = Result<ChapterCandidateOutput, String>>,
-    BuildRecord: FnMut(ChapterCandidateRecordBuildInput) -> Result<Value, String>,
-{
+) -> ChapterCandidateGenerationDependencies<CollectOutput, BuildRecord> {
     ChapterCandidateGenerationDependencies {
         collect_generation_candidate_output_fn,
         build_generation_candidate_record_fn,
-        should_generate_additional_candidate_fn: should_generate_additional_candidate,
-        build_candidate_retry_prompt_suffix_fn: build_candidate_retry_prompt_suffix,
-        build_candidate_retry_strategy_suffix_fn: build_candidate_retry_strategy_suffix,
-        resolve_candidate_retry_temperature_fn: resolve_candidate_retry_temperature,
-        select_best_generation_candidate_fn: select_best_generation_candidate,
     }
 }
 
@@ -110,7 +97,30 @@ impl ChapterCandidateGenerationResult {
     }
 }
 
-pub(crate) async fn generate_candidate_pool_workflow<
+pub(crate) async fn generate_candidate_pool_workflow<CollectOutput, CollectFuture, BuildRecord>(
+    request: &mut ChapterCandidateGenerationRequest,
+    dependencies: &mut ChapterCandidateGenerationDependencies<CollectOutput, BuildRecord>,
+) -> Result<ChapterCandidateGenerationResult, String>
+where
+    CollectOutput: FnMut(ChapterCandidateOutputCollectInput) -> CollectFuture,
+    CollectFuture: Future<Output = Result<ChapterCandidateOutput, String>>,
+    BuildRecord: FnMut(ChapterCandidateRecordBuildInput) -> Result<Value, String>,
+{
+    let mut workflow_dependencies = ChapterCandidateGenerationWorkflowDependencies {
+        collect_generation_candidate_output_fn: &mut dependencies
+            .collect_generation_candidate_output_fn,
+        build_generation_candidate_record_fn: &mut dependencies
+            .build_generation_candidate_record_fn,
+        should_generate_additional_candidate_fn: should_generate_additional_candidate,
+        build_candidate_retry_prompt_suffix_fn: build_candidate_retry_prompt_suffix,
+        build_candidate_retry_strategy_suffix_fn: build_candidate_retry_strategy_suffix,
+        resolve_candidate_retry_temperature_fn: resolve_candidate_retry_temperature,
+        select_best_generation_candidate_fn: select_best_generation_candidate,
+    };
+    generate_candidate_pool_workflow_with_dependencies(request, &mut workflow_dependencies).await
+}
+
+pub(super) async fn generate_candidate_pool_workflow_with_dependencies<
     CollectOutput,
     CollectFuture,
     BuildRecord,
@@ -121,7 +131,7 @@ pub(crate) async fn generate_candidate_pool_workflow<
     SelectBest,
 >(
     request: &mut ChapterCandidateGenerationRequest,
-    dependencies: &mut ChapterCandidateGenerationDependencies<
+    dependencies: &mut ChapterCandidateGenerationWorkflowDependencies<
         CollectOutput,
         BuildRecord,
         ShouldAdd,
@@ -151,8 +161,8 @@ where
         request.runtime_state.as_mut(),
         1,
         resolved_max_candidates,
-        &initial_labels.generation_path,
-        &initial_labels.attempt_kind,
+        initial_labels.generation_path,
+        initial_labels.attempt_kind,
         false,
         false,
     );
@@ -164,8 +174,8 @@ where
             request.runtime_state.as_mut(),
             candidate_index,
             resolved_max_candidates,
-            &labels.generation_path,
-            &labels.attempt_kind,
+            labels.generation_path,
+            labels.attempt_kind,
             candidate_index > 1,
             false,
         );

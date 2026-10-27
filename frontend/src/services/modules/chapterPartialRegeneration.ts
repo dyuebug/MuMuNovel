@@ -60,14 +60,16 @@ export type ChapterRegenerateResult = {
   analysis_task_id?: string | null;
 };
 
-export const chapterPartialRegenerationApi = {
+export const createChapterPartialRegenerationApi = (
+  taskApi: Pick<typeof backgroundTaskApi, 'createTask' | 'getTaskStatus'> = backgroundTaskApi,
+) => ({
   regenerateChapterInBackground: async (
     chapterId: string,
     data: RegenerationPayload,
     options?: SSEClientOptions<ChapterRegenerateResult>,
     projectId?: string,
   ) => {
-    const createdTask = await backgroundTaskApi.createTask({
+    const createdTask = await taskApi.createTask({
       task_type: 'chapter_regenerate',
       project_id: projectId || chapterId,
       payload: {
@@ -80,7 +82,7 @@ export const chapterPartialRegenerationApi = {
     });
 
     return waitForBackgroundTaskCompletion<typeof createdTask, ChapterRegenerateResult>(createdTask, {
-      pollTask: backgroundTaskApi.getTaskStatus,
+      pollTask: taskApi.getTaskStatus,
       sseOptions: options,
       progressMessage: '章节重生成任务已创建',
       failureFallbackMessage: '章节重生成失败',
@@ -104,7 +106,7 @@ export const chapterPartialRegenerationApi = {
     data: PartialRegeneratePayload,
     options?: SSEClientOptions<PartialRegenerateResult>,
   ) => {
-    const createdTask = await backgroundTaskApi.createTask({
+    const createdTask = await taskApi.createTask({
       task_type: 'chapter_partial_regenerate',
       project_id: chapterId,
       payload: {
@@ -117,7 +119,7 @@ export const chapterPartialRegenerationApi = {
     });
 
     return waitForBackgroundTaskCompletion<typeof createdTask, PartialRegenerateResult>(createdTask, {
-      pollTask: backgroundTaskApi.getTaskStatus,
+      pollTask: taskApi.getTaskStatus,
       sseOptions: options,
       progressMessage: '局部重写任务已创建',
       failureFallbackMessage: '局部重写失败',
@@ -138,4 +140,6 @@ export const chapterPartialRegenerationApi = {
       old_word_count: number;
       message: string;
     }>(`/chapters/${chapterId}/apply-partial-regenerate`, data),
-};
+});
+
+export const chapterPartialRegenerationApi = createChapterPartialRegenerationApi();

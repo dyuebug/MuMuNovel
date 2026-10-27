@@ -1445,9 +1445,8 @@ mod tests {
         assert_eq!(payload["items"].as_array().map(Vec::len), Some(2));
         assert_eq!(payload["items"][0]["chapter_id"], "chapter-1");
         assert_eq!(payload["items"][1]["chapter_number"], 2);
-        assert_eq!(
-            payload["items"][1]["latest_quality_metrics"]["repair_guidance"]["summary"].is_string(),
-            true
+        assert!(
+            payload["items"][1]["latest_quality_metrics"]["repair_guidance"]["summary"].is_string()
         );
         assert_eq!(payload["quality_metrics_summary"]["chapter_count"], 2);
         assert_eq!(payload["quality_metrics_summary"]["total_chapters"], 3);

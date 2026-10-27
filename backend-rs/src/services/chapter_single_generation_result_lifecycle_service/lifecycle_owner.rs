@@ -1,6 +1,6 @@
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -506,23 +506,44 @@ fn merge_generated_chapter_history_quality_metrics(
     Value::Object(existing_payload)
 }
 
-pub(crate) async fn update_latest_generated_chapter_history_quality_metrics(
-    db: &DatabaseConnection,
+fn history_matches_applied_chapter_content(
+    history: &generation_history::Model,
+    content: &str,
+) -> bool {
+    let Some(generated_content) = history.generated_content.as_deref() else {
+        return false;
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(generated_content) else {
+        return generated_content == content;
+    };
+
+    persisted_history_payload_view(Some(generated_content)).content_applied
+        && payload.get("content").and_then(Value::as_str) == Some(content)
+}
+
+pub(crate) async fn update_latest_generated_chapter_history_quality_metrics<C>(
+    db: &C,
     chapter_id: &str,
     content: &str,
     quality_metrics: &Value,
-) -> Result<(), String> {
-    let Some(history_model) = generation_history::Entity::find()
+) -> Result<(), String>
+where
+    C: ConnectionTrait,
+{
+    let history_model = generation_history::Entity::find()
         .filter(generation_history::Column::ChapterId.eq(Some(chapter_id.to_string())))
         .filter(
             generation_history::Column::Model
                 .eq(Some(CHAPTER_GENERATION_HISTORY_MODEL.to_string())),
         )
         .order_by_desc(generation_history::Column::CreatedAt)
-        .one(db)
+        .order_by_desc(generation_history::Column::Id)
+        .all(db)
         .await
         .map_err(|error| error.to_string())?
-    else {
+        .into_iter()
+        .find(|history| history_matches_applied_chapter_content(history, content));
+    let Some(history_model) = history_model else {
         return Ok(());
     };
 
@@ -548,11 +569,12 @@ mod tests {
     use super::{
         build_single_generation_followup_draft_result,
         build_single_generation_result_lifecycle_owner_contract, generated_result_lifecycle_view,
-        generated_result_quality_view, merge_generated_chapter_history_quality_metrics,
-        persisted_history_payload_view, single_generation_candidate_draft_attempt_view,
+        generated_result_quality_view, history_matches_applied_chapter_content,
+        merge_generated_chapter_history_quality_metrics, persisted_history_payload_view,
+        single_generation_candidate_draft_attempt_view,
         single_generation_candidate_draft_lifecycle_view,
     };
-    use crate::models::chapter;
+    use crate::models::{chapter, generation_history};
     use crate::services::chapter_generation_runtime_service::GeneratedChapterResult;
     use chrono::Utc;
 
@@ -652,21 +674,21 @@ mod tests {
     #[test]
     fn should_build_generated_result_lifecycle_view_for_quality_gate_actions() {
         let retry = generated_result_lifecycle_view("writing", Some("retry"), "candidate");
-        assert_eq!(retry.content_applied, false);
-        assert_eq!(retry.provisional_draft_saved, true);
+        assert!(!retry.content_applied);
+        assert!(retry.provisional_draft_saved);
         assert_eq!(retry.attempt_state, "retry");
         assert_eq!(retry.chapter_status, "draft");
 
         let manual_review =
             generated_result_lifecycle_view("writing", Some("manual_review"), "candidate");
-        assert_eq!(manual_review.content_applied, true);
-        assert_eq!(manual_review.provisional_draft_saved, false);
+        assert!(manual_review.content_applied);
+        assert!(!manual_review.provisional_draft_saved);
         assert_eq!(manual_review.attempt_state, "applied");
         assert_eq!(manual_review.chapter_status, "completed");
 
         let applied = generated_result_lifecycle_view("writing", Some("continue"), "candidate");
-        assert_eq!(applied.content_applied, true);
-        assert_eq!(applied.provisional_draft_saved, false);
+        assert!(applied.content_applied);
+        assert!(!applied.provisional_draft_saved);
         assert_eq!(applied.attempt_state, "applied");
         assert_eq!(applied.chapter_status, "completed");
     }
@@ -699,8 +721,8 @@ mod tests {
             None,
         );
 
-        assert_eq!(followup.content_applied, false);
-        assert_eq!(followup.provisional_draft_saved, true);
+        assert!(!followup.content_applied);
+        assert!(followup.provisional_draft_saved);
         assert_eq!(followup.attempt_state, "retry");
         assert_eq!(followup.chapter_status, "draft");
         assert_eq!(followup.quality_gate_action.as_deref(), Some("retry"));
@@ -853,6 +875,48 @@ mod tests {
     }
 
     #[test]
+    fn should_match_only_applied_history_for_the_analyzed_content() {
+        let history = |generated_content: Option<String>| generation_history::Model {
+            id: "history-1".to_string(),
+            project_id: "project-1".to_string(),
+            chapter_id: Some("chapter-1".to_string()),
+            prompt: None,
+            generated_content,
+            model: Some(super::CHAPTER_GENERATION_HISTORY_MODEL.to_string()),
+            tokens_used: None,
+            generation_time: None,
+            created_at: None,
+        };
+
+        let applied = history(Some(
+            json!({"content": "当前正文", "content_applied": true}).to_string(),
+        ));
+        let candidate = history(Some(
+            json!({"content": "当前正文", "content_applied": false}).to_string(),
+        ));
+        let different = history(Some(
+            json!({"content": "较新但不同的正文", "content_applied": true}).to_string(),
+        ));
+
+        assert!(history_matches_applied_chapter_content(
+            &applied,
+            "当前正文"
+        ));
+        assert!(!history_matches_applied_chapter_content(
+            &candidate,
+            "当前正文"
+        ));
+        assert!(!history_matches_applied_chapter_content(
+            &different,
+            "当前正文"
+        ));
+        assert!(history_matches_applied_chapter_content(
+            &history(Some("当前正文".to_string())),
+            "当前正文"
+        ));
+    }
+
+    #[test]
     fn should_build_persisted_history_payload_view_from_generated_history_payload() {
         let payload = json!({
             "content_applied": false,
@@ -865,7 +929,7 @@ mod tests {
 
         let view = persisted_history_payload_view(Some(&payload.to_string()));
 
-        assert_eq!(view.content_applied, false);
+        assert!(!view.content_applied);
         assert_eq!(view.attempt_state.as_deref(), Some("manual_review"));
         assert_eq!(
             view.candidate_gateway_metadata

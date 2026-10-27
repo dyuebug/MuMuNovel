@@ -7,9 +7,10 @@ use crate::{
         cooperative_cancellation_service::CooperativeCancellationToken,
         project_service::ProjectService,
         wizard_outline_generation_service::{
-            generate_outline_plan_for_project_with_guidance, GenerateOutlinePlanForProject,
-            GeneratedOutlineItem, GeneratedOutlinePlan, WizardOutlineGenerationError,
+            generate_outline_plan_for_project_with_guidance, GeneratedOutlineItem,
+            GeneratedOutlinePlan, WizardOutlineGenerationError,
         },
+        wizard_service::GenerateOutlinePlanForProject,
     },
     tasks::types::TaskRecord,
 };
@@ -51,7 +52,7 @@ impl OutlineAdapterError {
 pub(crate) enum OutlineAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -219,7 +220,7 @@ pub(crate) async fn execute_outline_design_step(
     });
     Ok(OutlineAdapterOutcome::StepCompleted {
         result,
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 
@@ -329,12 +330,7 @@ async fn finish_waiting_human(
 ) -> Result<OutlineAdapterOutcome, OutlineAdapterError> {
     let terminal = NovelAutopilotRepository::complete_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         terminal_status,
         NovelAutopilotStepTerminalPatch {
             result_digest,

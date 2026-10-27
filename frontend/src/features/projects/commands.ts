@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { useBackgroundTaskStore } from '../../store/backgroundTasks';
 import { useStore } from '../../store';
-import { projectApi } from '../../services/modularApi';
+import { projectApi } from '../../services/modules/projects';
 import type { ProjectCreate, ProjectUpdate } from '../../types';
 import { runStoreMutation } from '../../store/storeMutationHelpers';
 

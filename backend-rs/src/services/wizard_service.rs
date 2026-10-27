@@ -11,9 +11,11 @@ use tracing::warn;
 
 use crate::ai::service::AIService;
 use crate::models::{career, character, project};
-use crate::services::career_service::CareerService;
+use crate::services::career_service::{CareerService, CreateCareerInput};
 use crate::services::chapter_service::ChapterService;
-use crate::services::character_service::CharacterService;
+use crate::services::character_service::{
+    CharacterCreateAttributes, CharacterFullCreateAttributes, CharacterService,
+};
 use crate::services::generation_contract_service::GenerationIntentKind;
 use crate::services::generation_execution_audit_service::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
@@ -21,6 +23,9 @@ use crate::services::generation_execution_audit_service::{
 use crate::services::outline_service::OutlineService;
 use crate::services::project_service::{CreateProjectParams, ProjectService};
 use crate::services::prompt_template_service::PromptTemplateService;
+use crate::services::relationship_persistence_service::{
+    RelationshipCreateAttributes, RelationshipPersistenceService, RelationshipSource,
+};
 use crate::services::settings_service::SettingsService;
 use crate::services::wizard_world_generation_service::{
     generate_world_building_for_project, GenerateWorldBuildingForProject,
@@ -31,7 +36,8 @@ use crate::utils::sse::SseChannel;
 pub(crate) use outline_quality_owner::build_outline_quality_guidance_bundle;
 pub(crate) use outline_requirement_owner::{
     build_continue_outline_requirements, build_project_long_term_goal,
-    build_wizard_outline_requirements,
+    build_wizard_outline_requirements, ContinueOutlineContinuity, ContinueOutlineRequirementInput,
+    OutlineNarrativePreferences, OutlineQualityGuidance, WizardOutlineRequirementInput,
 };
 
 const MAX_WORLD_RETRIES: u32 = 3;
@@ -40,6 +46,25 @@ const MAX_WORLD_RETRIES: u32 = 3;
 pub(crate) enum OutlineRuntimeStage {
     Opening,
     Continuation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GenerateOutlinePlanForProject<'a> {
+    pub user_id: &'a str,
+    pub project_id: &'a str,
+    pub chapter_count: usize,
+    pub narrative_perspective: Option<&'a str>,
+    pub target_words: i32,
+    pub requirements: Option<&'a str>,
+    pub creative_mode: Option<&'a str>,
+    pub story_focus: Option<&'a str>,
+    pub plot_stage: Option<&'a str>,
+    pub story_creation_brief: Option<&'a str>,
+    pub quality_preset: Option<&'a str>,
+    pub quality_notes: Option<&'a str>,
+    pub compact_mode: bool,
+    pub provider_override: Option<&'a str>,
+    pub model_override: Option<&'a str>,
 }
 
 impl OutlineRuntimeStage {
@@ -210,6 +235,22 @@ fn parse_character_batch_items(cleaned: &str) -> Result<Vec<Value>, String> {
     Ok(vec![data])
 }
 
+fn read_character_age(character: &Value) -> Option<String> {
+    match character.get("age") {
+        Some(Value::String(age)) => Some(age.clone()),
+        Some(Value::Number(age)) => Some(age.to_string()),
+        _ => None,
+    }
+}
+
+fn read_character_traits(character: &Value) -> Option<String> {
+    match character.get("traits") {
+        Some(Value::String(traits)) => Some(traits.clone()),
+        Some(value) if !value.is_null() => Some(value.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 fn build_wizard_outline_generation_owner_contract() -> Value {
     serde_json::json!({
@@ -249,184 +290,6 @@ fn default_world_data() -> Value {
         "atmosphere": "AI多次返回为空，请稍后重试",
         "rules": "AI多次返回为空，请稍后重试"
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        attach_wizard_outline_generation_execution_audits, build_outline_create_system_prompt,
-        build_outline_runtime_system_prompt, build_wizard_outline_generation_owner_contract,
-        clean_json_response, parse_character_batch_items, OutlineRuntimeStage,
-    };
-    use crate::models::project;
-    use crate::services::generation_execution_audit_service::GenerationExecutionAuditV1;
-    use crate::services::role_model_policy_service::{GenerationRole, ModelSelectionSource};
-    use chrono::NaiveDateTime;
-    use serde_json::json;
-
-    fn project_model() -> project::Model {
-        project::Model {
-            id: "project-1".to_string(),
-            user_id: "user-1".to_string(),
-            title: "测试小说".to_string(),
-            description: None,
-            theme: Some("成长".to_string()),
-            genre: Some("玄幻".to_string()),
-            target_words: 100000,
-            current_words: 0,
-            status: "active".to_string(),
-            wizard_status: "completed".to_string(),
-            wizard_step: 4,
-            outline_mode: "one-to-many".to_string(),
-            world_time_period: Some("乱世末年".to_string()),
-            world_location: Some("北境雪原".to_string()),
-            world_atmosphere: Some("压抑肃杀".to_string()),
-            world_rules: Some("灵力暴走会反噬经脉".to_string()),
-            chapter_count: Some(100),
-            narrative_perspective: Some("第三人称".to_string()),
-            character_count: 4,
-            default_creative_mode: None,
-            default_story_focus: None,
-            default_plot_stage: None,
-            default_story_creation_brief: None,
-            default_quality_preset: None,
-            default_quality_notes: None,
-            created_at: NaiveDateTime::parse_from_str("1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
-                .unwrap(),
-            updated_at: None,
-        }
-    }
-
-    fn sample_execution_audit(actual_model: &str) -> GenerationExecutionAuditV1 {
-        GenerationExecutionAuditV1 {
-            schema_version: "generation-execution-audit/v1".to_string(),
-            role: GenerationRole::Planner,
-            policy_schema_version: "role-model-policy/v1".to_string(),
-            policy_digest: "policy-digest".to_string(),
-            requested_provider: Some("openai".to_string()),
-            requested_model: Some("requested-model".to_string()),
-            resolved_provider: "openai".to_string(),
-            resolved_model: "resolved-model".to_string(),
-            actual_provider: "openai".to_string(),
-            actual_model: actual_model.to_string(),
-            provider_source: ModelSelectionSource::GlobalSettings,
-            model_source: ModelSelectionSource::RoleOverride,
-            fallbacks: Vec::new(),
-            endpoint_summary: None,
-        }
-    }
-
-    #[test]
-    fn wizard_outline_generation_owner_contract_is_planner_tracked_and_additive() {
-        let contract = build_wizard_outline_generation_owner_contract();
-        assert_eq!(contract["intent"], "outline_generate");
-        assert_eq!(contract["role"], "planner");
-        assert_eq!(
-            contract["role_aware_config_owner"],
-            "SettingsService::build_role_aware_ai_config"
-        );
-        assert_eq!(
-            contract["tracked_ai_owner"],
-            "AIService::generate_text_stream_tracked"
-        );
-        assert_eq!(contract["preserves_retry_order"], true);
-        assert_eq!(contract["writes_outline_structure"], false);
-        assert_eq!(contract["writes_generation_history"], false);
-        assert_eq!(contract["adds_sse_event_kind"], false);
-    }
-
-    #[test]
-    fn wizard_outline_execution_audits_preserve_legacy_result_and_call_order() {
-        let mut result = json!({
-            "message": "legacy message", "outline_count": 2, "chapter_count": 0,
-            "outline_mode": "detail", "outlines": [{"id": "outline-1"}], "chapters": []
-        });
-        let audits = vec![
-            sample_execution_audit("primary-model"),
-            sample_execution_audit("retry-model"),
-        ];
-        attach_wizard_outline_generation_execution_audits(&mut result, &audits).unwrap();
-        assert_eq!(result["message"], "legacy message");
-        assert_eq!(result["outline_count"], 2);
-        assert_eq!(result["outlines"][0]["id"], "outline-1");
-        assert_eq!(
-            result["generation_execution_audit"][0]["actual_model"],
-            "primary-model"
-        );
-        assert_eq!(
-            result["generation_execution_audit"][1]["actual_model"],
-            "retry-model"
-        );
-        let serialized = serde_json::to_string(&result["generation_execution_audit"])
-            .unwrap()
-            .to_lowercase();
-        for forbidden in ["prompt", "content", "api_key", "authorization", "https://"] {
-            assert!(!serialized.contains(forbidden));
-        }
-    }
-
-    #[test]
-    fn extracts_json_array_from_wrapped_text() {
-        let raw = "好的，下面是结果：\n```json\n[{\"name\":\"甲\"},{\"name\":\"乙\"}]\n```\n请查收";
-        let cleaned = clean_json_response(raw);
-
-        assert_eq!(cleaned, "[{\"name\":\"甲\"},{\"name\":\"乙\"}]");
-    }
-
-    #[test]
-    fn extracts_json_array_without_code_fence() {
-        let raw = "我将严格输出JSON。\n[{\"name\":\"甲\",\"is_organization\":false}]\n以上为结果";
-        let cleaned = clean_json_response(raw);
-
-        assert_eq!(cleaned, "[{\"name\":\"甲\",\"is_organization\":false}]");
-    }
-
-    #[test]
-    fn keeps_plain_text_when_no_json_found() {
-        let raw = "这不是合法json";
-        let cleaned = clean_json_response(raw);
-
-        assert_eq!(cleaned, raw);
-    }
-
-    #[test]
-    fn parses_character_wrapper_object() {
-        let cleaned = r#"{"characters":[{"name":"甲"},{"name":"乙"}]}"#;
-        let parsed = parse_character_batch_items(cleaned).unwrap();
-
-        assert_eq!(parsed, vec![json!({"name":"甲"}), json!({"name":"乙"})]);
-    }
-
-    #[test]
-    fn outline_create_system_prompt_uses_shared_runtime_constraints() {
-        let prompt = build_outline_create_system_prompt(&project_model(), 3);
-
-        assert!(prompt.contains("当前阶段：开局阶段"));
-        assert!(prompt.contains("本轮目标章节数：3"));
-        assert!(prompt.contains("时间背景：乱世末年"));
-        assert!(prompt.contains("每章至少包含一次“目标受阻→角色选择→代价/新麻烦”的推进链"));
-    }
-
-    #[test]
-    fn outline_runtime_system_prompt_supports_continuation_defaults() {
-        let mut project_model = project_model();
-        project_model.world_time_period = None;
-        project_model.world_location = None;
-        project_model.world_atmosphere = None;
-        project_model.world_rules = None;
-
-        let prompt = build_outline_runtime_system_prompt(
-            &project_model,
-            5,
-            OutlineRuntimeStage::Continuation,
-        );
-
-        assert!(prompt.contains("当前阶段：续写阶段"));
-        assert!(prompt.contains("本轮目标章节数：5"));
-        assert!(prompt.contains("时间背景：未设定"));
-        assert!(prompt.contains("世界规则：未设定"));
-        assert!(prompt.contains("摘要优先写“发生了什么”"));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -487,13 +350,7 @@ pub async fn generate_world_building(
     };
 
     // --- Look up WORLD_BUILDING template ---
-    send_progress!(
-        channel,
-        progress,
-        &format!("准备AI提示词..."),
-        15,
-        "processing"
-    );
+    send_progress!(channel, progress, "准备AI提示词...", 15, "processing");
 
     let template = match PromptTemplateService::system_template_info("WORLD_BUILDING") {
         Some(t) => t,
@@ -542,13 +399,7 @@ pub async fn generate_world_building(
         let estimated_total = 3000usize;
         let mut chunk_count = 0u64;
 
-        send_progress!(
-            channel,
-            progress,
-            &format!("生成世界观中..."),
-            20,
-            "processing"
-        );
+        send_progress!(channel, progress, "生成世界观中...", 20, "processing");
 
         // Stream AI response
         let mut rx = ai_service.generate_text_stream(prompt.clone(), system_prompt.clone(), None);
@@ -564,7 +415,7 @@ pub async fn generate_world_building(
                         channel.chunk(&text).await;
                         chunk_count += 1;
 
-                        if chunk_count % 10 == 0 {
+                        if chunk_count.is_multiple_of(10) {
                             let current_len = accumulated_text.len();
                             let char_bonus =
                                 (current_len as f64 / estimated_total as f64 * 60.0) as u32;
@@ -789,8 +640,6 @@ pub async fn regenerate_world_building(
         .await;
     channel.done().await;
 }
-
-#[allow(clippy::too_many_arguments)]
 pub async fn generate_career_system(
     db: &DatabaseConnection,
     channel: &SseChannel,
@@ -937,7 +786,7 @@ pub async fn generate_career_system(
                         channel.chunk(&text).await;
                         chunk_count += 1;
 
-                        if chunk_count % 10 == 0 {
+                        if chunk_count.is_multiple_of(10) {
                             let pct = (20 + (accumulated.len() as u32 / 50).min(60)).clamp(20, 80);
                             channel
                                 .progress(
@@ -1030,30 +879,31 @@ pub async fn generate_career_system(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&default_name);
+            let stages = career_info
+                .get("stages")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "[]".into());
+            let attribute_bonuses = career_info.get("attribute_bonuses").map(|v| v.to_string());
             match CareerService::create_full(
                 db,
-                project_id,
-                name,
-                "main",
-                career_info.get("description").and_then(|v| v.as_str()),
-                career_info.get("category").and_then(|v| v.as_str()),
-                &career_info
-                    .get("stages")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "[]".into()),
-                career_info
-                    .get("max_stage")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(10) as i32,
-                career_info.get("requirements").and_then(|v| v.as_str()),
-                career_info
-                    .get("special_abilities")
-                    .and_then(|v| v.as_str()),
-                career_info.get("worldview_rules").and_then(|v| v.as_str()),
-                career_info
-                    .get("attribute_bonuses")
-                    .map(|v| v.to_string())
-                    .as_deref(),
+                CreateCareerInput {
+                    project_id,
+                    name,
+                    career_type: "main",
+                    description: career_info.get("description").and_then(|v| v.as_str()),
+                    category: career_info.get("category").and_then(|v| v.as_str()),
+                    stages: &stages,
+                    max_stage: career_info
+                        .get("max_stage")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(10) as i32,
+                    requirements: career_info.get("requirements").and_then(|v| v.as_str()),
+                    special_abilities: career_info
+                        .get("special_abilities")
+                        .and_then(|v| v.as_str()),
+                    worldview_rules: career_info.get("worldview_rules").and_then(|v| v.as_str()),
+                    attribute_bonuses: attribute_bonuses.as_deref(),
+                },
             )
             .await
             {
@@ -1079,30 +929,31 @@ pub async fn generate_career_system(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&default_name);
+            let stages = career_info
+                .get("stages")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "[]".into());
+            let attribute_bonuses = career_info.get("attribute_bonuses").map(|v| v.to_string());
             match CareerService::create_full(
                 db,
-                project_id,
-                name,
-                "sub",
-                career_info.get("description").and_then(|v| v.as_str()),
-                career_info.get("category").and_then(|v| v.as_str()),
-                &career_info
-                    .get("stages")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "[]".into()),
-                career_info
-                    .get("max_stage")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(5) as i32,
-                career_info.get("requirements").and_then(|v| v.as_str()),
-                career_info
-                    .get("special_abilities")
-                    .and_then(|v| v.as_str()),
-                career_info.get("worldview_rules").and_then(|v| v.as_str()),
-                career_info
-                    .get("attribute_bonuses")
-                    .map(|v| v.to_string())
-                    .as_deref(),
+                CreateCareerInput {
+                    project_id,
+                    name,
+                    career_type: "sub",
+                    description: career_info.get("description").and_then(|v| v.as_str()),
+                    category: career_info.get("category").and_then(|v| v.as_str()),
+                    stages: &stages,
+                    max_stage: career_info
+                        .get("max_stage")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(5) as i32,
+                    requirements: career_info.get("requirements").and_then(|v| v.as_str()),
+                    special_abilities: career_info
+                        .get("special_abilities")
+                        .and_then(|v| v.as_str()),
+                    worldview_rules: career_info.get("worldview_rules").and_then(|v| v.as_str()),
+                    attribute_bonuses: attribute_bonuses.as_deref(),
+                },
             )
             .await
             {
@@ -1277,7 +1128,7 @@ pub async fn generate_characters(
     let sys_prompt: Option<String> = ai_config.system_prompt.clone();
     let ai_service = AIService::new(ai_config);
 
-    let total_batches = (count + BATCH_SIZE - 1) / BATCH_SIZE;
+    let total_batches = count.div_ceil(BATCH_SIZE);
     let mut all_characters: Vec<Value> = Vec::new();
 
     // --- Batch generation loop ---
@@ -1446,7 +1297,7 @@ pub async fn generate_characters(
                             channel.chunk(&text).await;
                             chunk_count += 1;
 
-                            if chunk_count % 10 == 0 {
+                            if chunk_count.is_multiple_of(10) {
                                 let pct = (batch_progress
                                     + (accumulated.len() as u32 / 40).min(45))
                                 .clamp(batch_progress, batch_progress + 45);
@@ -1631,7 +1482,8 @@ pub async fn generate_characters(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let traits_str = char_data.get("traits").map(|v| v.to_string());
+        let traits = read_character_traits(char_data);
+        let age = read_character_age(char_data);
 
         // Build relationships text from relationships_array
         let rel_text = char_data
@@ -1659,23 +1511,24 @@ pub async fn generate_characters(
         match CharacterService::create_full(
             db,
             project_id,
-            name,
-            is_org,
-            char_data.get("role_type").and_then(|v| v.as_str()),
-            char_data.get("personality").and_then(|v| v.as_str()),
-            char_data.get("background").and_then(|v| v.as_str()),
-            char_data.get("appearance").and_then(|v| v.as_str()),
-            char_data
-                .get("age")
-                .and_then(|v| v.as_str())
-                .or_else(|| char_data.get("age").and_then(|v| v.as_i64()).map(|_| "0")),
-            char_data.get("gender").and_then(|v| v.as_str()),
-            traits_str.as_deref(),
-            char_data.get("organization_type").and_then(|v| v.as_str()),
-            char_data
-                .get("organization_purpose")
-                .and_then(|v| v.as_str()),
-            rel_text.as_deref(),
+            CharacterFullCreateAttributes {
+                core: CharacterCreateAttributes {
+                    name,
+                    is_organization: is_org,
+                    role_type: char_data.get("role_type").and_then(|v| v.as_str()),
+                    personality: char_data.get("personality").and_then(|v| v.as_str()),
+                    background: char_data.get("background").and_then(|v| v.as_str()),
+                    appearance: char_data.get("appearance").and_then(|v| v.as_str()),
+                    age: age.as_deref(),
+                    gender: char_data.get("gender").and_then(|v| v.as_str()),
+                },
+                traits: traits.as_deref(),
+                organization_type: char_data.get("organization_type").and_then(|v| v.as_str()),
+                organization_purpose: char_data
+                    .get("organization_purpose")
+                    .and_then(|v| v.as_str()),
+                relationships: rel_text.as_deref(),
+            },
         )
         .await
         {
@@ -1807,21 +1660,41 @@ pub async fn generate_characters(
                 };
 
                 if valid_name_set.contains(target_name) {
-                    let _ = CharacterService::create_relationship(
+                    match RelationshipPersistenceService::create(
                         db,
-                        project_id,
-                        &char_model.id,
-                        target_id,
-                        None,
-                        rel.get("relationship_type").and_then(|v| v.as_str()),
-                        rel.get("intimacy_level")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(50) as i32,
-                        rel.get("description").and_then(|v| v.as_str()),
-                        rel.get("started_at").and_then(|v| v.as_str()),
+                        RelationshipCreateAttributes {
+                            project_id,
+                            character_from_id: &char_model.id,
+                            character_to_id: target_id,
+                            relationship_type_id: None,
+                            relationship_name: rel
+                                .get("relationship_type")
+                                .and_then(|v| v.as_str()),
+                            intimacy_level: rel
+                                .get("intimacy_level")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(50) as i32,
+                            description: rel.get("description").and_then(|v| v.as_str()),
+                            started_at: rel.get("started_at").and_then(|v| v.as_str()),
+                            source: RelationshipSource::Ai,
+                        },
                     )
-                    .await;
-                    rel_count += 1;
+                    .await
+                    {
+                        Ok(_) => rel_count += 1,
+                        Err(error) => {
+                            channel
+                                .progress(
+                                    &format!(
+                                        "⚠ 创建关系失败: {} -> {} - {}",
+                                        char_model.name, target_name, error
+                                    ),
+                                    *progress.lock().await,
+                                    "processing",
+                                )
+                                .await;
+                        }
+                    }
                 }
             }
         }
@@ -1963,22 +1836,25 @@ pub(crate) fn build_outline_content(item: &Value) -> String {
 pub async fn generate_outline(
     db: &DatabaseConnection,
     channel: &SseChannel,
-    user_id: &str,
-    project_id: &str,
-    chapter_count: usize,
-    narrative_perspective: Option<&str>,
-    target_words: i32,
-    requirements: Option<&str>,
-    creative_mode: Option<&str>,
-    story_focus: Option<&str>,
-    plot_stage: Option<&str>,
-    story_creation_brief: Option<&str>,
-    quality_preset: Option<&str>,
-    quality_notes: Option<&str>,
-    compact_mode: bool,
-    provider: Option<&str>,
-    model: Option<&str>,
+    request: GenerateOutlinePlanForProject<'_>,
 ) {
+    let GenerateOutlinePlanForProject {
+        user_id,
+        project_id,
+        chapter_count,
+        narrative_perspective,
+        target_words,
+        requirements,
+        creative_mode,
+        story_focus,
+        plot_stage,
+        story_creation_brief,
+        quality_preset,
+        quality_notes,
+        compact_mode,
+        provider_override: provider,
+        model_override: model,
+    } = request;
     let chapter_count = chapter_count.clamp(1, 10);
 
     // --- Load project ---
@@ -2148,23 +2024,27 @@ pub async fn generate_outline(
     );
     params.insert(
         "requirements".into(),
-        build_wizard_outline_requirements(
-            requirements,
-            chapter_count,
-            creative_mode,
-            story_focus,
-            plot_stage,
-            story_creation_brief,
-            quality_preset,
-            quality_notes,
-            project_long_term_goal.as_deref(),
-            usize::try_from(target_words)
+        build_wizard_outline_requirements(WizardOutlineRequirementInput {
+            base_requirements: requirements,
+            outline_count: chapter_count,
+            narrative: OutlineNarrativePreferences {
+                creative_mode,
+                story_focus,
+                plot_stage,
+                story_creation_brief,
+                quality_preset,
+                quality_notes,
+            },
+            project_long_term_goal: project_long_term_goal.as_deref(),
+            target_word_count: usize::try_from(target_words)
                 .ok()
                 .filter(|value| *value > 0),
-            Some(quality_guidance_bundle.quality_repair_guidance.as_str()),
-            Some(quality_guidance_bundle.quality_trend_guidance.as_str()),
+            quality: OutlineQualityGuidance {
+                repair_guidance: Some(quality_guidance_bundle.quality_repair_guidance.as_str()),
+                trend_guidance: Some(quality_guidance_bundle.quality_trend_guidance.as_str()),
+            },
             compact_mode,
-        ),
+        }),
     );
     params.insert("external_assets".into(), String::new());
     params.insert("reference_assets".into(), String::new());
@@ -2227,7 +2107,7 @@ pub async fn generate_outline(
                         channel.chunk(&text).await;
                         chunk_count += 1;
 
-                        if chunk_count % 10 == 0 {
+                        if chunk_count.is_multiple_of(10) {
                             let pct = (*progress.lock().await + 1).min(55);
                             channel
                                 .progress(
@@ -2290,20 +2170,17 @@ pub async fn generate_outline(
         let mut retry_rx = tracked_retry.stream;
         let retry_completion = tracked_retry.completion;
         while let Some(chunk_result) = retry_rx.next().await {
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Some(reasoning) = chunk.reasoning_content {
-                        channel.reasoning_chunk(&reasoning).await;
-                    }
-                    if let Some(text) = chunk.content {
-                        retry_acc.push_str(&text);
-                        channel.chunk(&text).await;
-                    }
-                    if chunk.done {
-                        break;
-                    }
+            if let Ok(chunk) = chunk_result {
+                if let Some(reasoning) = chunk.reasoning_content {
+                    channel.reasoning_chunk(&reasoning).await;
                 }
-                Err(_) => {}
+                if let Some(text) = chunk.content {
+                    retry_acc.push_str(&text);
+                    channel.chunk(&text).await;
+                }
+                if chunk.done {
+                    break;
+                }
             }
         }
         let retry_execution = match retry_completion.await {
@@ -2364,20 +2241,17 @@ pub async fn generate_outline(
                 let mut retry_rx = tracked_retry.stream;
                 let retry_completion = tracked_retry.completion;
                 while let Some(chunk_result) = retry_rx.next().await {
-                    match chunk_result {
-                        Ok(chunk) => {
-                            if let Some(reasoning) = chunk.reasoning_content {
-                                channel.reasoning_chunk(&reasoning).await;
-                            }
-                            if let Some(text) = chunk.content {
-                                retry_acc.push_str(&text);
-                                channel.chunk(&text).await;
-                            }
-                            if chunk.done {
-                                break;
-                            }
+                    if let Ok(chunk) = chunk_result {
+                        if let Some(reasoning) = chunk.reasoning_content {
+                            channel.reasoning_chunk(&reasoning).await;
                         }
-                        Err(_) => {}
+                        if let Some(text) = chunk.content {
+                            retry_acc.push_str(&text);
+                            channel.chunk(&text).await;
+                        }
+                        if chunk.done {
+                            break;
+                        }
                     }
                 }
                 let retry_execution = match retry_completion.await {
@@ -2623,4 +2497,206 @@ pub async fn generate_outline(
     channel.progress("大纲生成完成!", 100, "success").await;
     channel.result(&result).await;
     channel.done().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        attach_wizard_outline_generation_execution_audits, build_outline_create_system_prompt,
+        build_outline_runtime_system_prompt, build_wizard_outline_generation_owner_contract,
+        clean_json_response, parse_character_batch_items, read_character_age,
+        read_character_traits, OutlineRuntimeStage,
+    };
+    use crate::models::project;
+    use crate::services::generation_execution_audit_service::GenerationExecutionAuditV1;
+    use crate::services::role_model_policy_service::{GenerationRole, ModelSelectionSource};
+    use chrono::NaiveDateTime;
+    use serde_json::json;
+
+    fn project_model() -> project::Model {
+        project::Model {
+            id: "project-1".to_string(),
+            user_id: "user-1".to_string(),
+            title: "测试小说".to_string(),
+            description: None,
+            theme: Some("成长".to_string()),
+            genre: Some("玄幻".to_string()),
+            target_words: 100000,
+            current_words: 0,
+            status: "active".to_string(),
+            wizard_status: "completed".to_string(),
+            wizard_step: 4,
+            outline_mode: "one-to-many".to_string(),
+            world_time_period: Some("乱世末年".to_string()),
+            world_location: Some("北境雪原".to_string()),
+            world_atmosphere: Some("压抑肃杀".to_string()),
+            world_rules: Some("灵力暴走会反噬经脉".to_string()),
+            chapter_count: Some(100),
+            narrative_perspective: Some("第三人称".to_string()),
+            character_count: 4,
+            default_creative_mode: None,
+            default_story_focus: None,
+            default_plot_stage: None,
+            default_story_creation_brief: None,
+            default_quality_preset: None,
+            default_quality_notes: None,
+            created_at: NaiveDateTime::parse_from_str("1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .unwrap(),
+            updated_at: None,
+        }
+    }
+
+    fn sample_execution_audit(actual_model: &str) -> GenerationExecutionAuditV1 {
+        GenerationExecutionAuditV1 {
+            schema_version: "generation-execution-audit/v1".to_string(),
+            role: GenerationRole::Planner,
+            policy_schema_version: "role-model-policy/v1".to_string(),
+            policy_digest: "policy-digest".to_string(),
+            requested_provider: Some("openai".to_string()),
+            requested_model: Some("requested-model".to_string()),
+            resolved_provider: "openai".to_string(),
+            resolved_model: "resolved-model".to_string(),
+            actual_provider: "openai".to_string(),
+            actual_model: actual_model.to_string(),
+            provider_source: ModelSelectionSource::GlobalSettings,
+            model_source: ModelSelectionSource::RoleOverride,
+            fallbacks: Vec::new(),
+            endpoint_summary: None,
+        }
+    }
+
+    #[test]
+    fn wizard_outline_generation_owner_contract_is_planner_tracked_and_additive() {
+        let contract = build_wizard_outline_generation_owner_contract();
+        assert_eq!(contract["intent"], "outline_generate");
+        assert_eq!(contract["role"], "planner");
+        assert_eq!(
+            contract["role_aware_config_owner"],
+            "SettingsService::build_role_aware_ai_config"
+        );
+        assert_eq!(
+            contract["tracked_ai_owner"],
+            "AIService::generate_text_stream_tracked"
+        );
+        assert_eq!(contract["preserves_retry_order"], true);
+        assert_eq!(contract["writes_outline_structure"], false);
+        assert_eq!(contract["writes_generation_history"], false);
+        assert_eq!(contract["adds_sse_event_kind"], false);
+    }
+
+    #[test]
+    fn character_age_preserves_text_and_numeric_values() {
+        assert_eq!(
+            read_character_age(&json!({"age": "二十八"})),
+            Some("二十八".into())
+        );
+        assert_eq!(read_character_age(&json!({"age": 28})), Some("28".into()));
+        assert_eq!(read_character_age(&json!({"age": null})), None);
+    }
+
+    #[test]
+    fn character_traits_preserve_text_and_serialize_structured_values() {
+        assert_eq!(
+            read_character_traits(&json!({"traits": "谨慎,守序"})),
+            Some("谨慎,守序".into())
+        );
+        assert_eq!(
+            read_character_traits(&json!({"traits": ["谨慎", "守序"]})),
+            Some(r#"["谨慎","守序"]"#.into())
+        );
+        assert_eq!(read_character_traits(&json!({"traits": null})), None);
+    }
+
+    #[test]
+    fn wizard_outline_execution_audits_preserve_legacy_result_and_call_order() {
+        let mut result = json!({
+            "message": "legacy message", "outline_count": 2, "chapter_count": 0,
+            "outline_mode": "detail", "outlines": [{"id": "outline-1"}], "chapters": []
+        });
+        let audits = vec![
+            sample_execution_audit("primary-model"),
+            sample_execution_audit("retry-model"),
+        ];
+        attach_wizard_outline_generation_execution_audits(&mut result, &audits).unwrap();
+        assert_eq!(result["message"], "legacy message");
+        assert_eq!(result["outline_count"], 2);
+        assert_eq!(result["outlines"][0]["id"], "outline-1");
+        assert_eq!(
+            result["generation_execution_audit"][0]["actual_model"],
+            "primary-model"
+        );
+        assert_eq!(
+            result["generation_execution_audit"][1]["actual_model"],
+            "retry-model"
+        );
+        let serialized = serde_json::to_string(&result["generation_execution_audit"])
+            .unwrap()
+            .to_lowercase();
+        for forbidden in ["prompt", "content", "api_key", "authorization", "https://"] {
+            assert!(!serialized.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn extracts_json_array_from_wrapped_text() {
+        let raw = "好的，下面是结果：\n```json\n[{\"name\":\"甲\"},{\"name\":\"乙\"}]\n```\n请查收";
+        let cleaned = clean_json_response(raw);
+
+        assert_eq!(cleaned, "[{\"name\":\"甲\"},{\"name\":\"乙\"}]");
+    }
+
+    #[test]
+    fn extracts_json_array_without_code_fence() {
+        let raw = "我将严格输出JSON。\n[{\"name\":\"甲\",\"is_organization\":false}]\n以上为结果";
+        let cleaned = clean_json_response(raw);
+
+        assert_eq!(cleaned, "[{\"name\":\"甲\",\"is_organization\":false}]");
+    }
+
+    #[test]
+    fn keeps_plain_text_when_no_json_found() {
+        let raw = "这不是合法json";
+        let cleaned = clean_json_response(raw);
+
+        assert_eq!(cleaned, raw);
+    }
+
+    #[test]
+    fn parses_character_wrapper_object() {
+        let cleaned = r#"{"characters":[{"name":"甲"},{"name":"乙"}]}"#;
+        let parsed = parse_character_batch_items(cleaned).unwrap();
+
+        assert_eq!(parsed, vec![json!({"name":"甲"}), json!({"name":"乙"})]);
+    }
+
+    #[test]
+    fn outline_create_system_prompt_uses_shared_runtime_constraints() {
+        let prompt = build_outline_create_system_prompt(&project_model(), 3);
+
+        assert!(prompt.contains("当前阶段：开局阶段"));
+        assert!(prompt.contains("本轮目标章节数：3"));
+        assert!(prompt.contains("时间背景：乱世末年"));
+        assert!(prompt.contains("每章至少包含一次“目标受阻→角色选择→代价/新麻烦”的推进链"));
+    }
+
+    #[test]
+    fn outline_runtime_system_prompt_supports_continuation_defaults() {
+        let mut project_model = project_model();
+        project_model.world_time_period = None;
+        project_model.world_location = None;
+        project_model.world_atmosphere = None;
+        project_model.world_rules = None;
+
+        let prompt = build_outline_runtime_system_prompt(
+            &project_model,
+            5,
+            OutlineRuntimeStage::Continuation,
+        );
+
+        assert!(prompt.contains("当前阶段：续写阶段"));
+        assert!(prompt.contains("本轮目标章节数：5"));
+        assert!(prompt.contains("时间背景：未设定"));
+        assert!(prompt.contains("世界规则：未设定"));
+        assert!(prompt.contains("摘要优先写“发生了什么”"));
+    }
 }

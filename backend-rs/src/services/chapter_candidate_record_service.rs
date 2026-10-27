@@ -178,19 +178,8 @@ fn build_attached_generation_candidate_selection_metadata(
     quality_gate_plan: &Map<String, Value>,
     metadata_context: &ChapterCandidateRecordMetadataContext,
 ) -> (Map<String, Value>, Map<String, Value>) {
-    let selection_metadata = build_candidate_selection_metadata(
-        &quality_metrics,
-        metadata_context.word_count,
-        metadata_context.target_word_count,
-        metadata_context.candidate_index,
-        metadata_context.candidate_count,
-        &metadata_context.source,
-        quality_gate_plan,
-        &metadata_context.generation_path,
-        &metadata_context.attempt_kind,
-        metadata_context.rerank_used,
-        metadata_context.word_budget_repair_used,
-    );
+    let selection_metadata =
+        build_candidate_selection_metadata(&quality_metrics, quality_gate_plan, metadata_context);
     let mut metrics = quality_metrics;
     metrics.insert(
         "candidate_selection".to_string(),
@@ -271,16 +260,8 @@ fn normalize_candidate_quality_gate(
 
 fn build_candidate_selection_metadata(
     quality_metrics: &Map<String, Value>,
-    word_count: i64,
-    target_word_count: i64,
-    candidate_index: i64,
-    candidate_count: i64,
-    source: &str,
     quality_gate_plan: &Map<String, Value>,
-    generation_path: &str,
-    attempt_kind: &str,
-    rerank_used: bool,
-    word_budget_repair_used: bool,
+    metadata_context: &ChapterCandidateRecordMetadataContext,
 ) -> Map<String, Value> {
     let quality_gate = quality_gate_plan
         .get("quality_gate")
@@ -306,8 +287,8 @@ fn build_candidate_selection_metadata(
         .and_then(value_to_i64)
         .unwrap_or(0);
 
-    let normalized_target_word_count = target_word_count.max(1);
-    let normalized_word_count = word_count.max(0);
+    let normalized_target_word_count = metadata_context.target_word_count.max(1);
+    let normalized_word_count = metadata_context.word_count.max(0);
     let word_count_delta = (normalized_word_count - normalized_target_word_count).abs();
     let word_count_fit_ratio =
         (1.0 - word_count_delta as f64 / normalized_target_word_count as f64).max(0.0);
@@ -349,9 +330,20 @@ fn build_candidate_selection_metadata(
     );
 
     let mut selection_metadata = Map::new();
-    insert_i64(&mut selection_metadata, "candidate_index", candidate_index);
-    insert_i64(&mut selection_metadata, "candidate_count", candidate_count);
-    selection_metadata.insert("source".to_string(), Value::String(source.to_string()));
+    insert_i64(
+        &mut selection_metadata,
+        "candidate_index",
+        metadata_context.candidate_index,
+    );
+    insert_i64(
+        &mut selection_metadata,
+        "candidate_count",
+        metadata_context.candidate_count,
+    );
+    selection_metadata.insert(
+        "source".to_string(),
+        Value::String(metadata_context.source.clone()),
+    );
     insert_f64(&mut selection_metadata, "selection_score", selection_score);
     insert_f64(
         &mut selection_metadata,
@@ -391,22 +383,25 @@ fn build_candidate_selection_metadata(
         "continuity_warning_count",
         continuity_warning_count,
     );
-    if !generation_path.trim().is_empty() {
+    if !metadata_context.generation_path.trim().is_empty() {
         selection_metadata.insert(
             "generation_path".to_string(),
-            Value::String(generation_path.trim().to_string()),
+            Value::String(metadata_context.generation_path.trim().to_string()),
         );
     }
-    if !attempt_kind.trim().is_empty() {
+    if !metadata_context.attempt_kind.trim().is_empty() {
         selection_metadata.insert(
             "attempt_kind".to_string(),
-            Value::String(attempt_kind.trim().to_string()),
+            Value::String(metadata_context.attempt_kind.trim().to_string()),
         );
     }
-    selection_metadata.insert("rerank_used".to_string(), Value::Bool(rerank_used));
+    selection_metadata.insert(
+        "rerank_used".to_string(),
+        Value::Bool(metadata_context.rerank_used),
+    );
     selection_metadata.insert(
         "word_budget_repair_used".to_string(),
-        Value::Bool(word_budget_repair_used),
+        Value::Bool(metadata_context.word_budget_repair_used),
     );
     selection_metadata
 }

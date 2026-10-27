@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set,
+};
 use serde_json::{json, Value};
-use tracing::warn;
 
 use crate::models::{chapter, story_memory};
 use crate::services::chapter_generation_runtime_service::GeneratedChapterResult;
@@ -9,7 +13,7 @@ use crate::services::foreshadow_service::build_sync_foreshadow_from_analysis_req
 use crate::services::foreshadow_service::ForeshadowService;
 use crate::services::foreshadow_service::SyncForeshadowFromAnalysisRouteRequest;
 use crate::services::story_memory_vector_index_service::{
-    delete_story_memory_vector_records_by_chapter, upsert_story_memory_vector_record,
+    replace_story_memory_vector_records_by_chapter, StoryMemoryVectorRecordInput,
 };
 
 pub(crate) fn json_i32(value: Option<i64>) -> i32 {
@@ -438,12 +442,14 @@ pub(crate) fn build_analysis_runtime_chapter_model(
     effective
 }
 
-pub(crate) async fn replace_analysis_memories_after_persist(
-    db: &DatabaseConnection,
-    user_id: &str,
+pub(crate) async fn replace_analysis_memories_after_persist<C>(
+    db: &C,
     chapter_model: &chapter::Model,
     payload: &Value,
-) -> Result<usize, String> {
+) -> Result<usize, String>
+where
+    C: ConnectionTrait,
+{
     let drafts = extract_analysis_memories(chapter_model, payload);
     let saved_count = drafts.len();
 
@@ -453,13 +459,10 @@ pub(crate) async fn replace_analysis_memories_after_persist(
         .exec(db)
         .await
         .map_err(|error| error.to_string())?;
-    delete_story_memory_vector_records_by_chapter(&chapter_model.project_id, &chapter_model.id)
-        .await?;
-
     let now = Utc::now().naive_utc();
     for (index, draft) in drafts.iter().enumerate() {
         let memory_id = format!("{}_{}_{}", chapter_model.id, draft.memory_type, index);
-        let saved = story_memory::ActiveModel {
+        story_memory::ActiveModel {
             id: Set(memory_id.clone()),
             project_id: Set(chapter_model.project_id.clone()),
             chapter_id: Set(Some(chapter_model.id.clone())),
@@ -513,18 +516,49 @@ pub(crate) async fn replace_analysis_memories_after_persist(
         .insert(db)
         .await
         .map_err(|error| error.to_string())?;
-
-        upsert_story_memory_vector_record(
-            db,
-            user_id,
-            &saved,
-            &draft.content,
-            draft.metadata.clone(),
-        )
-        .await?;
     }
 
     Ok(saved_count)
+}
+
+pub(crate) async fn rebuild_analysis_memory_vector_index(
+    db: &DatabaseConnection,
+    user_id: &str,
+    chapter_model: &chapter::Model,
+    payload: &Value,
+) -> Result<(), String> {
+    let drafts = extract_analysis_memories(chapter_model, payload);
+    let mut saved_memories = story_memory::Entity::find()
+        .filter(story_memory::Column::ProjectId.eq(&chapter_model.project_id))
+        .filter(story_memory::Column::ChapterId.eq(&chapter_model.id))
+        .all(db)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|memory| (memory.id.clone(), memory))
+        .collect::<HashMap<_, _>>();
+
+    let mut replacements = Vec::with_capacity(drafts.len());
+    for (index, draft) in drafts.iter().enumerate() {
+        let memory_id = format!("{}_{}_{}", chapter_model.id, draft.memory_type, index);
+        let Some(saved) = saved_memories.remove(&memory_id) else {
+            return Err("persisted analysis memory is missing during vector rebuild".to_string());
+        };
+        replacements.push(StoryMemoryVectorRecordInput {
+            memory: saved,
+            content_for_embedding: draft.content.clone(),
+            metadata: draft.metadata.clone(),
+        });
+    }
+
+    replace_story_memory_vector_records_by_chapter(
+        db,
+        user_id,
+        &chapter_model.project_id,
+        &chapter_model.id,
+        replacements,
+    )
+    .await
 }
 
 pub(crate) fn build_chapter_analysis_report(payload: &Value) -> Option<String> {
@@ -710,29 +744,27 @@ pub(crate) fn build_chapter_analysis_quality_metrics_payload(payload: &Value) ->
     }))
 }
 
-pub(crate) async fn sync_analysis_foreshadows_after_persist(
-    db: &DatabaseConnection,
+pub(crate) async fn sync_analysis_foreshadows_after_persist<C>(
+    db: &C,
     chapter_model: &chapter::Model,
     payload: &Value,
-) -> Option<Value> {
+) -> Result<Value, String>
+where
+    C: ConnectionTrait,
+{
     let Some(route_request) = build_analysis_foreshadow_sync_route_request(chapter_model, payload)
     else {
-        return None;
+        return Ok(json!({
+            "planted_count": 0,
+            "resolved_count": 0,
+            "created_count": 0,
+        }));
     };
 
     let request = build_sync_foreshadow_from_analysis_request_from_route_payload(route_request);
-    match ForeshadowService::sync_from_analysis(db, &chapter_model.project_id, &request).await {
-        Ok(stats) => Some(stats),
-        Err(error) => {
-            warn!(
-                chapter_id = %chapter_model.id,
-                project_id = %chapter_model.project_id,
-                error = %error,
-                "chapter analysis foreshadow sync failed after plot analysis persist"
-            );
-            None
-        }
-    }
+    ForeshadowService::sync_from_analysis(db, &chapter_model.project_id, &request)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn build_chapter_analysis_payload_owner_contract() -> Value {

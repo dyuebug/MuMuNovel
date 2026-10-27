@@ -73,6 +73,32 @@ const seedPersistedActiveTasks = async (page: Page) => {
   }, tasks);
 };
 
+const seedPersistedTerminalTask = async (page: Page) => {
+  const now = Date.now();
+  await page.addInitScript(({ createdAt, updatedAt }) => {
+    localStorage.clear();
+    sessionStorage.clear();
+    localStorage.setItem('announcement_hide_forever', 'true');
+    localStorage.setItem('background-task-store', JSON.stringify({
+      state: {
+        tasks: {
+          'completed-task': {
+            taskId: 'completed-task',
+            taskType: 'polish_text',
+            status: 'completed',
+            progress: 100,
+            message: '已完成',
+            createdAt,
+            updatedAt,
+            completedAt: updatedAt,
+          },
+        },
+      },
+      version: 0,
+    }));
+  }, { createdAt: now - 1000, updatedAt: now });
+};
+
 const fulfillJson = async (route: Parameters<Parameters<Page['route']>[1]>[0], body: unknown) => {
   await route.fulfill({
     status: 200,
@@ -153,6 +179,67 @@ const installApiMocks = async (page: Page) => {
   );
 };
 
+const installSlowRecoverableTaskSyncMocks = async (page: Page) => {
+  const sources = {
+    background: {
+      activeRequests: 0,
+      maxActiveRequests: 0,
+      requestCount: 0,
+      releases: [] as Array<() => void>,
+    },
+    chapterBatch: {
+      activeRequests: 0,
+      maxActiveRequests: 0,
+      requestCount: 0,
+      releases: [] as Array<() => void>,
+    },
+  };
+
+  const installSource = async (
+    pattern: string,
+    source: (typeof sources)[keyof typeof sources],
+  ) => {
+    await page.route(pattern, async (route) => {
+      source.requestCount += 1;
+      source.activeRequests += 1;
+      source.maxActiveRequests = Math.max(
+        source.maxActiveRequests,
+        source.activeRequests,
+      );
+      await new Promise<void>((resolve) => {
+        source.releases.push(resolve);
+      });
+      source.activeRequests -= 1;
+      await fulfillJson(route, { total: 0, items: [] });
+    });
+  };
+
+  await installSource('**/api/background-tasks?**', sources.background);
+  await installSource(
+    '**/api/chapters/batch-generate/active-tasks?**',
+    sources.chapterBatch,
+  );
+
+  return {
+    counts: () => ({
+      background: {
+        activeRequests: sources.background.activeRequests,
+        maxActiveRequests: sources.background.maxActiveRequests,
+        requestCount: sources.background.requestCount,
+      },
+      chapterBatch: {
+        activeRequests: sources.chapterBatch.activeRequests,
+        maxActiveRequests: sources.chapterBatch.maxActiveRequests,
+        requestCount: sources.chapterBatch.requestCount,
+      },
+    }),
+    releaseNext: () => {
+      sources.background.releases.shift()?.();
+      sources.chapterBatch.releases.shift()?.();
+    },
+  };
+};
+
 test.describe('background task recovery semantics', () => {
   test('projects orphan recovery results into actionable task-center guidance', async ({ page }) => {
     await seedPersistedActiveTasks(page);
@@ -203,5 +290,48 @@ test.describe('background task recovery semantics', () => {
     }).first();
     await expect(resumableTaskItem).toBeVisible();
     await expect(resumableTaskItem.getByRole('button', { name: /继续$/ })).toHaveCount(1);
+  });
+
+  test('serializes recoverable-task synchronization and stops after the task center closes', async ({ page }) => {
+    test.setTimeout(55_000);
+    await seedPersistedTerminalTask(page);
+    await installApiMocks(page);
+    const sync = await installSlowRecoverableTaskSyncMocks(page);
+
+    await page.goto('/projects');
+    await expect(page).toHaveURL(/\/projects$/);
+    await page.getByRole('button', { name: 'unordered-list', exact: true }).click();
+    await expect(page.locator('.ant-drawer-content')).toBeVisible();
+
+    await expect.poll(() => sync.counts()).toMatchObject({
+      background: { activeRequests: 1, requestCount: 1 },
+      chapterBatch: { activeRequests: 1, requestCount: 1 },
+    });
+    await page.waitForTimeout(8500);
+
+    expect(sync.counts()).toEqual({
+      background: { activeRequests: 1, maxActiveRequests: 1, requestCount: 1 },
+      chapterBatch: { activeRequests: 1, maxActiveRequests: 1, requestCount: 1 },
+    });
+
+    sync.releaseNext();
+    await expect.poll(() => sync.counts()).toMatchObject({
+      background: { activeRequests: 1, requestCount: 2 },
+      chapterBatch: { activeRequests: 1, requestCount: 2 },
+    });
+
+    await page.locator('.ant-drawer-close').click();
+    await expect(page.locator('.ant-drawer-content')).not.toBeVisible();
+    sync.releaseNext();
+    await expect.poll(() => sync.counts()).toMatchObject({
+      background: { activeRequests: 0 },
+      chapterBatch: { activeRequests: 0 },
+    });
+    await page.waitForTimeout(8500);
+
+    expect(sync.counts()).toEqual({
+      background: { activeRequests: 0, maxActiveRequests: 1, requestCount: 2 },
+      chapterBatch: { activeRequests: 0, maxActiveRequests: 1, requestCount: 2 },
+    });
   });
 });

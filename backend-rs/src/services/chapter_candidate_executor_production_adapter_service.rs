@@ -470,49 +470,6 @@ fn value_to_u32(value: &Value) -> Option<u32> {
         })
 }
 
-pub(crate) async fn execute_chapter_candidate_production_adapter<
-    BuildQualityRuntimeContext,
-    ComputeStoryQualityMetrics,
-    ResolveQualityGatePlan,
-    PythonFallback,
->(
-    request: &mut ChapterCandidateExecutorRequest,
-    ai_config: AIConfig,
-    quality_adapter: ChapterCandidateQualityAdapter<
-        BuildQualityRuntimeContext,
-        ComputeStoryQualityMetrics,
-        ResolveQualityGatePlan,
-    >,
-    config: ChapterCandidateProductionAdapterConfig,
-    python_fallback_fn: PythonFallback,
-) -> Result<ChapterCandidateProductionAdapterOutput, String>
-where
-    BuildQualityRuntimeContext:
-        FnMut(CandidateQualityRuntimeContextBuildInput) -> Value + Send + 'static,
-    ComputeStoryQualityMetrics: FnMut(CandidateStoryQualityMetricsInput) -> Value + Send + 'static,
-    ResolveQualityGatePlan: FnMut(CandidateQualityGatePlanInput) -> Value + Send + 'static,
-    PythonFallback: for<'request> FnOnce(
-        &'request mut ChapterCandidateExecutorRequest,
-        ChapterCandidateProductionFallbackContext,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Value, String>> + Send + 'request>,
-    >,
-{
-    execute_chapter_candidate_production_adapter_with_executor(
-        request,
-        ai_config,
-        quality_adapter,
-        config,
-        boxed_runtime_quality_adapter_executor::<
-            BuildQualityRuntimeContext,
-            ComputeStoryQualityMetrics,
-            ResolveQualityGatePlan,
-        >,
-        python_fallback_fn,
-    )
-    .await
-}
-
 pub(crate) async fn execute_chapter_candidate_production_adapter_with_executor<
     BuildQualityRuntimeContext,
     ComputeStoryQualityMetrics,
@@ -600,34 +557,6 @@ where
         }
         Err(error) => Err(error),
     }
-}
-
-fn boxed_runtime_quality_adapter_executor<
-    BuildQualityRuntimeContext,
-    ComputeStoryQualityMetrics,
-    ResolveQualityGatePlan,
->(
-    request: &mut ChapterCandidateExecutorRequest,
-    ai_config: AIConfig,
-    quality_adapter: ChapterCandidateQualityAdapter<
-        BuildQualityRuntimeContext,
-        ComputeStoryQualityMetrics,
-        ResolveQualityGatePlan,
-    >,
-) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>>
-where
-    BuildQualityRuntimeContext:
-        FnMut(CandidateQualityRuntimeContextBuildInput) -> Value + Send + 'static,
-    ComputeStoryQualityMetrics: FnMut(CandidateStoryQualityMetricsInput) -> Value + Send + 'static,
-    ResolveQualityGatePlan: FnMut(CandidateQualityGatePlanInput) -> Value + Send + 'static,
-{
-    Box::pin(
-        generate_best_ranked_candidate_with_runtime_quality_adapters(
-            request,
-            ai_config,
-            quality_adapter,
-        ),
-    )
 }
 
 pub(crate) async fn generate_best_ranked_candidate_with_runtime_quality_adapters<
@@ -846,7 +775,6 @@ pub(crate) fn build_chapter_candidate_production_adapter_owner_contract() -> Val
         "behavior_contract": {
             "entrypoints": [
                 "resolve_chapter_candidate_production_adapter_decision",
-                "execute_chapter_candidate_production_adapter",
                 "execute_chapter_candidate_production_adapter_with_executor",
                 "generate_best_ranked_candidate_with_runtime_quality_adapters",
                 "generate_best_ranked_candidate_with_runtime_quality_adapters_tracked",
@@ -915,7 +843,7 @@ pub(crate) fn build_chapter_candidate_production_adapter_owner_contract() -> Val
             "rust_manifest_probe_count": 18,
             "python_fallback_probe_count": 0,
             "decision_owner": "resolve_chapter_candidate_production_adapter_decision",
-            "cutover_owner": "execute_chapter_candidate_production_adapter",
+            "cutover_owner": "execute_chapter_candidate_production_adapter_with_executor",
             "provider_request_owner": "resolve_default_candidate_provider_stream_request",
             "provider_collection_owner": "collect_default_generation_candidate_output",
             "quality_adapter_owner": "build_runtime_quality_adapter_callbacks",
@@ -1447,7 +1375,7 @@ mod tests {
             "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs"
         );
         assert_eq!(
-            contract["behavior_contract"]["entrypoints"][2],
+            contract["behavior_contract"]["entrypoints"][1],
             "execute_chapter_candidate_production_adapter_with_executor"
         );
         assert_eq!(

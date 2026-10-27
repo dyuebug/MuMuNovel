@@ -36,7 +36,6 @@ from tests.test_api.chapters_test_support import (
     reset_chapters_runtime_caches,
 )
 
-pytestmark = pytest.mark.asyncio
 
 
 class _ChaptersCandidateRerankFacade:

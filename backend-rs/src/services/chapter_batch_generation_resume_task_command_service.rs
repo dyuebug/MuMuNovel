@@ -137,8 +137,9 @@ mod tests {
     use crate::services::chapter_batch_generation_runtime_state_service::prepare_batch_generation_resume_restored_runtime_state;
     use crate::services::chapter_batch_generation_runtime_state_service::{
         build_batch_generation_execution_input, build_pending_batch_generation_runtime_checkpoint,
-        BatchGenerationFailureKind, BatchGenerationResumeResetPersistencePlan,
-        BatchGenerationRuntimePersistencePlan, RestoredResumeRuntimeStateProjection,
+        BatchGenerationFailedChapterContext, BatchGenerationFailureKind,
+        BatchGenerationResumeResetPersistencePlan, BatchGenerationRuntimePersistencePlan,
+        BatchGenerationStepProgress, RestoredResumeRuntimeStateProjection,
         ResumeBatchGenerationCommandState, ResumeExecutionSelection, ResumeResetSemantics,
     };
     use crate::services::chapter_batch_generation_task_payload_base_service::BatchGenerationTaskKind;
@@ -202,7 +203,7 @@ mod tests {
         enable_analysis: bool,
     ) -> BatchGenerationResumeLaunchPersistencePlan {
         let dispatch_plan = ResumeExecutionDispatchPlan::Batch {
-            runtime_input: build_batch_generation_execution_input(
+            runtime_input: Box::new(build_batch_generation_execution_input(
                 user_id.to_string(),
                 chapter_ids,
                 command_state.target_word_count,
@@ -212,7 +213,7 @@ mod tests {
                 },
                 build_default_execution_config(),
                 test_single_generation_gateway_config(),
-            ),
+            )),
         };
         let reset_persistence_plan =
             BatchGenerationResumeResetPersistencePlan::from_resume_task(&command_state, None);
@@ -917,7 +918,7 @@ mod tests {
             })),
         );
         let dispatch_plan = ResumeExecutionDispatchPlan::SingleChapter {
-            runtime_input: SingleGenerationRuntimeLaunchInput {
+            runtime_input: Box::new(SingleGenerationRuntimeLaunchInput {
                 chapter_id: "chapter-1".to_string(),
                 user_id: "user-1".to_string(),
                 execution_input: SingleChapterGenerationExecutionInput {
@@ -927,7 +928,7 @@ mod tests {
                     compat_options: restored_request_runtime_state.compat_options.clone(),
                     execution_config: build_default_execution_config(),
                 },
-            },
+            }),
         };
         let persistence_plan = BatchGenerationResumeLaunchPersistencePlan::new(
             command_state.clone(),
@@ -1052,7 +1053,7 @@ mod tests {
             })),
         );
         let dispatch_plan = ResumeExecutionDispatchPlan::Batch {
-            runtime_input: build_batch_generation_execution_input(
+            runtime_input: Box::new(build_batch_generation_execution_input(
                 "user-8".to_string(),
                 vec!["chapter-1".to_string(), "chapter-2".to_string()],
                 normalize_chapter_generation_target_word_count(Some(
@@ -1061,7 +1062,7 @@ mod tests {
                 request_runtime_state.compat_options.clone(),
                 build_default_execution_config(),
                 test_single_generation_gateway_config(),
-            ),
+            )),
         };
         let persistence_plan = BatchGenerationResumeLaunchPersistencePlan::new(
             command_state.clone(),
@@ -1615,7 +1616,7 @@ mod tests {
     fn should_keep_resume_dispatch_owner_contract_explicit() {
         let dispatch_owner = ResumeExecutionDispatchPlan::dispatch;
         let dispatch_plan = ResumeExecutionDispatchPlan::Batch {
-            runtime_input: build_batch_generation_execution_input(
+            runtime_input: Box::new(build_batch_generation_execution_input(
                 "user-1".to_string(),
                 vec!["chapter-1".to_string(), "chapter-2".to_string()],
                 3200,
@@ -1626,7 +1627,7 @@ mod tests {
                                     role_policy_context: None,
                 },
                 test_single_generation_gateway_config(),
-            ),
+            )),
         };
 
         let _ = dispatch_owner;
@@ -1641,7 +1642,7 @@ mod tests {
     #[test]
     fn should_build_single_chapter_resume_dispatch_plan() {
         let dispatch_plan = ResumeExecutionDispatchPlan::SingleChapter {
-            runtime_input: SingleGenerationRuntimeLaunchInput {
+            runtime_input: Box::new(SingleGenerationRuntimeLaunchInput {
                 chapter_id: "chapter-9".to_string(),
                 user_id: "user-9".to_string(),
                 execution_input: SingleChapterGenerationExecutionInput {
@@ -1656,7 +1657,7 @@ mod tests {
                                             role_policy_context: None,
                     },
                 },
-            },
+            }),
         };
 
         assert!(matches!(
@@ -1938,13 +1939,14 @@ mod tests {
         let persisted_idempotency_key = persisted_checkpoint.idempotency_key.clone();
 
         BatchGenerationRuntimePersistencePlan::failed(
-            Some("chapter-2"),
-            Some(2),
-            Some("第二章"),
-            1,
-            2,
+            BatchGenerationFailedChapterContext::new(
+                Some("chapter-2"),
+                Some(2),
+                Some("第二章"),
+                BatchGenerationStepProgress::new(1, 2),
+                1,
+            ),
             BatchGenerationFailureKind::GenerationError,
-            1,
             "provider interrupted after chapter checkpoint".to_string(),
             "provider interrupted after chapter checkpoint".to_string(),
         )
@@ -2737,7 +2739,7 @@ mod tests {
     #[test]
     fn should_keep_resume_execution_and_payload_contract_explicit() {
         let dispatch_plan = ResumeExecutionDispatchPlan::SingleChapter {
-            runtime_input: SingleGenerationRuntimeLaunchInput {
+            runtime_input: Box::new(SingleGenerationRuntimeLaunchInput {
                 chapter_id: "chapter-9".to_string(),
                 user_id: "user-9".to_string(),
                 execution_input: SingleChapterGenerationExecutionInput {
@@ -2748,7 +2750,7 @@ mod tests {
                     },
                     execution_config: build_default_execution_config(),
                 },
-            },
+            }),
         };
         let command_state = ResumeBatchGenerationCommandState::from_task(&build_task("failed"));
         let reset_persistence_plan =
@@ -2790,7 +2792,7 @@ mod tests {
     #[test]
     fn should_build_dispatch_plan_from_resume_persistence_plan_owner() {
         let dispatch_plan = ResumeExecutionDispatchPlan::Batch {
-            runtime_input: build_batch_generation_execution_input(
+            runtime_input: Box::new(build_batch_generation_execution_input(
                 "user-7".to_string(),
                 vec!["chapter-1".to_string(), "chapter-2".to_string()],
                 3100,
@@ -2800,7 +2802,7 @@ mod tests {
                 },
                 build_default_execution_config(),
                 test_single_generation_gateway_config(),
-            ),
+            )),
         };
         let command_state = ResumeBatchGenerationCommandState::from_task(&build_task("failed"));
         let reset_persistence_plan =

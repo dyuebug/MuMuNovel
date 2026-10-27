@@ -7,8 +7,8 @@ use serde_json::json;
 
 use crate::{
     models::{
-        career, chapter, character, novel_autopilot_run, novel_autopilot_step_run, organization,
-        outline, plot_analysis, project,
+        career, chapter, character, generation_history, novel_autopilot_run,
+        novel_autopilot_step_run, organization, outline, plot_analysis, project,
     },
     services::chapter_content_digest_service::chapter_content_digest,
 };
@@ -56,6 +56,7 @@ async fn setup_db() -> DatabaseConnection {
         builder.build(&schema.create_table_from_entity(organization::Entity)),
         builder.build(&schema.create_table_from_entity(outline::Entity)),
         builder.build(&schema.create_table_from_entity(chapter::Entity)),
+        builder.build(&schema.create_table_from_entity(generation_history::Entity)),
         builder.build(&schema.create_table_from_entity(plot_analysis::Entity)),
         builder.build(&schema.create_table_from_entity(novel_autopilot_run::Entity)),
         builder.build(&schema.create_table_from_entity(novel_autopilot_step_run::Entity)),
@@ -321,6 +322,21 @@ async fn book_polish_commit_is_atomic_restart_safe_and_requeues_analysis() {
     assert_eq!(chapter.content.as_deref(), Some(POLISHED_CONTENT));
     assert_eq!(chapter.word_count, 28);
     assert_eq!(chapter.status, "completed");
+    assert_eq!(
+        project::Entity::find_by_id(PROJECT_ID)
+            .one(&db)
+            .await
+            .expect("load project after polish")
+            .expect("project exists after polish")
+            .current_words,
+        28
+    );
+    let histories = generation_history::Entity::find()
+        .all(&db)
+        .await
+        .expect("load book polish histories");
+    assert_eq!(histories.len(), 1);
+    assert_eq!(histories[0].model.as_deref(), Some("chapter_generation_v1"));
 
     let restarted_run = NovelAutopilotRepository::find_owned(&db, &committed.run.id, USER_ID)
         .await

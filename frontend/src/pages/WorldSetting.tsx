@@ -2,8 +2,10 @@ import { Card, Descriptions, Empty, Typography, Button, Modal, Form, Input, mess
 import { GlobalOutlined, EditOutlined, SyncOutlined, FormOutlined } from '@ant-design/icons';
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../store';
-import { isActiveBackgroundTask, useBackgroundTaskStore } from '../store/backgroundTasks';
-import { backgroundTaskApi, projectApi } from '../services/modularApi';
+import { useBackgroundTaskStore } from '../store/backgroundTasks';
+import { selectLatestActiveBackgroundTask } from '../store/backgroundTaskSelectors';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
+import { projectApi } from '../services/modules/projects';
 import { formatBackgroundTaskError } from '../utils/taskPolling';
 import { useRestorableBackgroundTaskPolling } from '../hooks/useRestorableBackgroundTaskPolling';
 import { useBackgroundTaskOutputStream } from '../hooks/useBackgroundTaskOutputStream';
@@ -11,6 +13,12 @@ import { isRequestCancelledError } from '../services/core/httpClient';
 import { SSELoadingOverlay } from '../components/SSELoadingOverlay';
 import { designDisplayFont } from '../theme/themeConfig';
 import type { QualityPreset } from '../types';
+import {
+  createCompletedTaskReplayStorage,
+  selectCompletedTaskReplaySignature,
+  WORLD_TASK_REPLAY_HANDLED_KEY_PREFIX,
+  WORLD_TASK_REPLAY_REQUEST_KEY_PREFIX,
+} from '../features/background-tasks/taskReplay';
 import {
   CREATIVE_MODE_OPTIONS,
   PLOT_STAGE_OPTIONS,
@@ -22,85 +30,29 @@ import {
 
 const { Title, Paragraph } = Typography;
 const { TextArea } = Input;
-const WORLD_TASK_REPLAY_KEY_PREFIX = 'background-task-replay:world:';
-const WORLD_TASK_OPEN_REQUEST_KEY_PREFIX = 'background-task-open:world:';
-
-const hasWorldTaskReplayBeenHandled = (taskId: string): boolean => {
-  try {
-    return sessionStorage.getItem(`${WORLD_TASK_REPLAY_KEY_PREFIX}${taskId}`) === '1';
-  } catch {
-    return false;
-  }
-};
-
-const markWorldTaskReplayHandled = (taskId: string) => {
-  try {
-    sessionStorage.setItem(`${WORLD_TASK_REPLAY_KEY_PREFIX}${taskId}`, '1');
-  } catch {
-    // ignore sessionStorage failures
-  }
-};
-
-const getRequestedWorldTaskId = (projectId: string): string | null => {
-  try {
-    return sessionStorage.getItem(`${WORLD_TASK_OPEN_REQUEST_KEY_PREFIX}${projectId}`);
-  } catch {
-    return null;
-  }
-};
-
-const clearRequestedWorldTaskId = (projectId: string) => {
-  try {
-    sessionStorage.removeItem(`${WORLD_TASK_OPEN_REQUEST_KEY_PREFIX}${projectId}`);
-  } catch {
-    // ignore sessionStorage failures
-  }
-};
+const worldTaskReplayStorage = createCompletedTaskReplayStorage({
+  handledKeyPrefix: WORLD_TASK_REPLAY_HANDLED_KEY_PREFIX,
+  requestedTaskKeyPrefix: WORLD_TASK_REPLAY_REQUEST_KEY_PREFIX,
+});
 
 const selectActiveWorldTask = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
   projectId?: string | null,
-) => {
-  if (!projectId) {
-    return null;
-  }
-
-  return Object.values(tasks)
-    .filter(
-      (task) => task.projectId === projectId
-        && task.taskType === 'world_regenerate'
-        && isActiveBackgroundTask(task)
-    )
-    .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null;
-};
+) => selectLatestActiveBackgroundTask(
+  tasks,
+  projectId,
+  (task) => task.taskType === 'world_regenerate',
+);
 
 const selectWorldReplayTaskSignature = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
   projectId?: string | null,
-): string => {
-  if (!projectId) {
-    return '';
-  }
-
-  const requestedTaskId = getRequestedWorldTaskId(projectId);
-  const completedTasks = Object.values(tasks).filter(
-    (task) => task.projectId === projectId
-      && task.taskType === 'world_regenerate'
-      && task.status === 'completed'
-      && task.result
-  );
-  const completedTask = requestedTaskId
-    ? completedTasks.find((task) => task.taskId === requestedTaskId)
-    : completedTasks
-      .filter((task) => !hasWorldTaskReplayBeenHandled(task.taskId))
-      .sort((left, right) => (right.completedAt ?? right.updatedAt) - (left.completedAt ?? left.updatedAt))[0];
-
-  if (!completedTask) {
-    return '';
-  }
-
-  return `${completedTask.taskId}:${requestedTaskId ? 'requested' : 'latest'}:${completedTask.completedAt ?? completedTask.updatedAt}`;
-};
+): string => selectCompletedTaskReplaySignature({
+  tasks,
+  projectId,
+  storage: worldTaskReplayStorage,
+  matchesTask: (task) => task.taskType === 'world_regenerate',
+});
 
 export default function WorldSetting() {
   const { token } = theme.useToken();
@@ -183,7 +135,7 @@ export default function WorldSetting() {
 
         const result = task.result as Record<string, unknown> | null;
         if (result) {
-          markWorldTaskReplayHandled(task.task_id);
+          worldTaskReplayStorage.markHandled(task.task_id);
           setNewWorldData({
             time_period: String(result.time_period || ''),
             location: String(result.location || ''),
@@ -278,9 +230,9 @@ export default function WorldSetting() {
     }
 
     if (replayMode === 'requested') {
-      clearRequestedWorldTaskId(currentProject.id);
+      worldTaskReplayStorage.clearRequestedTaskId(currentProject.id);
     }
-    markWorldTaskReplayHandled(completedTask.taskId);
+    worldTaskReplayStorage.markHandled(completedTask.taskId);
     setNewWorldData({
       time_period: String(completedTask.result.time_period || ''),
       location: String(completedTask.result.location || ''),

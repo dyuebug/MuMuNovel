@@ -2,7 +2,7 @@ export interface GraphNode {
   id: string;
   name: string;
   type: string;
-  role_type: string;
+  role_type: string | null;
   avatar: string | null;
 }
 

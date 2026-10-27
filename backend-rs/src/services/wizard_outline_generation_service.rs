@@ -24,7 +24,8 @@ use crate::{
             build_outline_content, build_outline_quality_guidance_bundle,
             build_outline_runtime_system_prompt, build_project_long_term_goal,
             build_wizard_outline_requirements, clean_json_response, normalize_outline_items,
-            OutlineRuntimeStage,
+            GenerateOutlinePlanForProject, OutlineNarrativePreferences, OutlineQualityGuidance,
+            OutlineRuntimeStage, WizardOutlineRequirementInput,
         },
     },
 };
@@ -32,25 +33,6 @@ use crate::{
 const MAX_OUTLINE_GENERATION_ATTEMPTS: u32 = 2;
 const MAX_OUTLINE_CHAPTERS_PER_REQUEST: usize = 10;
 const ESTIMATED_OUTLINE_OUTPUT_CHARS_PER_CHAPTER: usize = 1_200;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GenerateOutlinePlanForProject<'a> {
-    pub user_id: &'a str,
-    pub project_id: &'a str,
-    pub chapter_count: usize,
-    pub narrative_perspective: Option<&'a str>,
-    pub target_words: i32,
-    pub requirements: Option<&'a str>,
-    pub creative_mode: Option<&'a str>,
-    pub story_focus: Option<&'a str>,
-    pub plot_stage: Option<&'a str>,
-    pub story_creation_brief: Option<&'a str>,
-    pub quality_preset: Option<&'a str>,
-    pub quality_notes: Option<&'a str>,
-    pub compact_mode: bool,
-    pub provider_override: Option<&'a str>,
-    pub model_override: Option<&'a str>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GeneratedOutlinePlan {
@@ -141,25 +123,6 @@ impl WizardOutlineGenerationError {
             Self::Observer => "outline_generation_observer_failed",
         }
     }
-
-    pub(crate) const fn user_message(&self) -> &'static str {
-        match self {
-            Self::Cancelled => "大纲生成已取消",
-            Self::ProjectNotFoundOrAccessDenied => "项目不存在或无权访问",
-            Self::ProjectRead => "加载项目失败",
-            Self::CharacterRead => "加载角色信息失败",
-            Self::AiConfig => "AI配置失败",
-            Self::TemplateMissing => "OUTLINE_CREATE模板未找到",
-            Self::PromptFormat => "大纲提示词格式化失败",
-            Self::Provider => "大纲模型调用失败",
-            Self::ExecutionTraceClosed => "大纲模型执行跟踪通道已关闭",
-            Self::EmptyResponse => "AI多次返回为空，请稍后重试",
-            Self::InvalidResponse => "AI多次返回了无效的大纲数据，请稍后重试",
-            Self::IncompleteResponse => "AI返回的大纲缺少必要章节信息",
-            Self::DuplicateChapterNumber(_) => "AI返回了重复的章节号",
-            Self::Observer => "大纲生成输出失败",
-        }
-    }
 }
 
 impl fmt::Display for WizardOutlineGenerationError {
@@ -177,34 +140,6 @@ impl std::error::Error for WizardOutlineGenerationError {}
 
 /// 只生成并解析大纲计划，不写入 Outline/Chapter/Project/History，也不保存 Prompt、
 /// reasoning、原始模型响应或完整 execution trace。调用方必须在独立事务中提交业务事实。
-pub(crate) async fn generate_outline_plan_for_project<P, PFut, C, CFut, R, RFut>(
-    db: &DatabaseConnection,
-    request: GenerateOutlinePlanForProject<'_>,
-    cancellation_token: Option<&CooperativeCancellationToken>,
-    on_progress: P,
-    on_content: C,
-    on_reasoning: R,
-) -> Result<GeneratedOutlinePlan, WizardOutlineGenerationError>
-where
-    P: FnMut(OutlineGenerationProgress) -> PFut,
-    PFut: Future<Output = Result<(), String>>,
-    C: FnMut(String) -> CFut,
-    CFut: Future<Output = Result<(), String>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<(), String>>,
-{
-    generate_outline_plan_for_project_with_guidance(
-        db,
-        request,
-        None,
-        cancellation_token,
-        on_progress,
-        on_content,
-        on_reasoning,
-    )
-    .await
-}
-
 pub(crate) async fn generate_outline_plan_for_project_with_guidance<P, PFut, C, CFut, R, RFut>(
     db: &DatabaseConnection,
     request: GenerateOutlinePlanForProject<'_>,
@@ -344,7 +279,7 @@ where
                             .await
                             .map_err(|_| WizardOutlineGenerationError::Observer)?;
                         chunk_count += 1;
-                        if chunk_count % 10 == 0 {
+                        if chunk_count.is_multiple_of(10) {
                             let estimated_total = chapter_count
                                 .saturating_mul(ESTIMATED_OUTLINE_OUTPUT_CHARS_PER_CHAPTER)
                                 .max(1);
@@ -488,23 +423,27 @@ fn build_outline_prompt(
     );
     params.insert(
         "requirements".into(),
-        build_wizard_outline_requirements(
-            request.requirements,
-            chapter_count,
-            request.creative_mode,
-            request.story_focus,
-            request.plot_stage,
-            request.story_creation_brief,
-            request.quality_preset,
-            request.quality_notes,
-            project_long_term_goal.as_deref(),
-            usize::try_from(request.target_words)
+        build_wizard_outline_requirements(WizardOutlineRequirementInput {
+            base_requirements: request.requirements,
+            outline_count: chapter_count,
+            narrative: OutlineNarrativePreferences {
+                creative_mode: request.creative_mode,
+                story_focus: request.story_focus,
+                plot_stage: request.plot_stage,
+                story_creation_brief: request.story_creation_brief,
+                quality_preset: request.quality_preset,
+                quality_notes: request.quality_notes,
+            },
+            project_long_term_goal: project_long_term_goal.as_deref(),
+            target_word_count: usize::try_from(request.target_words)
                 .ok()
                 .filter(|value| *value > 0),
-            Some(quality_repair_guidance),
-            Some(quality_trend_guidance),
-            request.compact_mode,
-        ),
+            quality: OutlineQualityGuidance {
+                repair_guidance: Some(quality_repair_guidance),
+                trend_guidance: Some(quality_trend_guidance),
+            },
+            compact_mode: request.compact_mode,
+        }),
     );
     params.insert("external_assets".into(), String::new());
     params.insert("reference_assets".into(), String::new());

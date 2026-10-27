@@ -1,5 +1,5 @@
 import { hasUsableApiCredentials } from '../utils/apiKey';
-import { settingsApi } from '../services/modularApi';
+import { settingsApi } from '../services/modules/settings';
 
 export type ModelOption = {
   value: string;

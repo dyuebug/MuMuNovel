@@ -1,9 +1,11 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card, Form, Input, Select, Space, Typography, message, theme } from 'antd';
+import type { FormInstance } from 'antd';
 import { FundOutlined, FormOutlined, LockOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import PartialRegenerateToolbar from './PartialRegenerateToolbar';
-import ChapterEditorAiSection from './ChapterEditorAiSection';
+import ChapterEditorAiSection, {
+  type ChapterEditorAiSectionSectionProps,
+} from './ChapterEditorAiSection';
 import WorkflowEntryFallback from './WorkflowEntryFallback';
 import {
   renderCompactSelectionSummary,
@@ -12,6 +14,7 @@ import {
 } from './storyCreationCommonUi';
 import { CREATION_PLOT_STAGE_OPTIONS } from '../utils/creationPresetsCore';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
+import type { Chapter, ChapterUpdate, PlotStage, WritingStyle } from '../types';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -93,8 +96,32 @@ const calculatePartialRegenerateToolbarPosition = (
   };
 };
 
+export type ChapterEditorModalContentData = {
+  editorForm: FormInstance<ChapterUpdate>;
+  handleEditorSubmit: (values: ChapterUpdate) => void | Promise<void>;
+  isMobile: boolean;
+  currentEditingChapter?: Chapter | null;
+  currentEditingCanGenerate: boolean;
+  currentEditingGenerateDisabledReason: string;
+  showGenerateModal: (chapter: Chapter) => void | Promise<void>;
+  isContinuing: boolean;
+  canAnalyzeCurrentChapter: boolean;
+  handleShowAnalysis: (chapterId: string) => void;
+  selectedStyleId?: number;
+  setSelectedStyleId: (styleId?: number) => void;
+  writingStyles: WritingStyle[];
+  currentProjectNarrativePerspective?: string;
+  temporaryNarrativePerspective?: string;
+  setTemporaryNarrativePerspective: (perspective?: string) => void;
+  selectedPlotStage?: PlotStage;
+  setSelectedPlotStage: (plotStage?: PlotStage) => void;
+  applyInferredSinglePlotStage: () => void | Promise<void>;
+  aiSectionProps: ChapterEditorAiSectionSectionProps;
+  onCloseEditor: () => void;
+};
+
 type ChapterEditorModalContentProps = {
-  contentProps: any;
+  contentProps: ChapterEditorModalContentData;
 };
 
 const getNarrativePerspectiveText = (perspective?: string): string => {
@@ -110,7 +137,10 @@ const getNarrativePerspectiveText = (perspective?: string): string => {
   }
 };
 
-const areCurrentEditingChaptersEqual = (previousChapter?: any, nextChapter?: any): boolean => {
+const areCurrentEditingChaptersEqual = (
+  previousChapter?: Chapter | null,
+  nextChapter?: Chapter | null,
+): boolean => {
   if (previousChapter === nextChapter) {
     return true;
   }
@@ -129,8 +159,8 @@ const areEditorModalContentPropsEqual = (
 ): boolean => {
   const previousContentProps = previousProps.contentProps;
   const nextContentProps = nextProps.contentProps;
-  const previousKeys = Object.keys(previousContentProps);
-  const nextKeys = Object.keys(nextContentProps);
+  const previousKeys = Object.keys(previousContentProps) as Array<keyof ChapterEditorModalContentData>;
+  const nextKeys = Object.keys(nextContentProps) as Array<keyof ChapterEditorModalContentData>;
 
   if (previousKeys.length !== nextKeys.length) {
     return false;
@@ -601,7 +631,7 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
               onChange={setSelectedStyleId}
               status={!selectedStyleId ? 'error' : undefined}
             >
-              {writingStyles.map((style: any) => (
+              {writingStyles.map((style) => (
                 <Select.Option key={style.id} value={style.id}>
                   {style.name}
                   {style.is_default ? '（默认）' : ''}
@@ -647,7 +677,7 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
               allowClear
               optionLabelProp="label"
             >
-              {CREATION_PLOT_STAGE_OPTIONS.map((option: any) => (
+              {CREATION_PLOT_STAGE_OPTIONS.map((option) => (
                 <Select.Option key={option.value} value={option.value} label={option.label}>
                   <div>{option.label}</div>
                   <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{option.description}</div>
@@ -658,7 +688,7 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
               <Button size="small" onClick={applyInferredSinglePlotStage}>应用推断阶段</Button>
               {selectedPlotStage ? (
                 <span style={{ color: 'var(--color-success)', fontSize: 12 }}>
-                  已应用：{CREATION_PLOT_STAGE_OPTIONS.find((item: any) => item.value === selectedPlotStage)?.label || selectedPlotStage}
+                  已应用：{CREATION_PLOT_STAGE_OPTIONS.find((item) => item.value === selectedPlotStage)?.label || selectedPlotStage}
                 </span>
               ) : null}
             </Space>

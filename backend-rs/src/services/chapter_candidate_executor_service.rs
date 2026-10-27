@@ -149,10 +149,54 @@ mod tests {
     use crate::services::chapter_candidate_generation_service::{
         ChapterCandidateGenerationRequest, ChapterCandidateGenerationResult,
     };
-    use crate::services::chapter_candidate_targeted_final_repair_service::ChapterCandidateTargetedFinalRepairResult;
+    use crate::services::chapter_candidate_targeted_final_repair_service::{
+        ChapterCandidateTargetedFinalRepairRequest, ChapterCandidateTargetedFinalRepairResult,
+    };
     use crate::services::chapter_candidate_word_budget_repair_service::{
         ChapterCandidateWordBudgetRepairRequest, ChapterCandidateWordBudgetRepairResult,
     };
+
+    type TestGenerateCandidateFn = Box<
+        dyn for<'request> FnMut(
+            &'request mut ChapterCandidateGenerationRequest,
+        )
+            -> future::Ready<Result<ChapterCandidateGenerationResult, String>>,
+    >;
+    type TestWordBudgetRepairFn = Box<
+        dyn for<'request> FnMut(
+            &'request mut ChapterCandidateWordBudgetRepairRequest,
+            Value,
+            Vec<Value>,
+        ) -> future::Ready<ChapterCandidateWordBudgetRepairResult>,
+    >;
+    type TestTargetedRepairFn = Box<
+        dyn for<'request> FnMut(
+            &'request mut ChapterCandidateTargetedFinalRepairRequest,
+            Value,
+            Vec<Value>,
+        )
+            -> future::Ready<ChapterCandidateTargetedFinalRepairResult>,
+    >;
+    type TestResolveFinalizeFn =
+        Box<dyn FnMut(ChapterCandidateExecutorFinalizeInput) -> ChapterCandidateFinalizeState>;
+    type TestFinalizeResultFn = Box<
+        dyn for<'request> FnMut(
+            &'request mut ChapterCandidateFinalizeRequest,
+            ChapterCandidateFinalizeState,
+        ) -> Value,
+    >;
+    type TestCandidatePredicateFn = Box<dyn FnMut(Value) -> bool>;
+    type TestSelectTargetedSeedFn = Box<dyn FnMut(Value, Vec<Value>) -> Option<Value>>;
+    type TestDependencies = ChapterCandidateExecutorDependencies<
+        TestGenerateCandidateFn,
+        TestWordBudgetRepairFn,
+        TestTargetedRepairFn,
+        TestResolveFinalizeFn,
+        TestFinalizeResultFn,
+        TestCandidatePredicateFn,
+        TestCandidatePredicateFn,
+        TestSelectTargetedSeedFn,
+    >;
 
     fn base_request() -> ChapterCandidateExecutorRequest {
         let mut base_generate_kwargs = Map::new();
@@ -323,120 +367,104 @@ mod tests {
         followup_after_finalize: bool,
         final_winner_is_targeted: bool,
         deferred_seed: Option<Value>,
-    ) -> ChapterCandidateExecutorDependencies<
-        impl FnMut(
-            &mut crate::services::chapter_candidate_generation_service::ChapterCandidateGenerationRequest,
-        ) -> future::Ready<Result<ChapterCandidateGenerationResult, String>>,
-        impl FnMut(
-            &mut crate::services::chapter_candidate_word_budget_repair_service::ChapterCandidateWordBudgetRepairRequest,
-            Value,
-            Vec<Value>,
-        ) -> future::Ready<ChapterCandidateWordBudgetRepairResult>,
-        impl FnMut(
-            &mut crate::services::chapter_candidate_targeted_final_repair_service::ChapterCandidateTargetedFinalRepairRequest,
-            Value,
-            Vec<Value>,
-        ) -> future::Ready<ChapterCandidateTargetedFinalRepairResult>,
-        impl FnMut(ChapterCandidateExecutorFinalizeInput) -> ChapterCandidateFinalizeState,
-        impl FnMut(
-            &mut crate::services::chapter_candidate_finalize_service::ChapterCandidateFinalizeRequest,
-            ChapterCandidateFinalizeState,
-        ) -> Value,
-        impl FnMut(Value) -> bool,
-        impl FnMut(Value) -> bool,
-        impl FnMut(Value, Vec<Value>) -> Option<Value>,
-    >{
+    ) -> TestDependencies {
         let mut targeted_calls = 0_i64;
         ChapterCandidateExecutorDependencies {
-            generate_candidate_pool_fn: |request: &mut ChapterCandidateGenerationRequest| {
-                assert_eq!(request.base_prompt, "Base prompt");
-                assert_eq!(request.base_temperature, 0.62);
-                request.runtime_state = Some(json!({"generation": true}));
-                future::ready(Ok(ChapterCandidateGenerationResult {
-                    selected_candidate: json!({
-                        "candidate_index": 1,
-                        "attempt_kind": "initial_candidate",
-                        "generation_path": "single_pass"
-                    }),
-                    candidates: vec![json!({"candidate_index": 1})],
-                }))
-            },
-            maybe_apply_word_budget_repair_fn: move |
-                request: &mut ChapterCandidateWordBudgetRepairRequest,
-                selected: Value,
-                mut candidates: Vec<Value>,
-            | {
-                assert_eq!(request.base_temperature, 0.62);
-                request.runtime_state = Some(json!({"word_budget": true}));
-                let repair = json!({
-                    "candidate_index": 2,
-                    "attempt_kind": "word_budget_repair",
-                    "generation_path": "word_budget_repair"
-                });
-                candidates.push(repair.clone());
-                future::ready(ChapterCandidateWordBudgetRepairResult {
-                    selected_candidate: if apply_pre_targeted { selected } else { repair },
-                    candidates,
-                    word_budget_repair_used: true,
-                })
-            },
-            execute_targeted_final_repair_pass_fn: move |
-                request: &mut crate::services::chapter_candidate_targeted_final_repair_service::ChapterCandidateTargetedFinalRepairRequest,
-                _selected: Value,
-                mut candidates: Vec<Value>,
-            | {
-                targeted_calls += 1;
-                request.runtime_state = Some(json!({"targeted": targeted_calls}));
-                let candidate = json!({
-                    "candidate_index": 2 + targeted_calls,
-                    "attempt_kind": "targeted_quality_repair",
-                    "generation_path": "targeted_quality_repair",
-                    "label_suffix": request.generation_label_suffix,
-                });
-                candidates.push(candidate.clone());
-                let deferred = if request.allow_followup_seed_defer {
-                    deferred_seed.clone()
-                } else {
-                    None
-                };
-                future::ready(ChapterCandidateTargetedFinalRepairResult {
-                    selected_candidate: candidate,
-                    candidates,
-                    deferred_followup_targeted_repair_seed_candidate: deferred,
-                })
-            },
-            resolve_candidate_finalize_state_fn: move |input: ChapterCandidateExecutorFinalizeInput| {
-                let mut selected = input.selected_candidate;
-                if final_winner_is_targeted {
-                    selected["attempt_kind"] = json!("targeted_quality_repair");
-                    selected["generation_path"] = json!("targeted_quality_repair");
-                }
-                ChapterCandidateFinalizeState {
-                    selected_candidate: selected,
-                    candidates: input.candidates,
-                    winner_candidate_index: 1,
-                    final_attempt_kind: "initial_candidate".to_string(),
-                    final_generation_path: "single_pass".to_string(),
-                    final_quality_metrics: Map::new(),
-                    final_quality_gate_plan: Map::new(),
-                    rerank_used: false,
-                    word_budget_repair_used: false,
-                }
-            },
-            finalize_selected_candidate_result_fn:
-                |request: &mut ChapterCandidateFinalizeRequest, state: ChapterCandidateFinalizeState| {
-                request.runtime_state = Some(json!({"finalized": true}));
-                let mut result = state.selected_candidate;
-                result["finalized"] = json!(true);
-                result
-            },
-            should_apply_targeted_final_repair_fn: move |_candidate| apply_pre_targeted,
-            should_apply_followup_targeted_final_repair_fn: move |_candidate| {
+            generate_candidate_pool_fn: Box::new(
+                |request: &mut ChapterCandidateGenerationRequest| {
+                    assert_eq!(request.base_prompt, "Base prompt");
+                    assert_eq!(request.base_temperature, 0.62);
+                    request.runtime_state = Some(json!({"generation": true}));
+                    future::ready(Ok(ChapterCandidateGenerationResult {
+                        selected_candidate: json!({
+                            "candidate_index": 1,
+                            "attempt_kind": "initial_candidate",
+                            "generation_path": "single_pass"
+                        }),
+                        candidates: vec![json!({"candidate_index": 1})],
+                    }))
+                },
+            ),
+            maybe_apply_word_budget_repair_fn: Box::new(
+                move |request: &mut ChapterCandidateWordBudgetRepairRequest,
+                      selected: Value,
+                      mut candidates: Vec<Value>| {
+                    assert_eq!(request.base_temperature, 0.62);
+                    request.runtime_state = Some(json!({"word_budget": true}));
+                    let repair = json!({
+                        "candidate_index": 2,
+                        "attempt_kind": "word_budget_repair",
+                        "generation_path": "word_budget_repair"
+                    });
+                    candidates.push(repair.clone());
+                    future::ready(ChapterCandidateWordBudgetRepairResult {
+                        selected_candidate: if apply_pre_targeted { selected } else { repair },
+                        candidates,
+                        word_budget_repair_used: true,
+                    })
+                },
+            ),
+            execute_targeted_final_repair_pass_fn: Box::new(
+                move |request: &mut ChapterCandidateTargetedFinalRepairRequest,
+                      _selected: Value,
+                      mut candidates: Vec<Value>| {
+                    targeted_calls += 1;
+                    request.runtime_state = Some(json!({"targeted": targeted_calls}));
+                    let candidate = json!({
+                        "candidate_index": 2 + targeted_calls,
+                        "attempt_kind": "targeted_quality_repair",
+                        "generation_path": "targeted_quality_repair",
+                        "label_suffix": request.generation_label_suffix,
+                    });
+                    candidates.push(candidate.clone());
+                    let deferred = if request.allow_followup_seed_defer {
+                        deferred_seed.clone()
+                    } else {
+                        None
+                    };
+                    future::ready(ChapterCandidateTargetedFinalRepairResult {
+                        selected_candidate: candidate,
+                        candidates,
+                        deferred_followup_targeted_repair_seed_candidate: deferred,
+                    })
+                },
+            ),
+            resolve_candidate_finalize_state_fn: Box::new(
+                move |input: ChapterCandidateExecutorFinalizeInput| {
+                    let mut selected = input.selected_candidate;
+                    if final_winner_is_targeted {
+                        selected["attempt_kind"] = json!("targeted_quality_repair");
+                        selected["generation_path"] = json!("targeted_quality_repair");
+                    }
+                    ChapterCandidateFinalizeState {
+                        selected_candidate: selected,
+                        candidates: input.candidates,
+                        winner_candidate_index: 1,
+                        final_attempt_kind: "initial_candidate".to_string(),
+                        final_generation_path: "single_pass".to_string(),
+                        final_quality_metrics: Map::new(),
+                        final_quality_gate_plan: Map::new(),
+                        rerank_used: false,
+                        word_budget_repair_used: false,
+                    }
+                },
+            ),
+            finalize_selected_candidate_result_fn: Box::new(
+                |request: &mut ChapterCandidateFinalizeRequest,
+                 state: ChapterCandidateFinalizeState| {
+                    request.runtime_state = Some(json!({"finalized": true}));
+                    let mut result = state.selected_candidate;
+                    result["finalized"] = json!(true);
+                    result
+                },
+            ),
+            should_apply_targeted_final_repair_fn: Box::new(move |_candidate| apply_pre_targeted),
+            should_apply_followup_targeted_final_repair_fn: Box::new(move |_candidate| {
                 followup_after_finalize
-            },
-            select_targeted_final_repair_seed_candidate_fn: |_selected, _candidates| {
+            }),
+            select_targeted_final_repair_seed_candidate_fn: Box::new(|_selected, _candidates| {
                 Some(json!({"candidate_index": 77, "attempt_kind": "selected_seed"}))
-            },
+            }),
         }
     }
 }

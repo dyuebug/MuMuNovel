@@ -22,7 +22,7 @@ use super::{
     apply_manual_review_terminal_fields, build_batch_generation_runtime_checkpoint_for_stage,
     build_generation_terminal_runtime_patch_owner_contract,
     upsert_batch_generation_runtime_snapshot, BatchGenerationFailureKind,
-    BatchGenerationSnapshotStage, ResumeResetSemantics,
+    BatchGenerationSnapshotStage, BatchGenerationStepProgress, ResumeResetSemantics,
 };
 
 pub(crate) fn build_batch_generation_runtime_persistence_owner_contract() -> Value {
@@ -128,6 +128,60 @@ pub(crate) enum TaskTimestampUpdate {
     Now,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchGenerationTaskStageMutation<'a> {
+    current_chapter_id: Option<&'a str>,
+    current_chapter_number: Option<i32>,
+    progress: BatchGenerationStepProgress,
+    error_message: Option<String>,
+    now: chrono::NaiveDateTime,
+}
+
+impl<'a> BatchGenerationTaskStageMutation<'a> {
+    pub(crate) fn new(
+        current_chapter_id: Option<&'a str>,
+        current_chapter_number: Option<i32>,
+        progress: BatchGenerationStepProgress,
+        error_message: Option<String>,
+        now: chrono::NaiveDateTime,
+    ) -> Self {
+        Self {
+            current_chapter_id,
+            current_chapter_number,
+            progress,
+            error_message,
+            now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchGenerationFailedChapterContext<'a> {
+    chapter_id: Option<&'a str>,
+    chapter_number: Option<i32>,
+    chapter_title: Option<&'a str>,
+    progress: BatchGenerationStepProgress,
+    retry_count: i32,
+}
+
+impl<'a> BatchGenerationFailedChapterContext<'a> {
+    pub(crate) fn new(
+        chapter_id: Option<&'a str>,
+        chapter_number: Option<i32>,
+        chapter_title: Option<&'a str>,
+        progress: BatchGenerationStepProgress,
+        retry_count: i32,
+    ) -> Self {
+        Self {
+            chapter_id,
+            chapter_number,
+            chapter_title,
+            progress,
+            retry_count,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BatchGenerationResumeTaskResetMutationPlan {
     failed_chapters: Value,
@@ -159,12 +213,13 @@ impl BatchGenerationResumeTaskResetMutationPlan {
         active.failed_chapters = Set(self.failed_chapters);
         BatchGenerationTaskStage::ResumeReset.apply_to_active_model(
             active,
-            self.current_chapter_id.as_deref(),
-            self.current_chapter_number,
-            self.completed_chapters,
-            self.total_chapters,
-            None,
-            now,
+            BatchGenerationTaskStageMutation::new(
+                self.current_chapter_id.as_deref(),
+                self.current_chapter_number,
+                BatchGenerationStepProgress::new(self.completed_chapters, self.total_chapters),
+                None,
+                now,
+            ),
         );
     }
 }
@@ -417,28 +472,25 @@ impl BatchGenerationTaskStage {
     pub(crate) fn apply_to_active_model(
         self,
         active: &mut batch_generation_task::ActiveModel,
-        current_chapter_id: Option<&str>,
-        current_chapter_number: Option<i32>,
-        completed_chapters: i32,
-        total_chapters: i32,
-        error_message: Option<String>,
-        now: chrono::NaiveDateTime,
+        mutation: BatchGenerationTaskStageMutation<'_>,
     ) {
+        let completed_chapters = mutation.progress.completed;
+        let total_chapters = mutation.progress.total_chapters;
         active.status = Set(self.status(completed_chapters, total_chapters).to_string());
 
         match self.started_at_update() {
             TaskTimestampUpdate::Keep => {}
             TaskTimestampUpdate::Clear => active.started_at = Set(None),
-            TaskTimestampUpdate::Now => active.started_at = Set(Some(now)),
+            TaskTimestampUpdate::Now => active.started_at = Set(Some(mutation.now)),
         }
 
         match self.completed_at_update(completed_chapters, total_chapters) {
             TaskTimestampUpdate::Keep => {}
             TaskTimestampUpdate::Clear => active.completed_at = Set(None),
-            TaskTimestampUpdate::Now => active.completed_at = Set(Some(now)),
+            TaskTimestampUpdate::Now => active.completed_at = Set(Some(mutation.now)),
         }
 
-        match self.error_message_update(error_message) {
+        match self.error_message_update(mutation.error_message) {
             ModelFieldUpdate::Keep => {}
             ModelFieldUpdate::Set(value) => active.error_message = Set(value),
         }
@@ -453,12 +505,12 @@ impl BatchGenerationTaskStage {
             ModelFieldUpdate::Set(value) => active.current_retry_count = Set(value),
         }
 
-        match self.current_chapter_id_update(current_chapter_id) {
+        match self.current_chapter_id_update(mutation.current_chapter_id) {
             ModelFieldUpdate::Keep => {}
             ModelFieldUpdate::Set(value) => active.current_chapter_id = Set(value),
         }
 
-        match self.current_chapter_number_update(current_chapter_number) {
+        match self.current_chapter_number_update(mutation.current_chapter_number) {
             ModelFieldUpdate::Keep => {}
             ModelFieldUpdate::Set(value) => active.current_chapter_number = Set(value),
         }
@@ -600,31 +652,26 @@ impl BatchGenerationRuntimePersistencePlan {
     }
 
     pub(crate) fn failed(
-        chapter_id: Option<&str>,
-        chapter_number: Option<i32>,
-        chapter_title: Option<&str>,
-        completed_chapters: i32,
-        total_chapters: i32,
+        context: BatchGenerationFailedChapterContext<'_>,
         failure_kind: BatchGenerationFailureKind,
-        failed_retry_count: i32,
         failed_entry_error: String,
         task_error_message: String,
     ) -> Self {
         let failed_chapter_entry = Some(build_batch_generation_failed_chapter_entry(
-            chapter_id,
-            chapter_number,
-            chapter_title,
+            context.chapter_id,
+            context.chapter_number,
+            context.chapter_title,
             &failed_entry_error,
-            failed_retry_count,
+            context.retry_count,
         ));
         Self {
             task_stage: BatchGenerationTaskStage::Failed,
             checkpoint_stage: BatchGenerationSnapshotStage::Failed(failure_kind),
-            current_chapter_id: chapter_id.map(str::to_string),
-            current_chapter_number: chapter_number,
-            completed_chapters,
-            total_chapters,
-            current_retry_count: Some(failed_retry_count.max(0)),
+            current_chapter_id: context.chapter_id.map(str::to_string),
+            current_chapter_number: context.chapter_number,
+            completed_chapters: context.progress.completed,
+            total_chapters: context.progress.total_chapters,
+            current_retry_count: Some(context.retry_count.max(0)),
             error_message: Some(task_error_message),
             failed_chapter_entry,
         }
@@ -632,22 +679,17 @@ impl BatchGenerationRuntimePersistencePlan {
 
     #[allow(dead_code)]
     pub(crate) fn failed_quality_gate_blocked(
-        chapter_id: Option<&str>,
-        chapter_number: Option<i32>,
-        chapter_title: Option<&str>,
-        completed_chapters: i32,
-        total_chapters: i32,
-        retry_count: i32,
+        context: BatchGenerationFailedChapterContext<'_>,
         terminal_semantics: &BatchGenerationFailedTerminalSemantics,
         workflow_runtime_state: Option<&Value>,
         task_error_message: String,
     ) -> Self {
         let failed_chapter_entry = Some(build_quality_gate_blocked_failed_chapter_entry(
-            chapter_id,
-            chapter_number,
-            chapter_title,
+            context.chapter_id,
+            context.chapter_number,
+            context.chapter_title,
             &task_error_message,
-            retry_count,
+            context.retry_count,
             terminal_semantics,
             workflow_runtime_state,
         ));
@@ -656,11 +698,11 @@ impl BatchGenerationRuntimePersistencePlan {
             checkpoint_stage: BatchGenerationSnapshotStage::Failed(
                 BatchGenerationFailureKind::QualityGateBlocked,
             ),
-            current_chapter_id: chapter_id.map(str::to_string),
-            current_chapter_number: chapter_number,
-            completed_chapters,
-            total_chapters,
-            current_retry_count: Some(retry_count.max(0)),
+            current_chapter_id: context.chapter_id.map(str::to_string),
+            current_chapter_number: context.chapter_number,
+            completed_chapters: context.progress.completed,
+            total_chapters: context.progress.total_chapters,
+            current_retry_count: Some(context.retry_count.max(0)),
             error_message: Some(task_error_message),
             failed_chapter_entry,
         }
@@ -711,12 +753,13 @@ impl BatchGenerationRuntimePersistencePlan {
         let mut active: batch_generation_task::ActiveModel = task_model.into();
         self.task_stage.apply_to_active_model(
             &mut active,
-            self.current_chapter_id.as_deref(),
-            self.current_chapter_number,
-            self.completed_chapters,
-            self.total_chapters,
-            self.error_message.clone(),
-            now,
+            BatchGenerationTaskStageMutation::new(
+                self.current_chapter_id.as_deref(),
+                self.current_chapter_number,
+                BatchGenerationStepProgress::new(self.completed_chapters, self.total_chapters),
+                self.error_message.clone(),
+                now,
+            ),
         );
         if let Some(retry_count) = self.current_retry_count {
             active.current_retry_count = Set(retry_count.max(0));

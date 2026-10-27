@@ -1,4 +1,8 @@
-import type { ActiveStoryRepairPayload, NovelWorkflowPhase } from '../../types';
+import type {
+  BackgroundTaskRuntimeStatus,
+  BackgroundTaskUpsertInput,
+  NovelWorkflowPhase,
+} from '../../types';
 
 export type BackgroundTaskType =
   | 'novel_autopilot'
@@ -28,7 +32,7 @@ export type BackgroundTaskType =
   | 'wizard_outline'
   | 'unknown';
 
-export type BackgroundTaskRuntimeStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type { BackgroundTaskRuntimeStatus } from '../../types';
 
 export interface ConfirmedAutopilotWorkflowTransitionRequest {
   tool_name: 'transition_project_workflow';
@@ -41,29 +45,15 @@ export interface ConfirmedAutopilotWorkflowTransitionRequest {
   confirmed_by_user: true;
 }
 
-export interface BackgroundTaskStatus {
-  task_id: string;
+export interface BackgroundTaskStatus extends BackgroundTaskUpsertInput {
   task_type: BackgroundTaskType;
   project_id: string;
   status: BackgroundTaskRuntimeStatus;
   progress: number;
   message: string;
-  result?: Record<string, unknown> | null;
-  error?: string | null;
-  stage_code?: string | null;
-  execution_mode?: 'interactive' | 'auto' | null;
-  workflow_scope?: string | null;
-  checkpoint?: Record<string, unknown> | null;
-  active_story_repair_payload?: ActiveStoryRepairPayload | null;
-  terminal_reason?: string | null;
-  terminal_label?: string | null;
-  review_required?: boolean | null;
-  can_resume?: boolean | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-  started_at?: string | null;
-  completed_at?: string | null;
 }
+
+export type BackgroundTaskUpdate = BackgroundTaskUpsertInput;
 
 export interface BackgroundTaskListResponse {
   total: number;

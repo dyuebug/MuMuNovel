@@ -1,7 +1,5 @@
-import { useBackgroundTaskStore } from '../../store/backgroundTasks';
 import { api, silentRequestConfig } from '../core/httpClient';
 import type { RequestConfigWithToastControl } from '../core/httpClient';
-import { upsertChapterAnalysisTaskToStore } from './chapterTaskState';
 import type {
   AnalysisTask,
   ApplyAutoRevisionDraftRequest,
@@ -14,10 +12,6 @@ import type {
   ChapterCandidateDraftResponse,
   TriggerAnalysisResponse,
 } from '../../types';
-
-type ChapterAnalysisRequestConfig = RequestConfigWithToastControl & {
-  syncBackgroundTaskStore?: boolean;
-};
 
 const formatChapterAnalysisError = (
   errorCode?: AnalysisTask['error_code'],
@@ -63,12 +57,6 @@ const formatChapterAnalysisError = (
 };
 
 export const chapterAnalysisApi = {
-  upsertChapterAnalysisTaskToStore: (
-    task: AnalysisTask,
-    projectId?: string,
-    messageOverride?: string,
-  ) => upsertChapterAnalysisTaskToStore(task, projectId, messageOverride),
-
   getChapterAnalysis: (
     chapterId: string,
     includeFullDraft = false,
@@ -87,27 +75,19 @@ export const chapterAnalysisApi = {
 
   getChapterAnalysisStatus: async (
     chapterId: string,
-    projectId?: string,
-    config?: ChapterAnalysisRequestConfig,
+    config?: RequestConfigWithToastControl,
   ) => {
-    const { syncBackgroundTaskStore = true, ...requestConfig } = config || {};
     const status = await api.get<unknown, AnalysisTask>(
       `/chapters/${chapterId}/analysis/status`,
-      silentRequestConfig(requestConfig),
+      silentRequestConfig(config),
     );
     status.error_message = formatChapterAnalysisError(status.error_code, status.error_message);
-    if (syncBackgroundTaskStore) {
-      upsertChapterAnalysisTaskToStore(status, projectId);
-    }
     return status;
   },
 
   getBatchChapterAnalysisStatus: async (
     chapterIds: string[],
-    projectId?: string,
-    options?: { syncBackgroundTaskStore?: boolean },
   ) => {
-    const syncBackgroundTaskStore = options?.syncBackgroundTaskStore ?? true;
     const response = await api.post<unknown, BatchAnalysisStatusResponse>(
       '/chapters/analysis/status/batch',
       { chapter_ids: chapterIds },
@@ -115,28 +95,12 @@ export const chapterAnalysisApi = {
     );
     Object.values(response.items).forEach((status) => {
       status.error_message = formatChapterAnalysisError(status.error_code, status.error_message);
-      if (syncBackgroundTaskStore) {
-        upsertChapterAnalysisTaskToStore(status, projectId);
-      }
     });
     return response;
   },
 
-  triggerChapterAnalysis: async (chapterId: string, projectId?: string) => {
+  triggerChapterAnalysis: async (chapterId: string) => {
     const created = await api.post<unknown, TriggerAnalysisResponse>(`/chapters/${chapterId}/analyze`);
-    useBackgroundTaskStore.getState().upsertTask({
-      task_id: created.task_id,
-      task_type: 'chapter_analysis',
-      project_id: projectId,
-      status: 'pending',
-      progress: 0,
-      message: created.message || 'Chapter analysis task created',
-      stage_code: 'analysis',
-      execution_mode: 'interactive',
-      checkpoint: { chapter_id: chapterId },
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    });
     return created;
   },
 

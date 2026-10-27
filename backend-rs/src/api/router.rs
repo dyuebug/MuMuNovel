@@ -237,13 +237,16 @@ pub fn build(
     let book_import_service = Arc::new(BookImportService::new());
     let chapter_candidate_route_gateway_config =
         build_chapter_candidate_route_gateway_config_from_app_config(cfg);
+    let novel_autopilot_dispatch_runtime = novel_autopilot_runs::NovelAutopilotDispatchRuntime::new(
+        task_registry.clone(),
+        task_stream_hub.clone(),
+        book_import_service.clone(),
+        chapter_candidate_route_gateway_config.clone(),
+    );
     if let Some(startup_db) = db.clone() {
         novel_autopilot_runs::spawn_startup_reconciliation(
             startup_db,
-            task_registry.clone(),
-            task_stream_hub.clone(),
-            book_import_service.clone(),
-            chapter_candidate_route_gateway_config.clone(),
+            novel_autopilot_dispatch_runtime.clone(),
         );
     }
 
@@ -278,6 +281,7 @@ pub fn build(
         .layer(Extension(task_stream_hub))
         .layer(Extension(book_import_service))
         .layer(Extension(chapter_candidate_route_gateway_config))
+        .layer(Extension(novel_autopilot_dispatch_runtime))
         .layer(Extension(Arc::new(McpClientManager::new())));
 
     let mut router = Router::new()
@@ -321,17 +325,14 @@ pub fn build(
                             let content_type = mime_guess::from_path(&file_path)
                                 .first_or_octet_stream()
                                 .to_string();
-                            match tokio::fs::read(&file_path).await {
-                                Ok(data) => {
-                                    return Ok::<_, std::convert::Infallible>(
-                                        axum::response::Response::builder()
-                                            .status(200)
-                                            .header("content-type", content_type)
-                                            .body(axum::body::Body::from(data))
-                                            .unwrap(),
-                                    );
-                                }
-                                Err(_) => {}
+                            if let Ok(data) = tokio::fs::read(&file_path).await {
+                                return Ok::<_, std::convert::Infallible>(
+                                    axum::response::Response::builder()
+                                        .status(200)
+                                        .header("content-type", content_type)
+                                        .body(axum::body::Body::from(data))
+                                        .unwrap(),
+                                );
                             }
                         }
                         // SPA fallback: reload index.html so bind-mounted frontend builds

@@ -73,59 +73,80 @@ impl fmt::Display for BookPolishGenerationError {
 
 impl std::error::Error for BookPolishGenerationError {}
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn generate_book_polish_candidate(
-    original_text: &str,
-    style: Option<&str>,
-    focus_mode: &str,
+pub(crate) struct BookPolishGenerationRequest<'a> {
+    original_text: &'a str,
+    style: Option<&'a str>,
+    focus_mode: &'a str,
     preserve_paragraphs: bool,
     retain_hooks: bool,
-    ai_config: AIConfig,
-    cancellation_token: Option<&CooperativeCancellationToken>,
-) -> Result<BookPolishCandidate, BookPolishGenerationError> {
-    generate_book_polish_candidate_with_guidance(
-        original_text,
-        style,
-        focus_mode,
-        preserve_paragraphs,
-        retain_hooks,
-        ai_config,
-        None,
-        cancellation_token,
-    )
-    .await
+    additional_guidance: Option<&'a str>,
+    cancellation_token: Option<&'a CooperativeCancellationToken>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn generate_book_polish_candidate_with_guidance(
-    original_text: &str,
-    style: Option<&str>,
-    focus_mode: &str,
-    preserve_paragraphs: bool,
-    retain_hooks: bool,
+impl<'a> BookPolishGenerationRequest<'a> {
+    pub(crate) fn new(
+        original_text: &'a str,
+        style: Option<&'a str>,
+        focus_mode: &'a str,
+        preserve_paragraphs: bool,
+        retain_hooks: bool,
+    ) -> Self {
+        Self {
+            original_text,
+            style,
+            focus_mode,
+            preserve_paragraphs,
+            retain_hooks,
+            additional_guidance: None,
+            cancellation_token: None,
+        }
+    }
+
+    pub(crate) fn with_additional_guidance(mut self, additional_guidance: Option<&'a str>) -> Self {
+        self.additional_guidance = additional_guidance;
+        self
+    }
+
+    pub(crate) fn with_cancellation_token(
+        mut self,
+        cancellation_token: &'a CooperativeCancellationToken,
+    ) -> Self {
+        self.cancellation_token = Some(cancellation_token);
+        self
+    }
+}
+
+pub(crate) async fn generate_book_polish_candidate(
+    request: BookPolishGenerationRequest<'_>,
     ai_config: AIConfig,
-    additional_guidance: Option<&str>,
-    cancellation_token: Option<&CooperativeCancellationToken>,
 ) -> Result<BookPolishCandidate, BookPolishGenerationError> {
-    ensure_not_cancelled(cancellation_token)?;
-    if original_text.trim().is_empty() {
+    ensure_not_cancelled(request.cancellation_token)?;
+    if request.original_text.trim().is_empty() {
         return Err(BookPolishGenerationError::InvalidInput("original_text"));
     }
 
-    let mut params = build_runtime_blocks(style, focus_mode, preserve_paragraphs, retain_hooks);
-    params.insert("original_text".to_string(), original_text.to_string());
+    let mut params = build_runtime_blocks(
+        request.style,
+        request.focus_mode,
+        request.preserve_paragraphs,
+        request.retain_hooks,
+    );
+    params.insert(
+        "original_text".to_string(),
+        request.original_text.to_string(),
+    );
     let template = PromptTemplateService::system_template_info("AI_DENOISING")
         .ok_or_else(|| BookPolishGenerationError::Template("template_not_found".to_string()))?;
     let prompt = PromptTemplateService::format_prompt(&template.content, &params)
         .map_err(BookPolishGenerationError::Template)?;
-    let prompt = finalize_book_polish_prompt(prompt, additional_guidance);
+    let prompt = finalize_book_polish_prompt(prompt, request.additional_guidance);
 
-    ensure_not_cancelled(cancellation_token)?;
+    ensure_not_cancelled(request.cancellation_token)?;
     let response = AIService::new(ai_config)
         .generate_text(&prompt, None, None)
         .await
         .map_err(BookPolishGenerationError::Generation)?;
-    ensure_not_cancelled(cancellation_token)?;
+    ensure_not_cancelled(request.cancellation_token)?;
 
     let content = response.content;
     if content.trim().is_empty() {
@@ -133,7 +154,7 @@ pub(crate) async fn generate_book_polish_candidate_with_guidance(
     }
 
     Ok(BookPolishCandidate {
-        word_count_before: saturated_char_count(original_text),
+        word_count_before: saturated_char_count(request.original_text),
         word_count_after: saturated_char_count(&content),
         content_digest: chapter_content_digest(&content),
         content,
@@ -206,7 +227,29 @@ fn saturated_char_count(value: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_runtime_blocks, finalize_book_polish_prompt, saturated_char_count};
+    use super::{
+        build_runtime_blocks, finalize_book_polish_prompt, saturated_char_count,
+        BookPolishGenerationRequest,
+    };
+
+    #[test]
+    fn polish_generation_request_keeps_default_and_guided_controls_distinct() {
+        let default_request =
+            BookPolishGenerationRequest::new("原文", None, "balanced", true, true);
+        assert_eq!(default_request.original_text, "原文");
+        assert_eq!(default_request.focus_mode, "balanced");
+        assert!(default_request.additional_guidance.is_none());
+        assert!(default_request.cancellation_token.is_none());
+
+        let guided_request =
+            BookPolishGenerationRequest::new("原文", Some("简洁"), "dialogue", false, false)
+                .with_additional_guidance(Some("保留结尾悬念"));
+        assert_eq!(guided_request.style, Some("简洁"));
+        assert_eq!(guided_request.focus_mode, "dialogue");
+        assert!(!guided_request.preserve_paragraphs);
+        assert!(!guided_request.retain_hooks);
+        assert_eq!(guided_request.additional_guidance, Some("保留结尾悬念"));
+    }
 
     #[test]
     fn polish_guidance_is_only_added_for_guided_generation() {

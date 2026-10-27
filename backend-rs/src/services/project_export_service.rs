@@ -254,8 +254,12 @@ mod tests {
         );
 
         assert!(artifact.content.contains("项目：测试 项目/Title"));
+        assert!(artifact.content.contains("简介：项目简介"));
+        assert!(artifact.content.contains("主题：主题测试"));
+        assert!(artifact.content.contains("类型：奇幻"));
         assert!(artifact.content.contains("第 1 章：第一章"));
         assert!(artifact.content.contains("这里是正文"));
+        assert!(artifact.content.contains("\n\n---\n\n"));
         assert_eq!(artifact.descriptor.filename, "______Title.txt");
         assert_eq!(
             artifact.descriptor.content_type,

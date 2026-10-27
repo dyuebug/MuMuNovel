@@ -38,28 +38,18 @@ impl NovelAutopilotRepository {
         commit: NovelAutopilotExportCommit,
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
         validate_export_commit(&commit, &claimed.run.project_id)?;
-        let step = novel_autopilot_step_run::Entity::find_by_id(&claimed.step.id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = Self::find_owned(db, &step.run_id, user_id).await?;
-        if run.version != claimed.run.version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != claimed.run.epoch || step.run_epoch != claimed.run.epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || step.step_type != NovelAutopilotStepType::Export.as_str()
-            || step.chapter_id.is_some()
-            || step.chapter_number.is_some()
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
+        let (run, step) = NovelAutopilotRepository::load_running_step_for_commit(
+            db,
+            &claimed.step.id,
+            user_id,
+            claimed.run.version,
+            claimed.run.epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::Export,
+        )
+        .await?;
+        if step.chapter_id.is_some() || step.chapter_number.is_some() {
             return Err(NovelAutopilotRepositoryError::InvalidTransition);
         }
 

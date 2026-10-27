@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Card, Col, Divider, Form, Grid, Input, Layout, Row, Space, Typography, message, theme } from 'antd';
 import { BookOutlined, LockOutlined, RobotOutlined, SafetyCertificateOutlined, TeamOutlined, ThunderboltOutlined, UserOutlined } from '@ant-design/icons';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { authApi } from '../services/modularApi';
+import { authApi } from '../services/modules/auth';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import WorkflowEntryFallback from '../components/WorkflowEntryFallback';
 import ThemeSwitch from '../components/ThemeSwitch';

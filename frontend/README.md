@@ -86,6 +86,14 @@ import { projectApi } from '../services/api'
 - `npm run e2e`：运行 Playwright E2E
 - `npm run e2e:auth`：运行最小登录回归集
 
+运行源码模式 E2E 并连接已部署的 Rust 网关时，可保留 `5175` 的源码页面，
+仅将 `/api` 代理到部署入口：
+
+```powershell
+$env:E2E_API_BASE_URL = 'http://127.0.0.1:8005'
+npx playwright test --workers=1
+```
+
 以下真实后端相关 E2E 仅在设置 `E2E_REAL_BACKEND=1` 时运行更有意义：
 
 ```bash

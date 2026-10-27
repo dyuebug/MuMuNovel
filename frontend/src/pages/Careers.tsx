@@ -2,12 +2,19 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Button, Modal, Form, Input, Select, message, Row, Col, Empty, Tabs, Card, Tag, Space, Divider, Typography, InputNumber, theme } from 'antd';
 import { ThunderboltOutlined, PlusOutlined, EditOutlined, DeleteOutlined, TrophyOutlined } from '@ant-design/icons';
 import { useParams } from 'react-router-dom';
-import { api } from '../services/modularApi';
-import { backgroundTaskApi } from '../services/modularApi';
+import { api } from '../services/core/httpClient';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
 import { invalidateProjectCareers, loadProjectCareers } from '../services/projectCareers';
+import {
+    createCompletedTaskRefreshRegistration,
+} from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
 import SSEProgressModal from '../components/SSEProgressModal';
-import { isActiveBackgroundTask, useBackgroundTaskStore } from '../store/backgroundTasks';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
+import { selectLatestActiveBackgroundTask } from '../store/backgroundTaskSelectors';
 import { formatBackgroundTaskError } from '../utils/taskPolling';
+import { getApiErrorMessage } from '../utils/httpError';
 import { useRestorableBackgroundTaskPolling } from '../hooks/useRestorableBackgroundTaskPolling';
 import { useBackgroundTaskOutputStream } from '../hooks/useBackgroundTaskOutputStream';
 import { isRequestCancelledError } from '../services/core/httpClient';
@@ -17,83 +24,24 @@ const { TextArea } = Input;
 const { Title, Text, Paragraph } = Typography;
 const CAREER_TASK_REFRESH_KEY_PREFIX = 'background-task-refresh:careers:';
 const CAREER_TASK_REFRESH_RETRY_DELAY_MS = 2000;
-
-const hasCareerTaskRefreshBeenHandled = (taskId: string): boolean => {
-    try {
-        return sessionStorage.getItem(`${CAREER_TASK_REFRESH_KEY_PREFIX}${taskId}`) === '1';
-    } catch {
-        return false;
-    }
-};
-
-const markCareerTaskRefreshHandled = (taskId: string) => {
-    try {
-        sessionStorage.setItem(`${CAREER_TASK_REFRESH_KEY_PREFIX}${taskId}`, '1');
-    } catch {
-        // ignore sessionStorage failures
-    }
-};
-
-const createCareerRefreshTaskLock = () => {
-    const inFlightTaskIds = new Set<string>();
-
-    return {
-        acquire(taskId: string) {
-            if (!taskId || inFlightTaskIds.has(taskId)) {
-                return false;
-            }
-            inFlightTaskIds.add(taskId);
-            return true;
-        },
-        release(taskId: string) {
-            if (!taskId) {
-                return;
-            }
-            inFlightTaskIds.delete(taskId);
-        },
-    };
-};
+const careerTaskRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+    CAREER_TASK_REFRESH_KEY_PREFIX,
+    (task) => task.taskType === 'careers_generate_system'
+        || task.taskType === 'wizard_career_system'
+        || isNovelAutopilotDataTaskType(task.taskType),
+);
 
 const selectActiveCareerTask = (
     tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
     projectId?: string,
-) => {
-    if (!projectId) {
-        return null;
-    }
+) => selectLatestActiveBackgroundTask(
+    tasks,
+    projectId,
+    (task) => task.taskType === 'careers_generate_system'
+        || task.taskType === 'wizard_career_system',
+);
 
-    return Object.values(tasks)
-        .filter(
-            (task) => task.projectId === projectId
-                && (task.taskType === 'careers_generate_system' || task.taskType === 'wizard_career_system')
-                && isActiveBackgroundTask(task)
-        )
-        .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null;
-};
-
-const selectCompletedCareerTaskRefreshSignature = (
-    tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
-    projectId?: string,
-): string => {
-    if (!projectId) {
-        return '';
-    }
-
-    const completedTask = Object.values(tasks)
-        .filter(
-            (task) => task.projectId === projectId
-                && (task.taskType === 'careers_generate_system' || task.taskType === 'wizard_career_system')
-                && task.status === 'completed'
-                && !hasCareerTaskRefreshBeenHandled(task.taskId)
-        )
-        .sort((left, right) => (right.completedAt ?? right.updatedAt) - (left.completedAt ?? left.updatedAt))[0];
-
-    if (!completedTask) {
-        return '';
-    }
-
-    return `${completedTask.taskId}:${completedTask.completedAt ?? completedTask.updatedAt}`;
-};
+const selectCompletedCareerTaskRefreshSignature = careerTaskRefreshRegistration.selectSignature;
 
 interface CareerStage {
     level: number;
@@ -137,9 +85,6 @@ export default function Careers() {
     const careerModelOutput = useBackgroundTaskOutputStream(aiGenerating ? visibleTaskId : null);
     const activeProjectIdRef = useRef<string | null>(projectId ?? null);
     const careerRequestIdRef = useRef(0);
-    const completedCareerRefreshLockRef = useRef(createCareerRefreshTaskLock());
-    const completedCareerRefreshRetryTimerRef = useRef<number | null>(null);
-    const [completedCareerRefreshRetryTick, setCompletedCareerRefreshRetryTick] = useState(0);
     const activeTrackedCareerTask = useBackgroundTaskStore((state) => selectActiveCareerTask(state.tasks, projectId));
     const completedCareerTaskRefreshSignature = useBackgroundTaskStore(
         (state) => selectCompletedCareerTaskRefreshSignature(state.tasks, projectId)
@@ -149,18 +94,9 @@ export default function Careers() {
         activeProjectIdRef.current = projectId ?? null;
     }, [projectId]);
 
-    const scheduleCompletedCareerRefreshRetry = useCallback(() => {
-        if (completedCareerRefreshRetryTimerRef.current) {
-            clearTimeout(completedCareerRefreshRetryTimerRef.current);
-        }
-
-        completedCareerRefreshRetryTimerRef.current = window.setTimeout(() => {
-            completedCareerRefreshRetryTimerRef.current = null;
-            setCompletedCareerRefreshRetryTick((value) => value + 1);
-        }, CAREER_TASK_REFRESH_RETRY_DELAY_MS);
-    }, []);
-
-    const fetchCareers = useCallback(async () => {
+    const fetchCareers = useCallback(async ({
+        throwOnError = false,
+    }: { throwOnError?: boolean } = {}) => {
         if (!projectId) {
             return;
         }
@@ -177,6 +113,9 @@ export default function Careers() {
             setSubCareers(response.subCareers || []);
         } catch (error: unknown) {
             console.error('获取职业列表失败:', error);
+            if (throwOnError) {
+                throw error;
+            }
         } finally {
             if (careerRequestIdRef.current === requestId) {
                 setLoading(false);
@@ -246,53 +185,20 @@ export default function Careers() {
         }),
     });
 
-    useEffect(() => {
-        if (!projectId || aiTaskIdRef.current || aiGenerating) {
-            return;
-        }
-
-        if (!completedCareerTaskRefreshSignature) {
-            return;
-        }
-
-        const [taskId] = completedCareerTaskRefreshSignature.split(':');
-        if (!taskId) {
-            return;
-        }
-        if (!completedCareerRefreshLockRef.current.acquire(taskId)) {
-            return;
-        }
-
-        invalidateProjectCareers(projectId);
-        void fetchCareers()
-            .then(() => {
-                markCareerTaskRefreshHandled(taskId);
-            })
-            .catch((error) => {
-                console.error('刷新职业体系失败:', error);
-                scheduleCompletedCareerRefreshRetry();
-            })
-            .finally(() => {
-                completedCareerRefreshLockRef.current.release(taskId);
-            });
-    }, [
-        aiGenerating,
-        aiTaskIdRef,
-        completedCareerRefreshRetryTick,
-        completedCareerTaskRefreshSignature,
-        fetchCareers,
-        projectId,
-        scheduleCompletedCareerRefreshRetry,
-    ]);
-
-    useEffect(() => {
-        return () => {
-            if (completedCareerRefreshRetryTimerRef.current) {
-                clearTimeout(completedCareerRefreshRetryTimerRef.current);
-                completedCareerRefreshRetryTimerRef.current = null;
+    useCompletedTaskRefresh({
+        enabled: Boolean(projectId && !aiTaskIdRef.current && !aiGenerating),
+        marker: careerTaskRefreshRegistration.marker,
+        signature: completedCareerTaskRefreshSignature,
+        retryDelayMs: CAREER_TASK_REFRESH_RETRY_DELAY_MS,
+        refresh: async () => {
+            if (!projectId) {
+                return;
             }
-        };
-    }, []);
+            invalidateProjectCareers(projectId);
+            await fetchCareers({ throwOnError: true });
+        },
+        onError: (error) => console.error('刷新职业体系失败:', error),
+    });
 
     const handleAIGenerateBackground = async (values: { main_career_count: number; sub_career_count: number }) => {
         if (aiGenerating || activeTrackedCareerTask) {
@@ -423,8 +329,7 @@ export default function Careers() {
             invalidateProjectCareers(projectId);
             void fetchCareers();
         } catch (error: unknown) {
-            const axiosError = error as { response?: { data?: { detail?: string } } };
-            message.error(axiosError.response?.data?.detail || '操作失败');
+            message.error(getApiErrorMessage(error, '操作失败'));
         }
     };
 
@@ -440,8 +345,7 @@ export default function Careers() {
                     invalidateProjectCareers(projectId);
                     void fetchCareers();
                 } catch (error: unknown) {
-                    const axiosError = error as { response?: { data?: { detail?: string } } };
-                    message.error(axiosError.response?.data?.detail || '删除失败');
+                    message.error(getApiErrorMessage(error, '删除失败'));
                 }
             }
         });

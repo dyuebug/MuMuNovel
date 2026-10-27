@@ -313,7 +313,7 @@ fn generation_contract_service_should_merge_and_restore_runtime_snapshot() {
 
     assert_eq!(
         read_generation_contract_runtime_snapshot(&runtime_state),
-        GenerationContractSnapshotRead::Valid(snapshot)
+        GenerationContractSnapshotRead::Valid(Box::new(snapshot))
     );
 }
 
@@ -429,7 +429,7 @@ fn generation_contract_service_should_keep_public_projection_helpers_stable() {
     let runtime_value = generation_contract_runtime_value(&snapshot).expect("runtime value");
     assert_eq!(
         read_generation_contract_snapshot_value(&runtime_value),
-        GenerationContractSnapshotRead::Valid(snapshot.clone())
+        GenerationContractSnapshotRead::Valid(Box::new(snapshot.clone()))
     );
     let history = generation_contract_history_summary(&snapshot).expect("history summary");
     assert_eq!(history.schema_version, GENERATION_CONTRACT_SCHEMA_VERSION);

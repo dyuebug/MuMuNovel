@@ -1,6 +1,8 @@
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    sea_query::{Expr, ExprTrait},
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -11,8 +13,51 @@ use crate::services::story_memory_vector_index_service::delete_story_memory_vect
 
 pub struct ChapterService;
 
+#[cfg(test)]
 pub(crate) fn project_current_words_after_delta(current_words: i32, delta: i32) -> i32 {
     current_words.saturating_add(delta).max(0)
+}
+
+pub(crate) async fn adjust_project_current_words<C>(
+    db: &C,
+    project_id: &str,
+    delta: i32,
+    updated_at: NaiveDateTime,
+) -> Result<(), DbErr>
+where
+    C: ConnectionTrait,
+{
+    if delta == 0 {
+        return Ok(());
+    }
+
+    let adjusted_words = Expr::col(project::Column::CurrentWords).add(delta);
+    let next_words = Expr::case(adjusted_words.clone().lt(0), 0)
+        .finally(adjusted_words)
+        .into();
+    let update = project::Entity::update_many()
+        .col_expr(project::Column::CurrentWords, next_words)
+        .col_expr(project::Column::UpdatedAt, Expr::value(Some(updated_at)))
+        .filter(project::Column::Id.eq(project_id))
+        .exec(db)
+        .await?;
+
+    if update.rows_affected != 1 {
+        return Err(DbErr::RecordNotUpdated);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChapterCreateAttributes<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) chapter_number: i32,
+    pub(crate) content: Option<&'a str>,
+    pub(crate) summary: Option<&'a str>,
+    pub(crate) status: Option<&'a str>,
+    pub(crate) outline_id: Option<&'a str>,
+    pub(crate) sub_index: Option<i32>,
+    pub(crate) expansion_plan: Option<&'a str>,
 }
 
 pub(crate) fn python_parity_navigation_neighbors(
@@ -46,32 +91,6 @@ impl ChapterService {
             .await
             .map_err(|e| format!("{}", e))?;
         Ok(exists.is_some())
-    }
-
-    async fn adjust_project_current_words(
-        db: &DatabaseConnection,
-        project_id: &str,
-        delta: i32,
-    ) -> Result<(), String> {
-        if delta == 0 {
-            return Ok(());
-        }
-
-        let project = project::Entity::find_by_id(project_id)
-            .one(db)
-            .await
-            .map_err(|e| format!("{}", e))?;
-
-        let Some(project) = project else {
-            return Ok(());
-        };
-
-        let next_current_words = project_current_words_after_delta(project.current_words, delta);
-        let mut active: project::ActiveModel = project.into();
-        active.current_words = Set(next_current_words);
-        active.updated_at = Set(Some(Utc::now().naive_utc()));
-        active.update(db).await.map_err(|e| format!("{}", e))?;
-        Ok(())
     }
 
     async fn cleanup_chapter_generated_artifacts(
@@ -120,18 +139,21 @@ impl ChapterService {
         db: &DatabaseConnection,
         project_id: &str,
         user_id: &str,
-        title: &str,
-        chapter_number: i32,
-        content: Option<&str>,
-        summary: Option<&str>,
-        status: Option<&str>,
-        outline_id: Option<&str>,
-        sub_index: Option<i32>,
-        expansion_plan: Option<&str>,
+        attributes: ChapterCreateAttributes<'_>,
     ) -> Result<Option<chapter::Model>, String> {
         if !Self::verify_project_access(db, project_id, user_id).await? {
             return Ok(None);
         }
+        let ChapterCreateAttributes {
+            title,
+            chapter_number,
+            content,
+            summary,
+            status,
+            outline_id,
+            sub_index,
+            expansion_plan,
+        } = attributes;
         let now = Utc::now().naive_utc();
         let word_count = content.map(|s| s.chars().count() as i32).unwrap_or(0);
         let model = chapter::ActiveModel {
@@ -149,12 +171,16 @@ impl ChapterService {
             created_at: Set(now),
             updated_at: Set(Some(now)),
         };
+        let txn = db.begin().await.map_err(|e| format!("{}", e))?;
         let chapter = model
-            .insert(db)
+            .insert(&txn)
             .await
             .map_err(|e| format!("{}", e))
             .map(Some)?;
-        Self::adjust_project_current_words(db, project_id, word_count).await?;
+        adjust_project_current_words(&txn, project_id, word_count, now)
+            .await
+            .map_err(|e| format!("{}", e))?;
+        txn.commit().await.map_err(|e| format!("{}", e))?;
         Ok(chapter)
     }
 
@@ -253,14 +279,23 @@ impl ChapterService {
         if let Some(v) = status {
             active.status = Set(v.to_string());
         }
-        active.updated_at = Set(Some(Utc::now().naive_utc()));
+        let now = Utc::now().naive_utc();
+        active.updated_at = Set(Some(now));
+        let txn = db.begin().await.map_err(|e| format!("{}", e))?;
         let updated = active
-            .update(db)
+            .update(&txn)
             .await
             .map_err(|e| format!("{}", e))
             .map(Some)?;
-        Self::adjust_project_current_words(db, &project_id, next_word_count - old_word_count)
-            .await?;
+        adjust_project_current_words(
+            &txn,
+            &project_id,
+            next_word_count.saturating_sub(old_word_count),
+            now,
+        )
+        .await
+        .map_err(|e| format!("{}", e))?;
+        txn.commit().await.map_err(|e| format!("{}", e))?;
         Ok(updated)
     }
 
@@ -276,11 +311,19 @@ impl ChapterService {
         let project_id = chapter.project_id.clone();
         let word_count = chapter.word_count;
         Self::cleanup_chapter_generated_artifacts(db, &project_id, chapter_id).await;
-        chapter::Entity::delete_by_id(chapter_id)
-            .exec(db)
+        let now = Utc::now().naive_utc();
+        let txn = db.begin().await.map_err(|e| format!("{}", e))?;
+        let deleted = chapter::Entity::delete_by_id(chapter_id)
+            .exec(&txn)
             .await
             .map_err(|e| format!("{}", e))?;
-        Self::adjust_project_current_words(db, &project_id, -word_count).await?;
+        if deleted.rows_affected != 1 {
+            return Err(DbErr::RecordNotUpdated.to_string());
+        }
+        adjust_project_current_words(&txn, &project_id, word_count.saturating_neg(), now)
+            .await
+            .map_err(|e| format!("{}", e))?;
+        txn.commit().await.map_err(|e| format!("{}", e))?;
         Ok(Some(()))
     }
 
@@ -315,7 +358,7 @@ impl ChapterService {
         let (prev, next) =
             python_parity_navigation_neighbors(&navigation_chapters, ch.chapter_number);
 
-        Ok(Some((prev, current.map(|c| c.clone()), next)))
+        Ok(Some((prev, current, next)))
     }
 
     pub async fn update_expansion_plan(
@@ -406,13 +449,68 @@ pub(crate) fn build_chapter_service_owner_contract() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDateTime;
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr,
+        EntityTrait, Schema, Set,
+    };
 
-    use crate::models::chapter;
+    use crate::models::{chapter, project};
 
     use super::{
-        build_chapter_service_owner_contract, project_current_words_after_delta,
-        python_parity_navigation_neighbors,
+        adjust_project_current_words, build_chapter_service_owner_contract,
+        project_current_words_after_delta, python_parity_navigation_neighbors,
+        ChapterCreateAttributes, ChapterService,
     };
+
+    const PROJECT_ID: &str = "chapter-service-project";
+    const USER_ID: &str = "chapter-service-owner";
+
+    async fn setup_chapter_service_db() -> DatabaseConnection {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect chapter service test database");
+        let builder = DbBackend::Sqlite;
+        let schema = Schema::new(builder);
+        for statement in [
+            builder.build(&schema.create_table_from_entity(project::Entity)),
+            builder.build(&schema.create_table_from_entity(chapter::Entity)),
+        ] {
+            db.execute(statement)
+                .await
+                .expect("create chapter service test table");
+        }
+        db
+    }
+
+    async fn insert_project(db: &DatabaseConnection, current_words: i32) {
+        let now = NaiveDateTime::default();
+        project::ActiveModel {
+            id: Set(PROJECT_ID.to_string()),
+            user_id: Set(USER_ID.to_string()),
+            title: Set("Chapter service project".to_string()),
+            target_words: Set(100_000),
+            current_words: Set(current_words),
+            status: Set("writing".to_string()),
+            wizard_status: Set("completed".to_string()),
+            wizard_step: Set(4),
+            outline_mode: Set("one-to-one".to_string()),
+            character_count: Set(0),
+            created_at: Set(now),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert chapter service project");
+    }
+
+    async fn load_project(db: &DatabaseConnection) -> project::Model {
+        project::Entity::find_by_id(PROJECT_ID)
+            .one(db)
+            .await
+            .expect("load chapter service project")
+            .expect("chapter service project exists")
+    }
 
     fn chapter_model(id: &str, chapter_number: i32) -> chapter::Model {
         chapter::Model {
@@ -437,6 +535,66 @@ mod tests {
         assert_eq!(project_current_words_after_delta(100, 25), 125);
         assert_eq!(project_current_words_after_delta(100, -30), 70);
         assert_eq!(project_current_words_after_delta(20, -50), 0);
+    }
+
+    #[tokio::test]
+    async fn atomic_project_word_adjustment_clamps_at_zero_and_rejects_missing_project() {
+        let db = setup_chapter_service_db().await;
+        insert_project(&db, 10).await;
+        let first_update = NaiveDateTime::default() + chrono::Duration::seconds(1);
+
+        adjust_project_current_words(&db, PROJECT_ID, 7, first_update)
+            .await
+            .expect("increase project words");
+        let project = load_project(&db).await;
+        assert_eq!(project.current_words, 17);
+        assert_eq!(project.updated_at, Some(first_update));
+
+        adjust_project_current_words(&db, PROJECT_ID, -30, first_update)
+            .await
+            .expect("clamp project words at zero");
+        assert_eq!(load_project(&db).await.current_words, 0);
+        assert_eq!(
+            adjust_project_current_words(&db, "missing-project", 1, first_update).await,
+            Err(DbErr::RecordNotUpdated)
+        );
+    }
+
+    #[tokio::test]
+    async fn chapter_create_and_update_commit_project_word_delta_with_the_chapter() {
+        let db = setup_chapter_service_db().await;
+        insert_project(&db, 0).await;
+
+        let created = ChapterService::create(
+            &db,
+            PROJECT_ID,
+            USER_ID,
+            ChapterCreateAttributes {
+                title: "Chapter one",
+                chapter_number: 1,
+                content: Some("abcd"),
+                summary: None,
+                status: None,
+                outline_id: None,
+                sub_index: None,
+                expansion_plan: None,
+            },
+        )
+        .await
+        .expect("create chapter")
+        .expect("chapter create is authorized");
+        assert_eq!(created.word_count, 4);
+        assert_eq!(created.status, "draft");
+        assert_eq!(created.sub_index, 1);
+        assert_eq!(load_project(&db).await.current_words, 4);
+
+        let updated =
+            ChapterService::update(&db, &created.id, USER_ID, None, Some("xy"), None, None)
+                .await
+                .expect("update chapter")
+                .expect("chapter update is authorized");
+        assert_eq!(updated.word_count, 2);
+        assert_eq!(load_project(&db).await.current_words, 2);
     }
 
     #[test]

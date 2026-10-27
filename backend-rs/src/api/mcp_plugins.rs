@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use sea_orm::DatabaseConnection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -17,8 +17,8 @@ mod service_owner;
 use crate::mcp::McpClientManager;
 use crate::services::auth::Claims;
 use service_owner::{
-    build_mcp_plugin_update_request, CallToolError, GetToolsError, McpPluginService,
-    McpPluginUpdateRequest, TestPluginError,
+    build_mcp_plugin_update_request, CallToolError, CreateMcpPluginInput, GetToolsError,
+    McpPluginService, McpPluginUpdateRequest, TestPluginError,
 };
 
 const MCP_PLUGINS_LIST_CREATE_ROUTE: &str = "/mcp/plugins";
@@ -131,16 +131,11 @@ fn build_mcp_plugins_route_owner_contract() -> Value {
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 enum RouteValueField {
+    #[default]
     Missing,
     Present(Value),
-}
-
-impl Default for RouteValueField {
-    fn default() -> Self {
-        Self::Missing
-    }
 }
 
 impl<'de> Deserialize<'de> for RouteValueField {
@@ -275,6 +270,52 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+fn serialize_optional_create_field<T: Serialize>(
+    value: Option<T>,
+    field_name: &str,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    value
+        .map(|value| {
+            serde_json::to_string(&value).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "detail": format!("无效的{}字段: {}", field_name, error)
+                    })),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn build_create_mcp_plugin_input(
+    body: CreateRequest,
+) -> Result<CreateMcpPluginInput, (StatusCode, Json<Value>)> {
+    let display_name = body
+        .display_name
+        .unwrap_or_else(|| body.plugin_name.clone());
+    let args = serialize_optional_create_field(body.args, "args")?;
+    let env = serialize_optional_create_field(body.env, "env")?;
+    let headers = serialize_optional_create_field(body.headers, "headers")?;
+    let config = serialize_optional_create_field(body.config, "config")?;
+
+    Ok(CreateMcpPluginInput {
+        plugin_name: body.plugin_name,
+        display_name,
+        description: body.description,
+        plugin_type: body.plugin_type,
+        server_url: body.server_url,
+        command: body.command,
+        args,
+        env,
+        headers,
+        config,
+        category: body.category,
+        sort_order: body.sort_order,
+        enabled: body.enabled,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct SimpleCreateRequest {
     config_json: String,
@@ -329,70 +370,11 @@ async fn create_plugin(
     Extension(claims): Extension<Claims>,
     Json(body): Json<CreateRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let args = serde_json::to_string(&body.args).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": format!("无效的args字段: {}", error)})),
-        )
-    })?;
-    let env = serde_json::to_string(&body.env).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": format!("无效的env字段: {}", error)})),
-        )
-    })?;
-    let headers = serde_json::to_string(&body.headers).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": format!("无效的headers字段: {}", error)})),
-        )
-    })?;
-    let config = serde_json::to_string(&body.config).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": format!("无效的config字段: {}", error)})),
-        )
-    })?;
-    let display_name = body
-        .display_name
-        .unwrap_or_else(|| body.plugin_name.clone());
-    match McpPluginService::create(
-        &db,
-        &claims.sub,
-        &body.plugin_name,
-        &display_name,
-        body.description.as_deref(),
-        &body.plugin_type,
-        body.server_url.as_deref(),
-        body.command.as_deref(),
-        if body.args.is_some() {
-            Some(args.as_str())
-        } else {
-            None
-        },
-        if body.env.is_some() {
-            Some(env.as_str())
-        } else {
-            None
-        },
-        if body.headers.is_some() {
-            Some(headers.as_str())
-        } else {
-            None
-        },
-        if body.config.is_some() {
-            Some(config.as_str())
-        } else {
-            None
-        },
-        body.category.as_deref(),
-        body.sort_order,
-        body.enabled,
-    )
-    .await
-    {
+    let input = build_create_mcp_plugin_input(body)?;
+    let enabled = input.enabled;
+    match McpPluginService::create(&db, &claims.sub, input).await {
         Ok(data) => {
-            let finalized = if body.enabled {
+            let finalized = if enabled {
                 let plugin_id =
                     data.get("id")
                         .and_then(|value| value.as_str())
@@ -807,7 +789,7 @@ pub fn routes() -> Router {
 mod tests {
     use super::{
         apply_python_session_status_to_plugin_status, build_clear_cache_payload,
-        build_mcp_plugin_update_request_from_typed_route_payload,
+        build_create_mcp_plugin_input, build_mcp_plugin_update_request_from_typed_route_payload,
         build_mcp_plugins_route_owner_contract, get_cache_stats, get_metrics, get_session_stats,
         map_call_tool_error, map_get_tools_error, map_test_plugin_error,
         resolve_cache_clear_target_user_id, CacheClearQuery, CreateRequest,
@@ -1167,6 +1149,37 @@ mod tests {
         );
         assert_eq!(request.category.as_deref(), Some("search"));
         assert!(request.enabled);
+    }
+
+    #[test]
+    fn create_plugin_route_request_maps_defaults_and_structured_fields_to_command() {
+        let request: CreateRequest = serde_json::from_value(json!({
+            "plugin_name": "exa",
+            "args": ["--stdio", "--debug"],
+            "env": {"NODE_ENV": "production"},
+            "headers": {"Authorization": "Bearer token"},
+            "config": {"timeout": 30, "retries": 2}
+        }))
+        .expect("valid MCP create request");
+
+        let input = build_create_mcp_plugin_input(request).expect("build MCP create command");
+
+        assert_eq!(input.plugin_name, "exa");
+        assert_eq!(input.display_name, "exa");
+        assert_eq!(input.plugin_type, "http");
+        assert_eq!(input.args.as_deref(), Some("[\"--stdio\",\"--debug\"]"));
+        assert_eq!(input.env.as_deref(), Some("{\"NODE_ENV\":\"production\"}"));
+        assert_eq!(
+            input.headers.as_deref(),
+            Some("{\"Authorization\":\"Bearer token\"}")
+        );
+        assert_eq!(
+            input.config.as_deref(),
+            Some("{\"retries\":2,\"timeout\":30}")
+        );
+        assert_eq!(input.category, None);
+        assert_eq!(input.sort_order, None);
+        assert!(input.enabled);
     }
 
     #[tokio::test]

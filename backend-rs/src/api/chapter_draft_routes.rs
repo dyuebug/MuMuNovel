@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{Condition, DatabaseConnection, TransactionTrait};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -29,6 +29,10 @@ use crate::services::chapter_draft_source_service::{
 };
 use crate::services::chapter_draft_view_payload_service::{
     build_auto_revision_draft_payload, build_candidate_draft_payload,
+};
+use crate::services::chapter_generation_history_persistence_service::{
+    chapter_snapshot_condition, persist_applied_chapter_content, AppliedChapterPersistenceContext,
+    AppliedChapterPersistenceError,
 };
 use crate::services::chapter_narrative_cleaner_service::{
     contains_chapter_workflow_meta_text, sanitize_generated_narrative_text,
@@ -290,19 +294,6 @@ fn apply_draft_word_counts(previous_word_count: i32, new_text: &str) -> ApplyDra
     }
 }
 
-fn draft_apply_chapter_update_model(
-    chapter: &chapter::Model,
-    content: String,
-    new_word_count: i32,
-    updated_at: chrono::NaiveDateTime,
-) -> chapter::ActiveModel {
-    let mut chapter_active: chapter::ActiveModel = chapter.clone().into();
-    chapter_active.content = Set(Some(content));
-    chapter_active.word_count = Set(new_word_count);
-    chapter_active.updated_at = Set(Some(updated_at));
-    chapter_active
-}
-
 fn candidate_draft_apply_response_payload(
     chapter_id: &str,
     new_word_count: i32,
@@ -374,27 +365,37 @@ pub async fn apply_candidate_draft_payload(
         .await
         .map_err(|error| CandidateDraftError::Internal(error.to_string()))?;
 
-    let chapter_active = draft_apply_chapter_update_model(
-        chapter,
-        candidate_content,
-        word_counts.new_word_count,
-        now,
-    );
-    chapter_active
-        .update(&txn)
-        .await
-        .map_err(|error| CandidateDraftError::Internal(error.to_string()))?;
-
     let history = candidate_draft_apply_history_model(
         uuid::Uuid::new_v4().to_string(),
         chapter,
         generated_content,
         now,
     );
-    history
-        .insert(&txn)
-        .await
-        .map_err(|error| CandidateDraftError::Internal(error.to_string()))?;
+    persist_applied_chapter_content(
+        &txn,
+        AppliedChapterPersistenceContext {
+            project_id: &chapter.project_id,
+            chapter_id: &chapter.id,
+            previous_word_count: word_counts.old_word_count,
+            content: &candidate_content,
+            word_count: word_counts.new_word_count,
+            status: &chapter.status,
+            updated_at: now,
+            snapshot_condition: if allow_stale {
+                Condition::all()
+            } else {
+                chapter_snapshot_condition(chapter)
+            },
+            history,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        AppliedChapterPersistenceError::BusinessDataChanged => CandidateDraftError::Stale,
+        AppliedChapterPersistenceError::Database(error) => {
+            CandidateDraftError::Internal(error.to_string())
+        }
+    })?;
 
     txn.commit()
         .await
@@ -446,23 +447,37 @@ pub async fn apply_auto_revision_draft_payload(
         .await
         .map_err(|error| AutoRevisionDraftError::Internal(error.to_string()))?;
 
-    let chapter_active =
-        draft_apply_chapter_update_model(chapter, revised_text, word_counts.new_word_count, now);
-    chapter_active
-        .update(&txn)
-        .await
-        .map_err(|error| AutoRevisionDraftError::Internal(error.to_string()))?;
-
     let history = auto_revision_draft_apply_history_model(
         uuid::Uuid::new_v4().to_string(),
         chapter,
         history_payload,
         now,
     );
-    history
-        .insert(&txn)
-        .await
-        .map_err(|error| AutoRevisionDraftError::Internal(error.to_string()))?;
+    persist_applied_chapter_content(
+        &txn,
+        AppliedChapterPersistenceContext {
+            project_id: &chapter.project_id,
+            chapter_id: &chapter.id,
+            previous_word_count: word_counts.old_word_count,
+            content: &revised_text,
+            word_count: word_counts.new_word_count,
+            status: &chapter.status,
+            updated_at: now,
+            snapshot_condition: if allow_stale {
+                Condition::all()
+            } else {
+                chapter_snapshot_condition(chapter)
+            },
+            history,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        AppliedChapterPersistenceError::BusinessDataChanged => AutoRevisionDraftError::Stale,
+        AppliedChapterPersistenceError::Database(error) => {
+            AutoRevisionDraftError::Internal(error.to_string())
+        }
+    })?;
 
     txn.commit()
         .await
@@ -1475,13 +1490,18 @@ mod tests {
 #[cfg(test)]
 mod owner_tests {
     use chrono::NaiveDateTime;
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
+        PaginatorTrait, Schema, Set,
+    };
     use serde_json::json;
 
-    use crate::models::{chapter, chapter_draft_attempt, generation_history};
+    use crate::models::{chapter, chapter_draft_attempt, generation_history, project};
     use crate::services::chapter_access_service::LoadAccessibleChapterError;
     use crate::services::chapter_analysis_service::{AutoRevisionDraftError, CandidateDraftError};
 
     use super::{
+        apply_auto_revision_draft_payload, apply_candidate_draft_payload,
         build_auto_revision_draft_detail_payload,
         build_auto_revision_draft_payload_request_from_route_payload,
         build_auto_revision_draft_payload_request_from_route_query,
@@ -1556,6 +1576,189 @@ mod owner_tests {
             generation_time: None,
             created_at: Some(test_datetime()),
         }
+    }
+
+    fn project_model() -> project::ActiveModel {
+        let now = test_datetime();
+        project::ActiveModel {
+            id: Set("project-1".to_string()),
+            user_id: Set("user-1".to_string()),
+            title: Set("测试项目".to_string()),
+            description: Set(None),
+            theme: Set(None),
+            genre: Set(None),
+            target_words: Set(100_000),
+            current_words: Set(chapter_model().word_count),
+            status: Set("draft".to_string()),
+            wizard_status: Set("completed".to_string()),
+            wizard_step: Set(0),
+            outline_mode: Set("one-to-one".to_string()),
+            world_time_period: Set(None),
+            world_location: Set(None),
+            world_atmosphere: Set(None),
+            world_rules: Set(None),
+            chapter_count: Set(Some(1)),
+            narrative_perspective: Set(None),
+            character_count: Set(0),
+            default_creative_mode: Set(None),
+            default_story_focus: Set(None),
+            default_plot_stage: Set(None),
+            default_story_creation_brief: Set(None),
+            default_quality_preset: Set(None),
+            default_quality_notes: Set(None),
+            created_at: Set(now),
+            updated_at: Set(Some(now)),
+        }
+    }
+
+    async fn setup_draft_apply_db(include_project: bool) -> DatabaseConnection {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect draft apply test database");
+        let schema = Schema::new(DbBackend::Sqlite);
+        for statement in [
+            schema.create_table_from_entity(project::Entity),
+            schema.create_table_from_entity(chapter::Entity),
+            schema.create_table_from_entity(chapter_draft_attempt::Entity),
+            schema.create_table_from_entity(generation_history::Entity),
+        ] {
+            db.execute(db.get_database_backend().build(&statement))
+                .await
+                .expect("create draft apply test table");
+        }
+
+        if include_project {
+            project_model()
+                .insert(&db)
+                .await
+                .expect("insert draft apply project");
+        }
+        chapter::ActiveModel::from(chapter_model())
+            .insert(&db)
+            .await
+            .expect("insert draft apply chapter");
+        chapter_draft_attempt::ActiveModel::from(candidate_attempt())
+            .insert(&db)
+            .await
+            .expect("insert candidate draft attempt");
+        db
+    }
+
+    async fn assert_applied_word_counts(db: &DatabaseConnection, expected_word_count: i32) {
+        let chapter = chapter::Entity::find_by_id("chapter-1")
+            .one(db)
+            .await
+            .expect("load applied chapter")
+            .expect("applied chapter exists");
+        let project = project::Entity::find_by_id("project-1")
+            .one(db)
+            .await
+            .expect("load updated project")
+            .expect("updated project exists");
+        assert_eq!(chapter.word_count, expected_word_count);
+        assert_eq!(project.current_words, expected_word_count);
+    }
+
+    #[tokio::test]
+    async fn candidate_draft_apply_updates_chapter_project_words_and_history_atomically() {
+        let db = setup_draft_apply_db(true).await;
+        let chapter = chapter::Entity::find_by_id("chapter-1")
+            .one(&db)
+            .await
+            .expect("load candidate chapter")
+            .expect("candidate chapter exists");
+
+        let result =
+            match apply_candidate_draft_payload(&db, &chapter, Some("attempt-1"), false).await {
+                Ok(result) => result,
+                Err(_) => panic!("candidate draft should apply"),
+            };
+        let expected_word_count = i32::try_from("完整候选正文".chars().count()).unwrap();
+
+        assert_eq!(result["word_count"], json!(expected_word_count));
+        assert_applied_word_counts(&db, expected_word_count).await;
+        assert_eq!(
+            generation_history::Entity::find()
+                .count(&db)
+                .await
+                .expect("count candidate apply history"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_revision_apply_updates_chapter_project_words_and_history_atomically() {
+        let db = setup_draft_apply_db(true).await;
+        let mut history = reviser_history();
+        history.generated_content = Some(
+            json!({
+                "log_type": "chapter_text_reviser_v1",
+                "reviser_result": { "revised_text": "修订后的正文" }
+            })
+            .to_string(),
+        );
+        generation_history::ActiveModel::from(history)
+            .insert(&db)
+            .await
+            .expect("insert reviser history");
+        let chapter = chapter::Entity::find_by_id("chapter-1")
+            .one(&db)
+            .await
+            .expect("load auto revision chapter")
+            .expect("auto revision chapter exists");
+
+        let result = match apply_auto_revision_draft_payload(
+            &db,
+            &chapter,
+            Some("history-1"),
+            false,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => panic!("auto revision draft should apply"),
+        };
+        let expected_word_count = i32::try_from("修订后的正文".chars().count()).unwrap();
+
+        assert_eq!(result["word_count"], json!(expected_word_count));
+        assert_applied_word_counts(&db, expected_word_count).await;
+        assert_eq!(
+            generation_history::Entity::find()
+                .count(&db)
+                .await
+                .expect("count auto revision histories"),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_draft_apply_rolls_back_when_project_is_missing() {
+        let db = setup_draft_apply_db(false).await;
+        let original_chapter = chapter::Entity::find_by_id("chapter-1")
+            .one(&db)
+            .await
+            .expect("load rollback chapter")
+            .expect("rollback chapter exists");
+
+        let error = apply_candidate_draft_payload(&db, &original_chapter, Some("attempt-1"), false)
+            .await
+            .expect_err("missing project must fail candidate apply");
+        assert!(matches!(error, CandidateDraftError::Internal(_)));
+
+        let chapter_after = chapter::Entity::find_by_id("chapter-1")
+            .one(&db)
+            .await
+            .expect("reload rollback chapter")
+            .expect("rollback chapter still exists");
+        assert_eq!(chapter_after.content, original_chapter.content);
+        assert_eq!(chapter_after.word_count, original_chapter.word_count);
+        assert_eq!(
+            generation_history::Entity::find()
+                .count(&db)
+                .await
+                .expect("count rolled back histories"),
+            0
+        );
     }
 
     #[test]

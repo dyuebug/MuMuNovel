@@ -3,15 +3,24 @@ import { Button, Modal, Form, Input, Select, message, Row, Col, Empty, Tabs, Div
 import { ThunderboltOutlined, UserOutlined, TeamOutlined, PlusOutlined, ExportOutlined, ImportOutlined, DownloadOutlined } from '@ant-design/icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../store';
-import { isActiveBackgroundTask, useBackgroundTaskStore } from '../store/backgroundTasks';
-import { useCharacterSync } from '../store/hooks';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
+import { selectLatestActiveBackgroundTask } from '../store/backgroundTaskSelectors';
+import { useCharacterCommands } from '../features/characters/commands';
+import { useCharacterQueries } from '../features/characters/queries';
 import { charactersPageGridConfig } from '../components/CardStyles';
 import { CharacterCard } from '../components/CharacterCard';
 import WorkflowEntryFallback from '../components/WorkflowEntryFallback';
 import { designDisplayFont } from '../theme/themeConfig';
+import {
+  createCompletedTaskRefreshRegistration,
+} from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
 import type { CSSProperties } from 'react';
-import type { Character, ApiError } from '../types';
-import { backgroundTaskApi, characterApi } from '../services/modularApi';
+import type { Character } from '../types';
+import { getApiErrorMessage } from '../utils/httpError';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../features/background-tasks/trackedClient';
+import { characterApi } from '../services/modules/characters';
 import { getCachedProjectCareers, loadProjectCareers } from '../services/projectCareers';
 import { formatBackgroundTaskError } from '../utils/taskPolling';
 import { useRestorableBackgroundTaskPolling } from '../hooks/useRestorableBackgroundTaskPolling';
@@ -176,42 +185,13 @@ interface CharacterUpdateData {
 const INITIAL_CHARACTER_RENDER_COUNT = 8;
 const CHARACTER_TASK_REFRESH_KEY_PREFIX = 'background-task-refresh:characters:';
 const CHARACTER_TASK_REFRESH_RETRY_DELAY_MS = 2000;
-
-const hasCharacterTaskRefreshBeenHandled = (taskId: string): boolean => {
-  try {
-    return sessionStorage.getItem(`${CHARACTER_TASK_REFRESH_KEY_PREFIX}${taskId}`) === '1';
-  } catch {
-    return false;
-  }
-};
-
-const markCharacterTaskRefreshHandled = (taskId: string) => {
-  try {
-    sessionStorage.setItem(`${CHARACTER_TASK_REFRESH_KEY_PREFIX}${taskId}`, '1');
-  } catch {
-    // ignore sessionStorage failures
-  }
-};
-
-const createCharacterRefreshTaskLock = () => {
-  const inFlightTaskIds = new Set<string>();
-
-  return {
-    acquire(taskId: string) {
-      if (!taskId || inFlightTaskIds.has(taskId)) {
-        return false;
-      }
-      inFlightTaskIds.add(taskId);
-      return true;
-    },
-    release(taskId: string) {
-      if (!taskId) {
-        return;
-      }
-      inFlightTaskIds.delete(taskId);
-    },
-  };
-};
+const characterTaskRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+  CHARACTER_TASK_REFRESH_KEY_PREFIX,
+  (task) => (
+    isCharacterGenerationTaskType(task.taskType)
+    || isNovelAutopilotDataTaskType(task.taskType)
+  ),
+);
 
 const isCharacterGenerationTaskType = (taskType?: string | null): taskType is 'character_generate' | 'organization_generate' =>
   taskType === 'character_generate' || taskType === 'organization_generate';
@@ -219,43 +199,13 @@ const isCharacterGenerationTaskType = (taskType?: string | null): taskType is 'c
 const selectActiveCharacterGenerationTask = (
   tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
   projectId?: string | null,
-) => {
-  if (!projectId) {
-    return null;
-  }
+) => selectLatestActiveBackgroundTask(
+  tasks,
+  projectId,
+  (task) => isCharacterGenerationTaskType(task.taskType),
+);
 
-  return Object.values(tasks)
-    .filter(
-      (task) => task.projectId === projectId
-        && isCharacterGenerationTaskType(task.taskType)
-        && isActiveBackgroundTask(task)
-    )
-    .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null;
-};
-
-const selectCompletedCharacterRefreshTaskSignature = (
-  tasks: Record<string, import('../store/backgroundTasks').TrackedBackgroundTask>,
-  projectId?: string | null,
-): string => {
-  if (!projectId) {
-    return '';
-  }
-
-  const completedTask = Object.values(tasks)
-    .filter(
-      (task) => task.projectId === projectId
-        && (task.taskType === 'character_generate' || task.taskType === 'organization_generate')
-        && task.status === 'completed'
-        && !hasCharacterTaskRefreshBeenHandled(task.taskId)
-    )
-    .sort((left, right) => (right.completedAt ?? right.updatedAt) - (left.completedAt ?? left.updatedAt))[0];
-
-  if (!completedTask) {
-    return '';
-  }
-
-  return `${completedTask.taskId}:${completedTask.completedAt ?? completedTask.updatedAt}`;
-};
+const selectCompletedCharacterRefreshTaskSignature = characterTaskRefreshRegistration.selectSignature;
 
 const getCharacterGenerationSuccessMessage = (taskType: 'character_generate' | 'organization_generate') =>
   taskType === 'organization_generate' ? '智能生成组织成功' : '智能生成角色成功';
@@ -293,29 +243,16 @@ export default function Characters() {
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const taskCreationInFlightRef = useRef(false);
-  const completedCharacterRefreshLockRef = useRef(createCharacterRefreshTaskLock());
-  const completedCharacterRefreshRetryTimerRef = useRef<number | null>(null);
-  const [completedCharacterRefreshRetryTick, setCompletedCharacterRefreshRetryTick] = useState(0);
+  const activeCareerProjectIdRef = useRef<string | null>(currentProject?.id ?? null);
+  const careerRequestIdRef = useRef(0);
+  activeCareerProjectIdRef.current = currentProject?.id ?? null;
 
+  const { refreshCharacters } = useCharacterQueries();
   const {
-    refreshCharacters,
     createCharacter,
     updateCharacter,
-    deleteCharacter
-  } = useCharacterSync();
-
-  const scheduleCompletedCharacterRefreshRetry = useCallback(() => {
-    if (completedCharacterRefreshRetryTimerRef.current) {
-      clearTimeout(completedCharacterRefreshRetryTimerRef.current);
-    }
-
-    completedCharacterRefreshRetryTimerRef.current = window.setTimeout(() => {
-      completedCharacterRefreshRetryTimerRef.current = null;
-      setCompletedCharacterRefreshRetryTick((value) => value + 1);
-    }, CHARACTER_TASK_REFRESH_RETRY_DELAY_MS);
-  }, []);
-
-
+    deleteCharacter,
+  } = useCharacterCommands();
 
   const characters = useMemo(() => {
     if (!currentProject?.id) {
@@ -330,10 +267,18 @@ export default function Characters() {
   const fetchCareers = useCallback(async (projectId = currentProject?.id) => {
     if (!projectId) return;
 
+    const requestId = ++careerRequestIdRef.current;
+
 
 
     try {
       const nextCareers = await loadProjectCareers(projectId);
+      if (
+        activeCareerProjectIdRef.current !== projectId
+        || careerRequestIdRef.current !== requestId
+      ) {
+        return;
+      }
       setMainCareers(nextCareers.mainCareers);
       setSubCareers(nextCareers.subCareers);
     } catch (error) {
@@ -350,6 +295,7 @@ export default function Characters() {
 
     const cachedCareers = getCachedProjectCareers(projectId);
     if (cachedCareers) {
+      careerRequestIdRef.current += 1;
       setMainCareers(cachedCareers.mainCareers);
       setSubCareers(cachedCareers.subCareers);
       return;
@@ -363,7 +309,12 @@ export default function Characters() {
 
 
   useEffect(() => {
-    if (!currentProject?.id) return;
+    careerRequestIdRef.current += 1;
+    if (!currentProject?.id) {
+      setMainCareers([]);
+      setSubCareers([]);
+      return;
+    }
 
     const projectId = currentProject.id;
     const cachedCareers = getCachedProjectCareers(projectId);
@@ -376,6 +327,9 @@ export default function Characters() {
     if (cachedCareers) {
       setMainCareers(cachedCareers.mainCareers);
       setSubCareers(cachedCareers.subCareers);
+    } else {
+      setMainCareers([]);
+      setSubCareers([]);
     }
   }, [currentProject?.id, refreshCharacters]);
   const [modal, contextHolder] = Modal.useModal();
@@ -469,54 +423,19 @@ export default function Characters() {
 
 
 
-  useEffect(() => {
-    if (!currentProject?.id || currentTaskIdRef.current || isGenerating) {
-      return;
-    }
-
-    if (!completedCharacterRefreshTaskSignature) {
-      return;
-    }
-
-    const [taskId] = completedCharacterRefreshTaskSignature.split(':');
-    if (!taskId) {
-      return;
-    }
-    if (!completedCharacterRefreshLockRef.current.acquire(taskId)) {
-      return;
-    }
-
-    void refreshCharacters(currentProject.id)
-      .then(() => {
-        markCharacterTaskRefreshHandled(taskId);
-      })
-      .catch((error) => {
-        console.error('刷新角色列表失败:', error);
-        scheduleCompletedCharacterRefreshRetry();
-      })
-      .finally(() => {
-        completedCharacterRefreshLockRef.current.release(taskId);
-      });
-  }, [
-    completedCharacterRefreshRetryTick,
-    completedCharacterRefreshTaskSignature,
-    currentProject?.id,
-    currentTaskIdRef,
-    isGenerating,
-    refreshCharacters,
-    scheduleCompletedCharacterRefreshRetry,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      if (completedCharacterRefreshRetryTimerRef.current) {
-        clearTimeout(completedCharacterRefreshRetryTimerRef.current);
-        completedCharacterRefreshRetryTimerRef.current = null;
-      }
-    };
-  }, []);
-
-
+  useCompletedTaskRefresh({
+    enabled: Boolean(currentProject?.id && !currentTaskIdRef.current && !isGenerating),
+    marker: characterTaskRefreshRegistration.marker,
+    signature: completedCharacterRefreshTaskSignature,
+    retryDelayMs: CHARACTER_TASK_REFRESH_RETRY_DELAY_MS,
+    refresh: () => currentProject?.id
+      ? refreshCharacters(
+          currentProject.id,
+          { silent: true, throwOnError: true },
+        )
+      : Promise.resolve(),
+    onError: (error) => console.error('刷新角色列表失败:', error),
+  });
 
   const handleGenerateBackground = async (values: { name?: string; role_type: string; background?: string }) => {
     if (isGenerating || activeTrackedGenerationTask) {
@@ -965,15 +884,13 @@ export default function Characters() {
               message.error(result.message || '导入失败');
             }
           } catch (error: unknown) {
-            const apiError = error as ApiError;
-            message.error(apiError.response?.data?.detail || '导入失败');
+            message.error(getApiErrorMessage(error, '导入失败'));
             console.error('导入错误:', error);
           }
         },
       });
     } catch (error: unknown) {
-      const apiError = error as ApiError;
-      message.error(apiError.response?.data?.detail || '文件验证失败');
+      message.error(getApiErrorMessage(error, '文件验证失败'));
       console.error('验证错误:', error);
     }
   };

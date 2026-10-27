@@ -6,7 +6,6 @@ from tests.test_support.chapter_candidate_executor_test_support import (
 )
 
 
-pytestmark = pytest.mark.asyncio
 
 
 class StubAIService:

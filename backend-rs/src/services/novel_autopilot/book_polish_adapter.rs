@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use crate::{
     services::{
         book_polish_generation_service::{
-            generate_book_polish_candidate_with_guidance, BookPolishGenerationError,
+            generate_book_polish_candidate, BookPolishGenerationError, BookPolishGenerationRequest,
         },
         chapter_generation_execution_contract_service::prepare_role_aware_generation_execution_config,
         cooperative_cancellation_service::CooperativeCancellationToken,
@@ -50,7 +50,7 @@ impl BookPolishAdapterError {
 pub(crate) enum BookPolishAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: crate::models::novel_autopilot_run::Model,
+        run: Box<crate::models::novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -104,11 +104,8 @@ pub(crate) async fn execute_book_polish_step(
     let expected_chapter = ChapterBusinessSnapshot::load(db, &claimed.run.project_id, chapter_id)
         .await
         .map_err(BookPolishAdapterError::Repository)?;
-    if expected_chapter.chapter_number != i32::try_from(chapter_number).unwrap_or_default()
-        || expected_chapter
-            .content
-            .as_deref()
-            .is_none_or(|content| content.trim().is_empty())
+    if !expected_chapter.matches_chapter_reference(chapter_id, chapter_number)
+        || !expected_chapter.has_non_empty_content()
         || expected_chapter.content_digest().as_deref()
             != Some(expected_rewrite.source_content_digest.as_str())
         || claimed.step.chapter_id.as_deref() != Some(chapter_id)
@@ -151,17 +148,10 @@ pub(crate) async fn execute_book_polish_step(
     ensure_not_cancelled(cancellation_token)?;
 
     let original_content = expected_chapter.content.as_deref().unwrap_or_default();
-    let generated = match generate_book_polish_candidate_with_guidance(
-        original_content,
-        None,
-        "balanced",
-        true,
-        true,
-        execution_config.ai_config,
-        additional_guidance,
-        Some(cancellation_token),
-    )
-    .await
+    let request = BookPolishGenerationRequest::new(original_content, None, "balanced", true, true)
+        .with_additional_guidance(additional_guidance)
+        .with_cancellation_token(cancellation_token);
+    let generated = match generate_book_polish_candidate(request, execution_config.ai_config).await
     {
         Ok(candidate) => candidate,
         Err(BookPolishGenerationError::Cancelled) => return Err(BookPolishAdapterError::Cancelled),
@@ -255,7 +245,7 @@ pub(crate) async fn execute_book_polish_step(
             "quality_decision": committed.step.quality_decision,
             "result_digest": committed.step.result_digest,
         }),
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 
@@ -378,7 +368,7 @@ async fn finish_failure(
     } else {
         Ok(BookPolishAdapterOutcome::StepCompleted {
             result,
-            run: terminal.run,
+            run: Box::new(terminal.run),
         })
     }
 }

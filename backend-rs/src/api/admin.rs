@@ -308,10 +308,8 @@ async fn create_user_payload(
         return Err(api_error(StatusCode::CONFLICT, "用户名已存在"));
     }
 
-    let user_id = format!(
-        "admin_created_{}",
-        Uuid::new_v4().to_string().replace('-', "")[..16].to_string()
-    );
+    let compact_user_id = Uuid::new_v4().to_string().replace('-', "");
+    let user_id = format!("admin_created_{}", &compact_user_id[..16]);
     let now = Utc::now();
 
     let user_model = user::ActiveModel {

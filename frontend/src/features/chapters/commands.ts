@@ -1,6 +1,6 @@
 import { useEntityCrudSync } from '../../store/entityCrudSyncHooks';
 import type { Chapter, ChapterCreate, ChapterUpdate } from '../../types';
-import { chapterApi } from '../../services/modularApi';
+import { chapterApi } from '../../services/modules/chapters';
 import { useStore } from '../../store';
 import { loadProjectChapters } from './queries';
 

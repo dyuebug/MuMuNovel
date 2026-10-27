@@ -24,7 +24,7 @@ use crate::services::chapter_generation_runtime_service::{
     execute_single_generation_candidate_runtime_tracked_with_guidance,
     execute_single_generation_candidate_runtime_tracked_with_guidance_typed,
     execute_single_generation_candidate_runtime_with_guidance, ChapterCandidateRuntimeError,
-    GeneratedChapterResult,
+    GeneratedChapterResult, SingleGenerationCandidateRuntimeRequest,
 };
 use crate::services::generation_contract_service::{
     apply_generation_intent_overrides, build_generation_contract_snapshot, fill_missing_continuity,
@@ -48,6 +48,16 @@ pub(crate) enum LoadGenerationContextError {
     Chapter(LoadAccessibleChapterForGenerationError),
     ProjectNotFound,
     Internal(String),
+}
+
+pub(crate) struct ChapterGenerationRuntimeRequest<'a> {
+    pub(crate) ai_config: AIConfig,
+    pub(crate) target_word_count: i32,
+    pub(crate) provider_payload: PromptContextProviderPayload,
+    pub(crate) overrides: &'a ChapterGenerationPromptOverrides,
+    pub(crate) additional_guidance: Option<&'a str>,
+    pub(crate) gateway_config: ChapterCandidateRouteGatewayConfig,
+    pub(crate) role_policy_context: Option<PreparedRoleModelPolicyContext>,
 }
 
 impl LoadGenerationContextError {
@@ -116,41 +126,16 @@ impl ChapterGenerationRuntimeContext {
         )
     }
 
-    pub(crate) async fn generate_and_persist_with_candidate_route_gateway(
-        self,
-        db: &DatabaseConnection,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
-    ) -> Result<GeneratedChapterResult, String> {
-        self.generate_and_persist_with_optional_contract(
-            db,
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            gateway_config,
-            None,
-            None,
-        )
-        .await
-    }
-
     pub(crate) async fn generate_and_persist_single_with_candidate_route_gateway(
         self,
         db: &DatabaseConnection,
         task_id: Option<&str>,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
+        request: ChapterGenerationRuntimeRequest<'_>,
     ) -> Result<GeneratedChapterResult, String> {
-        let snapshot =
-            self.build_single_generation_contract_snapshot(target_word_count, overrides)?;
+        let snapshot = self.build_single_generation_contract_snapshot(
+            request.target_word_count,
+            request.overrides,
+        )?;
         if let Some(task_id) = task_id {
             let mut runtime_state = Value::Null;
             merge_generation_contract_runtime_snapshot(&mut runtime_state, &snapshot)
@@ -164,17 +149,8 @@ impl ChapterGenerationRuntimeContext {
             .await?;
         }
 
-        self.generate_and_persist_with_optional_contract(
-            db,
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            gateway_config,
-            Some(snapshot),
-            role_policy_context,
-        )
-        .await
+        self.generate_and_persist_with_optional_contract(db, request, Some(snapshot))
+            .await
     }
 
     fn build_single_generation_contract_snapshot(
@@ -209,114 +185,34 @@ impl ChapterGenerationRuntimeContext {
         build_generation_contract_snapshot(story_packet, intent).map_err(|error| error.to_string())
     }
 
-    pub(crate) async fn generate_candidate_only(
-        &self,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
-    ) -> Result<GeneratedChapterResult, String> {
-        self.generate_candidate_only_with_guidance(
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            None,
-            gateway_config,
-            role_policy_context,
-        )
-        .await
-    }
-
     pub(crate) async fn generate_candidate_only_with_guidance(
         &self,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        additional_guidance: Option<&str>,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
+        request: ChapterGenerationRuntimeRequest<'_>,
     ) -> Result<GeneratedChapterResult, String> {
-        let generation_contract_snapshot =
-            self.build_single_generation_contract_snapshot(target_word_count, overrides)?;
+        let generation_contract_snapshot = self.build_single_generation_contract_snapshot(
+            request.target_word_count,
+            request.overrides,
+        )?;
         let (_, result, _, _) = self
-            .generate_candidate_with_optional_contract(
-                ai_config,
-                target_word_count,
-                provider_payload,
-                overrides,
-                additional_guidance,
-                gateway_config,
-                Some(generation_contract_snapshot),
-                role_policy_context,
-            )
-            .await?;
-        Ok(result)
-    }
-
-    pub(crate) async fn generate_candidate_only_with_contract(
-        &self,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
-        generation_contract_snapshot: GenerationContractSnapshotV1,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
-    ) -> Result<GeneratedChapterResult, String> {
-        self.generate_candidate_only_with_contract_and_guidance(
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            None,
-            gateway_config,
-            generation_contract_snapshot,
-            role_policy_context,
-        )
-        .await
-    }
-
-    pub(crate) async fn generate_candidate_only_with_contract_and_guidance(
-        &self,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        additional_guidance: Option<&str>,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
-        generation_contract_snapshot: GenerationContractSnapshotV1,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
-    ) -> Result<GeneratedChapterResult, String> {
-        let (_, result, _, _) = self
-            .generate_candidate_with_optional_contract(
-                ai_config,
-                target_word_count,
-                provider_payload,
-                overrides,
-                additional_guidance,
-                gateway_config,
-                Some(generation_contract_snapshot),
-                role_policy_context,
-            )
+            .generate_candidate_with_optional_contract(request, Some(generation_contract_snapshot))
             .await?;
         Ok(result)
     }
 
     pub(crate) async fn generate_candidate_only_with_contract_and_guidance_typed(
         &self,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        additional_guidance: Option<&str>,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
+        request: ChapterGenerationRuntimeRequest<'_>,
         generation_contract_snapshot: GenerationContractSnapshotV1,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
     ) -> Result<GeneratedChapterResult, ChapterCandidateRuntimeError> {
+        let ChapterGenerationRuntimeRequest {
+            ai_config,
+            target_word_count,
+            provider_payload,
+            overrides,
+            additional_guidance,
+            gateway_config,
+            role_policy_context,
+        } = request;
         let legacy_story_packet =
             story_packet_to_legacy_flat_value(&generation_contract_snapshot.story_packet);
         let execution_context =
@@ -328,17 +224,20 @@ impl ChapterGenerationRuntimeContext {
                 story_packet: legacy_story_packet,
                 generation_contract_snapshot: Some(generation_contract_snapshot),
             };
+        let candidate_request = SingleGenerationCandidateRuntimeRequest {
+            ai_config,
+            target_word_count,
+            provider_payload,
+            overrides,
+            additional_guidance,
+            gateway_config,
+        };
 
         if let Some(role_policy_context) = role_policy_context {
             let (_, result, execution) =
                 execute_single_generation_candidate_runtime_tracked_with_guidance_typed(
                     &execution_context,
-                    ai_config,
-                    target_word_count,
-                    provider_payload,
-                    overrides,
-                    additional_guidance,
-                    gateway_config,
+                    candidate_request,
                     role_policy_context.allow_model_fallback,
                 )
                 .await?;
@@ -356,12 +255,7 @@ impl ChapterGenerationRuntimeContext {
         } else {
             let (_, result) = execute_single_generation_candidate_runtime_with_guidance(
                 &execution_context,
-                ai_config,
-                target_word_count,
-                provider_payload,
-                overrides,
-                additional_guidance,
-                gateway_config,
+                candidate_request,
             )
             .await
             .map_err(ChapterCandidateRuntimeError::Other)?;
@@ -371,14 +265,8 @@ impl ChapterGenerationRuntimeContext {
 
     async fn generate_candidate_with_optional_contract(
         &self,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        additional_guidance: Option<&str>,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
+        request: ChapterGenerationRuntimeRequest<'_>,
         generation_contract_snapshot: Option<GenerationContractSnapshotV1>,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
     ) -> Result<
         (
             String,
@@ -388,6 +276,15 @@ impl ChapterGenerationRuntimeContext {
         ),
         String,
     > {
+        let ChapterGenerationRuntimeRequest {
+            ai_config,
+            target_word_count,
+            provider_payload,
+            overrides,
+            additional_guidance,
+            gateway_config,
+            role_policy_context,
+        } = request;
         let legacy_story_packet = generation_contract_snapshot
             .as_ref()
             .map(|snapshot| story_packet_to_legacy_flat_value(&snapshot.story_packet))
@@ -401,17 +298,20 @@ impl ChapterGenerationRuntimeContext {
                 story_packet: legacy_story_packet,
                 generation_contract_snapshot,
             };
+        let candidate_request = SingleGenerationCandidateRuntimeRequest {
+            ai_config,
+            target_word_count,
+            provider_payload,
+            overrides,
+            additional_guidance,
+            gateway_config,
+        };
         let (prompt, result, generation_execution_audit) =
             if let Some(role_policy_context) = role_policy_context {
                 let (prompt, result, execution) =
                     execute_single_generation_candidate_runtime_tracked_with_guidance(
                         &execution_context,
-                        ai_config,
-                        target_word_count,
-                        provider_payload,
-                        overrides,
-                        additional_guidance,
-                        gateway_config,
+                        candidate_request,
                         role_policy_context.allow_model_fallback,
                     )
                     .await?;
@@ -429,12 +329,7 @@ impl ChapterGenerationRuntimeContext {
             } else {
                 let (prompt, result) = execute_single_generation_candidate_runtime_with_guidance(
                     &execution_context,
-                    ai_config,
-                    target_word_count,
-                    provider_payload,
-                    overrides,
-                    additional_guidance,
-                    gateway_config,
+                    candidate_request,
                 )
                 .await?;
                 (prompt, result, None)
@@ -450,25 +345,11 @@ impl ChapterGenerationRuntimeContext {
     async fn generate_and_persist_with_optional_contract(
         self,
         db: &DatabaseConnection,
-        ai_config: AIConfig,
-        target_word_count: i32,
-        provider_payload: PromptContextProviderPayload,
-        overrides: &ChapterGenerationPromptOverrides,
-        gateway_config: ChapterCandidateRouteGatewayConfig,
+        request: ChapterGenerationRuntimeRequest<'_>,
         generation_contract_snapshot: Option<GenerationContractSnapshotV1>,
-        role_policy_context: Option<PreparedRoleModelPolicyContext>,
     ) -> Result<GeneratedChapterResult, String> {
         let (prompt, result, generation_contract_snapshot, generation_execution_audit) = self
-            .generate_candidate_with_optional_contract(
-                ai_config,
-                target_word_count,
-                provider_payload,
-                overrides,
-                None,
-                gateway_config,
-                generation_contract_snapshot,
-                role_policy_context,
-            )
+            .generate_candidate_with_optional_contract(request, generation_contract_snapshot)
             .await?;
         self.persist_generated_result(
             db,
@@ -567,18 +448,21 @@ async fn load_previous_story_runtime_snapshot(
         return Ok(None);
     };
 
-    let history = generation_history::Entity::find()
+    let histories = generation_history::Entity::find()
         .filter(generation_history::Column::ChapterId.eq(Some(previous_chapter.id.clone())))
         .order_by_desc(generation_history::Column::CreatedAt)
-        .one(db)
+        .order_by_desc(generation_history::Column::Id)
+        .all(db)
         .await
         .map_err(|error| LoadGenerationContextError::Internal(error.to_string()))?;
 
-    Ok(history
-        .as_ref()
-        .and_then(|item| item.generated_content.as_deref())
-        .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
-        .and_then(|payload| generated_history_runtime_snapshot_from_payload(&payload)))
+    Ok(histories.iter().find_map(|history| {
+        history
+            .generated_content
+            .as_deref()
+            .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
+            .and_then(|payload| generated_history_runtime_snapshot_from_payload(&payload))
+    }))
 }
 
 fn build_single_generation_story_packet_contract(
@@ -826,30 +710,6 @@ fn insert_string_array_override(
     }
 }
 
-pub(crate) async fn generate_and_persist_chapter_content_with_candidate_route_gateway(
-    db: &DatabaseConnection,
-    user_id: &str,
-    chapter_id: &str,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    ai_config: AIConfig,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-) -> Result<GeneratedChapterResult, String> {
-    load_generation_context(db, user_id, chapter_id)
-        .await
-        .map_err(LoadGenerationContextError::into_runtime_message)?
-        .generate_and_persist_with_candidate_route_gateway(
-            db,
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            gateway_config,
-        )
-        .await
-}
-
 fn build_batch_chapter_attempt_contract_snapshot(
     context: &ChapterGenerationRuntimeContext,
     batch_snapshot: &GenerationContractSnapshotV1,
@@ -897,13 +757,8 @@ pub(crate) async fn generate_and_persist_batch_chapter_content_with_candidate_ro
     db: &DatabaseConnection,
     user_id: &str,
     chapter_id: &str,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    ai_config: AIConfig,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
+    request: ChapterGenerationRuntimeRequest<'_>,
     batch_generation_contract_snapshot: Option<&GenerationContractSnapshotV1>,
-    role_policy_context: Option<PreparedRoleModelPolicyContext>,
 ) -> Result<GeneratedChapterResult, String> {
     let context = load_generation_context(db, user_id, chapter_id)
         .await
@@ -912,23 +767,14 @@ pub(crate) async fn generate_and_persist_batch_chapter_content_with_candidate_ro
         Some(snapshot) => build_batch_chapter_attempt_contract_snapshot(
             &context,
             snapshot,
-            target_word_count,
-            overrides,
+            request.target_word_count,
+            request.overrides,
         )?,
         None => None,
     };
 
     context
-        .generate_and_persist_with_optional_contract(
-            db,
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            gateway_config,
-            attempt_contract_snapshot,
-            role_policy_context,
-        )
+        .generate_and_persist_with_optional_contract(db, request, attempt_contract_snapshot)
         .await
 }
 
@@ -937,26 +783,12 @@ pub(crate) async fn generate_and_persist_single_chapter_content_with_candidate_r
     task_id: Option<&str>,
     user_id: &str,
     chapter_id: &str,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    ai_config: AIConfig,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-    role_policy_context: Option<PreparedRoleModelPolicyContext>,
+    request: ChapterGenerationRuntimeRequest<'_>,
 ) -> Result<GeneratedChapterResult, String> {
     load_generation_context(db, user_id, chapter_id)
         .await
         .map_err(LoadGenerationContextError::into_runtime_message)?
-        .generate_and_persist_single_with_candidate_route_gateway(
-            db,
-            task_id,
-            ai_config,
-            target_word_count,
-            provider_payload,
-            overrides,
-            gateway_config,
-            role_policy_context,
-        )
+        .generate_and_persist_single_with_candidate_route_gateway(db, task_id, request)
         .await
 }
 
@@ -1426,6 +1258,40 @@ mod tests {
         assert_eq!(
             legacy_packet["career_state_ledger"][0]["summary"],
             "stage 4; progress 60%"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_fallback_to_older_usable_runtime_snapshot_when_latest_history_is_sparse() {
+        let db = setup_runtime_context_db().await;
+        seed_runtime_context_project_and_chapters(&db).await;
+        seed_previous_runtime_snapshot(&db).await;
+        generation_history::Entity::insert(
+            generation_history::Model {
+                id: "history-prev-sparse".to_string(),
+                project_id: "project-1".to_string(),
+                chapter_id: Some("chapter-prev".to_string()),
+                prompt: Some("newer prompt".to_string()),
+                generated_content: Some(json!({"attempt_state": "applied"}).to_string()),
+                model: Some("test-model".to_string()),
+                tokens_used: None,
+                generation_time: None,
+                created_at: Some(dt(4)),
+            }
+            .into_active_model(),
+        )
+        .exec(&db)
+        .await
+        .expect("insert sparse generation history");
+
+        let context = load_generation_context(&db, "user-1", "chapter-current")
+            .await
+            .expect("load generation context");
+        let legacy_packet = story_packet_to_legacy_flat_value(&context.story_packet);
+
+        assert_eq!(
+            legacy_packet["character_state_ledger"][0]["label"],
+            "快照角色"
         );
     }
 

@@ -53,7 +53,7 @@ export function confirmChapterExportWorkflow({
     cancelText: 'Cancel',
     onOk: async () => {
       try {
-        const { projectApi } = await import('../services/modularApi');
+        const { projectApi } = await import('../services/modules/projects');
         projectApi.exportProject(currentProject.id);
         message.success('Export started.');
       } catch {
@@ -129,9 +129,10 @@ export async function openManualCreateChapterWorkflow({
   handleDeleteChapter: (chapterId: string) => Promise<void>;
   getStatusText: (status: Chapter['status']) => string;
 }): Promise<void> {
-  const [{ openManualCreateChapterDialog }, { chapterApi, projectApi }] = await Promise.all([
+  const [{ openManualCreateChapterDialog }, { chapterApi }, { projectApi }] = await Promise.all([
     import('../utils/chapterActionDialogs'),
-    import('../services/modularApi'),
+    import('../services/modules/chapters'),
+    import('../services/modules/projects'),
   ]);
 
   openManualCreateChapterDialog({

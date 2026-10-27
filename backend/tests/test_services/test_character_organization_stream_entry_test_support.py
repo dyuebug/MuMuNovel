@@ -3,7 +3,6 @@ import pytest
 from tests.test_support import character_organization_stream_entry_test_support as stream_entry
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def test_should_resolve_character_organization_template_from_module_level_owner_surface(

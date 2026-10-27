@@ -2,16 +2,16 @@ use std::fmt;
 
 use chrono::Utc;
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DbErr, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
     models::{
-        career, character, novel_autopilot_run, novel_autopilot_step_run, organization,
-        organization_member, project, relationship,
+        career, character, novel_autopilot_human_decision, novel_autopilot_run,
+        novel_autopilot_step_run, organization, organization_member, project, relationship,
     },
     services::project_service::{ProjectAccessQueryError, ProjectService},
 };
@@ -38,9 +38,9 @@ pub(crate) use super::{
 };
 
 use super::types::{
-    NovelAutopilotPhase, NovelAutopilotPrivateSnapshot, NovelAutopilotRunConfig,
-    NovelAutopilotRunStatus, NovelAutopilotStepStatus, NovelAutopilotStepType,
-    NOVEL_AUTOPILOT_SCHEMA_VERSION,
+    NovelAutopilotHumanDecision, NovelAutopilotPhase, NovelAutopilotPrivateSnapshot,
+    NovelAutopilotRunConfig, NovelAutopilotRunStatus, NovelAutopilotStepStatus,
+    NovelAutopilotStepType, NOVEL_AUTOPILOT_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,38 @@ impl NovelAutopilotRepositoryError {
             Self::Database(_) => "database_error",
         }
     }
+}
+
+/// Inserts the shared business graph in foreign-key order inside the caller's transaction.
+pub(crate) async fn insert_character_organization_graph<C>(
+    db: &C,
+    characters: Vec<character::ActiveModel>,
+    organizations: Vec<organization::ActiveModel>,
+    members: Vec<organization_member::ActiveModel>,
+    relationships: Vec<relationship::ActiveModel>,
+) -> Result<(), DbErr>
+where
+    C: ConnectionTrait,
+{
+    if !characters.is_empty() {
+        character::Entity::insert_many(characters).exec(db).await?;
+    }
+    if !organizations.is_empty() {
+        organization::Entity::insert_many(organizations)
+            .exec(db)
+            .await?;
+    }
+    if !members.is_empty() {
+        organization_member::Entity::insert_many(members)
+            .exec(db)
+            .await?;
+    }
+    if !relationships.is_empty() {
+        relationship::Entity::insert_many(relationships)
+            .exec(db)
+            .await?;
+    }
+    Ok(())
 }
 
 impl fmt::Display for NovelAutopilotRepositoryError {
@@ -104,6 +136,21 @@ pub(crate) struct CreateOrGetActiveRunResult {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct NovelAutopilotHumanDecisionGuidance {
+    pub content: String,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ApplyNovelAutopilotHumanDecision {
+    pub run_id: String,
+    pub user_id: String,
+    pub expected_version: i64,
+    pub decision: NovelAutopilotHumanDecision,
+    pub guidance: Option<NovelAutopilotHumanDecisionGuidance>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct CreateNovelAutopilotStepAttempt {
     pub run_id: String,
     pub user_id: String,
@@ -122,11 +169,39 @@ pub(crate) struct ClaimedNovelAutopilotStep {
     pub step: novel_autopilot_step_run::Model,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NovelAutopilotStepExecutionFence<'a> {
+    pub(crate) step_id: &'a str,
+    pub(crate) user_id: &'a str,
+    pub(crate) expected_run_version: i64,
+    pub(crate) expected_run_epoch: i64,
+    pub(crate) expected_step_key: &'a str,
+    pub(crate) expected_background_task_id: Option<&'a str>,
+}
+
+impl ClaimedNovelAutopilotStep {
+    pub(crate) fn execution_fence<'a>(
+        &'a self,
+        user_id: &'a str,
+        expected_step_key: &'a str,
+        expected_background_task_id: Option<&'a str>,
+    ) -> NovelAutopilotStepExecutionFence<'a> {
+        NovelAutopilotStepExecutionFence {
+            step_id: &self.step.id,
+            user_id,
+            expected_run_version: self.run.version,
+            expected_run_epoch: self.run.epoch,
+            expected_step_key,
+            expected_background_task_id,
+        }
+    }
+}
+
 /// Creates the next attempt and claims it in a single transaction.
 ///
 /// A durable coordinator must use this instead of `create_step_attempt` followed by
-/// `claim_step`: the latter is intentionally still available for reconciliation and
-/// tests, but has a scheduling gap between the two operations.
+/// `claim_step`: that legacy split flow is test-only because it has a scheduling gap
+/// between the two operations.
 #[derive(Debug, Clone)]
 pub(crate) struct PrepareAndClaimNovelAutopilotStep {
     pub attempt: CreateNovelAutopilotStepAttempt,
@@ -530,6 +605,45 @@ impl NovelAutopilotRepository {
         Ok(run)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn load_running_step_for_commit(
+        db: &DatabaseConnection,
+        step_id: &str,
+        user_id: &str,
+        expected_run_version: i64,
+        expected_run_epoch: i64,
+        expected_step_key: &str,
+        expected_background_task_id: Option<&str>,
+        expected_step_type: NovelAutopilotStepType,
+    ) -> Result<
+        (novel_autopilot_run::Model, novel_autopilot_step_run::Model),
+        NovelAutopilotRepositoryError,
+    > {
+        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
+            .one(db)
+            .await
+            .map_err(database_error)?
+            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
+        let run = Self::find_owned(db, &step.run_id, user_id).await?;
+        if run.version != expected_run_version {
+            return Err(NovelAutopilotRepositoryError::StaleVersion);
+        }
+        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
+            return Err(NovelAutopilotRepositoryError::StaleEpoch);
+        }
+        if run.status != NovelAutopilotRunStatus::Running.as_str()
+            || step.status != NovelAutopilotStepStatus::Running.as_str()
+            || run.current_step.as_deref() != Some(expected_step_key)
+            || step.step_key != expected_step_key
+            || step.step_type != expected_step_type.as_str()
+            || run.active_background_task_id.as_deref() != expected_background_task_id
+            || step.background_task_id.as_deref() != expected_background_task_id
+        {
+            return Err(NovelAutopilotRepositoryError::InvalidTransition);
+        }
+        Ok((run, step))
+    }
+
     pub(crate) async fn list_owned(
         db: &DatabaseConnection,
         project_id: &str,
@@ -555,6 +669,22 @@ impl NovelAutopilotRepository {
             .filter(novel_autopilot_step_run::Column::RunId.eq(run_id))
             .order_by_asc(novel_autopilot_step_run::Column::CreatedAt)
             .order_by_asc(novel_autopilot_step_run::Column::Attempt)
+            .order_by_asc(novel_autopilot_step_run::Column::Id)
+            .all(db)
+            .await
+            .map_err(database_error)
+    }
+
+    pub(crate) async fn list_human_decisions_owned(
+        db: &DatabaseConnection,
+        run_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<novel_autopilot_human_decision::Model>, NovelAutopilotRepositoryError> {
+        Self::find_owned(db, run_id, user_id).await?;
+        novel_autopilot_human_decision::Entity::find()
+            .filter(novel_autopilot_human_decision::Column::RunId.eq(run_id))
+            .order_by_asc(novel_autopilot_human_decision::Column::CreatedAt)
+            .order_by_asc(novel_autopilot_human_decision::Column::Id)
             .all(db)
             .await
             .map_err(database_error)
@@ -832,6 +962,217 @@ impl NovelAutopilotRepository {
         }
         txn.commit().await.map_err(database_error)?;
         Self::find_owned(db, run_id, user_id).await
+    }
+
+    pub(crate) async fn apply_human_decision_owned(
+        db: &DatabaseConnection,
+        input: ApplyNovelAutopilotHumanDecision,
+    ) -> Result<novel_autopilot_run::Model, NovelAutopilotRepositoryError> {
+        let current = Self::find_owned(db, &input.run_id, &input.user_id).await?;
+        if current.version != input.expected_version {
+            return Err(NovelAutopilotRepositoryError::StaleVersion);
+        }
+        if current.status != NovelAutopilotRunStatus::WaitingHuman.as_str() {
+            return Err(NovelAutopilotRepositoryError::InvalidTransition);
+        }
+
+        let target = match input.decision {
+            NovelAutopilotHumanDecision::Stop => NovelAutopilotRunStatus::Cancelled,
+            NovelAutopilotHumanDecision::Accept
+            | NovelAutopilotHumanDecision::Retry
+            | NovelAutopilotHumanDecision::Repair => NovelAutopilotRunStatus::Queued,
+        };
+        let guidance_update = match input.guidance.as_ref() {
+            Some(guidance)
+                if !guidance.content.is_empty()
+                    && !guidance.digest.is_empty()
+                    && guidance.digest.len() <= 128 =>
+            {
+                let mut private_snapshot = NovelAutopilotPrivateSnapshot::decode(
+                    &current.config_snapshot,
+                )
+                .map_err(|_| NovelAutopilotRepositoryError::InvalidConfig {
+                    field: "config_snapshot",
+                    code: "invalid_private_snapshot",
+                })?;
+                private_snapshot.guidance = Some(guidance.content.clone());
+                Some((
+                    serde_json::to_value(private_snapshot).map_err(database_error)?,
+                    guidance.digest.clone(),
+                ))
+            }
+            Some(_) => return Err(NovelAutopilotRepositoryError::InvalidTransition),
+            None => None,
+        };
+
+        let now = Utc::now().naive_utc();
+        let txn = db.begin().await.map_err(database_error)?;
+        let source_step_id = novel_autopilot_step_run::Entity::find()
+            .filter(novel_autopilot_step_run::Column::RunId.eq(&input.run_id))
+            .order_by_desc(novel_autopilot_step_run::Column::CreatedAt)
+            .order_by_desc(novel_autopilot_step_run::Column::Attempt)
+            .order_by_desc(novel_autopilot_step_run::Column::Id)
+            .one(&txn)
+            .await
+            .map_err(database_error)?
+            .map(|step| step.id);
+
+        let mut transition_version = current.version;
+        let mut transition_epoch = current.epoch;
+        if let Some((config_snapshot, guidance_digest)) = guidance_update.as_ref() {
+            let guidance_result = novel_autopilot_run::Entity::update_many()
+                .col_expr(
+                    novel_autopilot_run::Column::ConfigSnapshot,
+                    Expr::value(config_snapshot.clone()),
+                )
+                .col_expr(
+                    novel_autopilot_run::Column::GuidanceDigest,
+                    Expr::value(Some(guidance_digest.clone())),
+                )
+                .col_expr(
+                    novel_autopilot_run::Column::NextAttemptAt,
+                    Expr::value(None::<chrono::NaiveDateTime>),
+                )
+                .col_expr(
+                    novel_autopilot_run::Column::Epoch,
+                    Expr::col(novel_autopilot_run::Column::Epoch).add(1),
+                )
+                .col_expr(
+                    novel_autopilot_run::Column::Version,
+                    Expr::col(novel_autopilot_run::Column::Version).add(1),
+                )
+                .col_expr(novel_autopilot_run::Column::UpdatedAt, Expr::value(now))
+                .filter(novel_autopilot_run::Column::Id.eq(&input.run_id))
+                .filter(novel_autopilot_run::Column::UserId.eq(&input.user_id))
+                .filter(novel_autopilot_run::Column::Version.eq(transition_version))
+                .filter(
+                    novel_autopilot_run::Column::Status
+                        .eq(NovelAutopilotRunStatus::WaitingHuman.as_str()),
+                )
+                .exec(&txn)
+                .await
+                .map_err(database_error)?;
+            if guidance_result.rows_affected != 1 {
+                return Err(NovelAutopilotRepositoryError::StaleVersion);
+            }
+            transition_version += 1;
+            transition_epoch += 1;
+        }
+
+        if target == NovelAutopilotRunStatus::Cancelled {
+            if let Some(current_step) = current.current_step.as_deref() {
+                let interrupted = novel_autopilot_step_run::Entity::update_many()
+                    .col_expr(
+                        novel_autopilot_step_run::Column::Status,
+                        Expr::value(NovelAutopilotStepStatus::Cancelled.as_str()),
+                    )
+                    .col_expr(
+                        novel_autopilot_step_run::Column::ErrorCode,
+                        Expr::value(Some("run_cancelled".to_string())),
+                    )
+                    .col_expr(
+                        novel_autopilot_step_run::Column::CompletedAt,
+                        Expr::value(Some(now)),
+                    )
+                    .col_expr(
+                        novel_autopilot_step_run::Column::UpdatedAt,
+                        Expr::value(now),
+                    )
+                    .filter(novel_autopilot_step_run::Column::RunId.eq(&input.run_id))
+                    .filter(novel_autopilot_step_run::Column::StepKey.eq(current_step))
+                    .filter(novel_autopilot_step_run::Column::RunEpoch.eq(transition_epoch))
+                    .filter(
+                        novel_autopilot_step_run::Column::Status
+                            .eq(NovelAutopilotStepStatus::Running.as_str()),
+                    )
+                    .exec(&txn)
+                    .await
+                    .map_err(database_error)?;
+                if interrupted.rows_affected != 1 {
+                    return Err(NovelAutopilotRepositoryError::StaleVersion);
+                }
+            }
+        }
+
+        let mut transition = novel_autopilot_run::Entity::update_many()
+            .col_expr(
+                novel_autopilot_run::Column::Status,
+                Expr::value(target.as_str()),
+            )
+            .col_expr(novel_autopilot_run::Column::UpdatedAt, Expr::value(now))
+            .col_expr(
+                novel_autopilot_run::Column::NextAttemptAt,
+                Expr::value(None::<chrono::NaiveDateTime>),
+            )
+            .col_expr(
+                novel_autopilot_run::Column::Epoch,
+                Expr::col(novel_autopilot_run::Column::Epoch).add(1),
+            )
+            .col_expr(
+                novel_autopilot_run::Column::Version,
+                Expr::col(novel_autopilot_run::Column::Version).add(1),
+            )
+            .col_expr(
+                novel_autopilot_run::Column::ActiveBackgroundTaskId,
+                Expr::value(None::<String>),
+            )
+            .filter(novel_autopilot_run::Column::Id.eq(&input.run_id))
+            .filter(novel_autopilot_run::Column::UserId.eq(&input.user_id))
+            .filter(novel_autopilot_run::Column::Version.eq(transition_version))
+            .filter(
+                novel_autopilot_run::Column::Status
+                    .eq(NovelAutopilotRunStatus::WaitingHuman.as_str()),
+            );
+        if target.is_terminal() {
+            transition = transition
+                .col_expr(
+                    novel_autopilot_run::Column::ActiveScopeKey,
+                    Expr::value(None::<String>),
+                )
+                .col_expr(
+                    novel_autopilot_run::Column::CurrentStep,
+                    Expr::value(None::<String>),
+                )
+                .col_expr(
+                    novel_autopilot_run::Column::CompletedAt,
+                    Expr::value(Some(now)),
+                );
+        }
+        let transition_result = transition.exec(&txn).await.map_err(database_error)?;
+        if transition_result.rows_affected != 1 {
+            return Err(NovelAutopilotRepositoryError::StaleVersion);
+        }
+
+        let version_after = transition_version + 1;
+        let epoch_after = transition_epoch + 1;
+        let updated_run = novel_autopilot_run::Entity::find_by_id(&input.run_id)
+            .filter(novel_autopilot_run::Column::UserId.eq(&input.user_id))
+            .filter(novel_autopilot_run::Column::Status.eq(target.as_str()))
+            .filter(novel_autopilot_run::Column::Version.eq(version_after))
+            .filter(novel_autopilot_run::Column::Epoch.eq(epoch_after))
+            .one(&txn)
+            .await
+            .map_err(database_error)?
+            .ok_or(NovelAutopilotRepositoryError::StaleVersion)?;
+        novel_autopilot_human_decision::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            run_id: Set(input.run_id.clone()),
+            actor_user_id: Set(input.user_id.clone()),
+            source_step_id: Set(source_step_id),
+            decision: Set(input.decision.as_str().to_string()),
+            guidance_digest: Set(guidance_update.map(|(_, digest)| digest)),
+            run_version_before: Set(current.version),
+            run_version_after: Set(version_after),
+            run_epoch_before: Set(current.epoch),
+            run_epoch_after: Set(epoch_after),
+            created_at: Set(now),
+        }
+        .insert(&txn)
+        .await
+        .map_err(database_error)?;
+
+        txn.commit().await.map_err(database_error)?;
+        Ok(updated_run)
     }
 
     pub(crate) async fn set_active_background_task_owned(
@@ -1356,6 +1697,7 @@ impl NovelAutopilotRepository {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn create_step_attempt(
         db: &DatabaseConnection,
         input: CreateNovelAutopilotStepAttempt,
@@ -1427,6 +1769,7 @@ impl NovelAutopilotRepository {
         .map_err(database_error)
     }
 
+    #[cfg(test)]
     pub(crate) async fn claim_step(
         db: &DatabaseConnection,
         step_id: &str,
@@ -1567,27 +1910,17 @@ impl NovelAutopilotRepository {
             });
         }
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = Self::find_owned(db, &step.run_id, user_id).await?;
-        if run.version != expected_run_version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
+        let (run, _step) = Self::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::Foundation,
+        )
+        .await?;
 
         let now = Utc::now().naive_utc();
         let txn = db.begin().await.map_err(database_error)?;
@@ -1707,15 +2040,18 @@ impl NovelAutopilotRepository {
 
     pub(crate) async fn commit_world_building_step(
         db: &DatabaseConnection,
-        step_id: &str,
-        user_id: &str,
-        expected_run_version: i64,
-        expected_run_epoch: i64,
-        expected_step_key: &str,
-        expected_background_task_id: Option<&str>,
+        fence: NovelAutopilotStepExecutionFence<'_>,
         expected_world: &NovelAutopilotWorldSnapshot,
         world: NovelAutopilotWorldCommit,
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
+        let NovelAutopilotStepExecutionFence {
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+        } = fence;
         if [
             world.time_period.as_str(),
             world.location.as_str(),
@@ -1731,27 +2067,17 @@ impl NovelAutopilotRepository {
             });
         }
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = Self::find_owned(db, &step.run_id, user_id).await?;
-        if run.version != expected_run_version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
+        let (run, _step) = Self::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::WorldBuilding,
+        )
+        .await?;
 
         let now = Utc::now().naive_utc();
         let txn = db.begin().await.map_err(database_error)?;
@@ -1897,27 +2223,17 @@ impl NovelAutopilotRepository {
             });
         }
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = Self::find_owned(db, &step.run_id, user_id).await?;
-        if run.version != expected_run_version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
+        let (run, _step) = Self::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::CareerDesign,
+        )
+        .await?;
 
         let now = Utc::now().naive_utc();
         let txn = db.begin().await.map_err(database_error)?;
@@ -2050,15 +2366,18 @@ impl NovelAutopilotRepository {
 
     pub(crate) async fn complete_step(
         db: &DatabaseConnection,
-        step_id: &str,
-        user_id: &str,
-        expected_run_version: i64,
-        expected_run_epoch: i64,
-        expected_step_key: &str,
-        expected_background_task_id: Option<&str>,
+        fence: NovelAutopilotStepExecutionFence<'_>,
         terminal_status: NovelAutopilotStepStatus,
         patch: NovelAutopilotStepTerminalPatch,
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
+        let NovelAutopilotStepExecutionFence {
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+        } = fence;
         if !terminal_status.is_terminal() {
             return Err(NovelAutopilotRepositoryError::InvalidTransition);
         }
@@ -2186,27 +2505,17 @@ impl NovelAutopilotRepository {
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
         validate_organization_commit(&organization_commit)?;
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = Self::find_owned(db, &step.run_id, user_id).await?;
-        if run.version != expected_run_version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
+        let (run, _step) = Self::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::OrganizationDesign,
+        )
+        .await?;
 
         let now = Utc::now().naive_utc();
         let txn = db.begin().await.map_err(database_error)?;
@@ -2280,7 +2589,7 @@ impl NovelAutopilotRepository {
             }
         }
 
-        character::ActiveModel {
+        let organization_character = character::ActiveModel {
             id: Set(new_organization_character_id.clone()),
             project_id: Set(run.project_id.clone()),
             name: Set(organization_commit.name.clone()),
@@ -2306,87 +2615,76 @@ impl NovelAutopilotRepository {
             traits: Set(Some(organization_commit.traits.clone())),
             created_at: Set(now),
             updated_at: Set(Some(now)),
-        }
-        .insert(&txn)
-        .await
-        .map_err(database_error)?;
-        organization::ActiveModel {
-            id: Set(new_organization_id.clone()),
-            character_id: Set(new_organization_character_id.clone()),
-            project_id: Set(run.project_id.clone()),
-            parent_org_id: Set(None),
-            level: Set(0),
-            power_level: Set(organization_commit.power_level),
-            member_count: Set(
-                i32::try_from(organization_commit.members.len()).map_err(|_| {
-                    NovelAutopilotRepositoryError::InvalidConfig {
+        };
+        let organization =
+            organization::ActiveModel {
+                id: Set(new_organization_id.clone()),
+                character_id: Set(new_organization_character_id.clone()),
+                project_id: Set(run.project_id.clone()),
+                parent_org_id: Set(None),
+                level: Set(0),
+                power_level: Set(organization_commit.power_level),
+                member_count: Set(i32::try_from(organization_commit.members.len()).map_err(
+                    |_| NovelAutopilotRepositoryError::InvalidConfig {
                         field: "organization_members",
                         code: "too_many",
-                    }
-                })?,
-            ),
-            location: Set(organization_commit.location.clone()),
-            motto: Set(organization_commit.motto.clone()),
-            color: Set(organization_commit.color.clone()),
-            created_at: Set(now),
-            updated_at: Set(Some(now)),
-        }
-        .insert(&txn)
+                    },
+                )?),
+                location: Set(organization_commit.location.clone()),
+                motto: Set(organization_commit.motto.clone()),
+                color: Set(organization_commit.color.clone()),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            };
+        let members = organization_commit
+            .members
+            .iter()
+            .map(|member| organization_member::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                organization_id: Set(new_organization_id.clone()),
+                character_id: Set(member.character_id.clone()),
+                position: Set(member.position.clone()),
+                rank: Set(member.rank),
+                status: Set(member.status.clone()),
+                joined_at: Set(member.joined_at.clone()),
+                left_at: Set(None),
+                loyalty: Set(member.loyalty),
+                contribution: Set(0),
+                source: Set("novel_autopilot".to_string()),
+                notes: Set(None),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            })
+            .collect::<Vec<_>>();
+        let relationships = organization_commit
+            .relationships
+            .iter()
+            .map(|relationship| relationship::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                project_id: Set(run.project_id.clone()),
+                character_from_id: Set(new_organization_character_id.clone()),
+                character_to_id: Set(relationship.target_organization_character_id.clone()),
+                relationship_type_id: Set(None),
+                relationship_name: Set(relationship.relationship_name.clone()),
+                intimacy_level: Set(0),
+                status: Set("active".to_string()),
+                description: Set(relationship.description.clone()),
+                started_at: Set(None),
+                ended_at: Set(None),
+                source: Set("novel_autopilot".to_string()),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            })
+            .collect::<Vec<_>>();
+        insert_character_organization_graph(
+            &txn,
+            vec![organization_character],
+            vec![organization],
+            members,
+            relationships,
+        )
         .await
         .map_err(database_error)?;
-
-        if !organization_commit.members.is_empty() {
-            let members = organization_commit
-                .members
-                .iter()
-                .map(|member| organization_member::ActiveModel {
-                    id: Set(Uuid::new_v4().to_string()),
-                    organization_id: Set(new_organization_id.clone()),
-                    character_id: Set(member.character_id.clone()),
-                    position: Set(member.position.clone()),
-                    rank: Set(member.rank),
-                    status: Set(member.status.clone()),
-                    joined_at: Set(member.joined_at.clone()),
-                    left_at: Set(None),
-                    loyalty: Set(member.loyalty),
-                    contribution: Set(0),
-                    source: Set("novel_autopilot".to_string()),
-                    notes: Set(None),
-                    created_at: Set(now),
-                    updated_at: Set(Some(now)),
-                })
-                .collect::<Vec<_>>();
-            organization_member::Entity::insert_many(members)
-                .exec(&txn)
-                .await
-                .map_err(database_error)?;
-        }
-        if !organization_commit.relationships.is_empty() {
-            let relationships = organization_commit
-                .relationships
-                .iter()
-                .map(|relationship| relationship::ActiveModel {
-                    id: Set(Uuid::new_v4().to_string()),
-                    project_id: Set(run.project_id.clone()),
-                    character_from_id: Set(new_organization_character_id.clone()),
-                    character_to_id: Set(relationship.target_organization_character_id.clone()),
-                    relationship_type_id: Set(None),
-                    relationship_name: Set(relationship.relationship_name.clone()),
-                    intimacy_level: Set(0),
-                    status: Set("active".to_string()),
-                    description: Set(relationship.description.clone()),
-                    started_at: Set(None),
-                    ended_at: Set(None),
-                    source: Set("novel_autopilot".to_string()),
-                    created_at: Set(now),
-                    updated_at: Set(Some(now)),
-                })
-                .collect::<Vec<_>>();
-            relationship::Entity::insert_many(relationships)
-                .exec(&txn)
-                .await
-                .map_err(database_error)?;
-        }
 
         let run_update = novel_autopilot_run::Entity::update_many()
             .col_expr(

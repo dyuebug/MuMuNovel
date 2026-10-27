@@ -168,7 +168,7 @@ mod crud_workflow {
     use serde_json::{json, Value};
 
     use crate::models::{chapter, outline};
-    use crate::services::chapter_service::ChapterService;
+    use crate::services::chapter_service::{ChapterCreateAttributes, ChapterService};
 
     #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
     pub(crate) struct CreateChapterRouteRequest {
@@ -197,78 +197,46 @@ mod crud_workflow {
     }
 
     impl CreateChapterRequest {
-        pub(crate) fn new(
-            project_id: &str,
-            title: &str,
-            chapter_number: i32,
-            content: Option<&str>,
-            summary: Option<&str>,
-            status: Option<&str>,
-            outline_id: Option<&str>,
-            sub_index: Option<i32>,
-            expansion_plan: Option<&str>,
-        ) -> Self {
-            Self {
-                project_id: project_id.to_owned(),
-                title: title.to_owned(),
-                chapter_number,
-                content: content.map(str::to_owned),
-                summary: summary.map(str::to_owned),
-                status: status.map(str::to_owned),
-                outline_id: outline_id.map(str::to_owned),
-                sub_index,
-                expansion_plan: expansion_plan.map(str::to_owned),
-            }
-        }
-
         fn from_route_request(route_request: CreateChapterRouteRequest) -> Self {
-            Self::new(
-                &route_request.project_id,
-                &route_request.title,
-                route_request.chapter_number,
-                route_request.content.as_deref(),
-                route_request.summary.as_deref(),
-                route_request.status.as_deref(),
-                route_request.outline_id.as_deref(),
-                route_request.sub_index,
-                route_request.expansion_plan.as_deref(),
-            )
+            let CreateChapterRouteRequest {
+                project_id,
+                title,
+                chapter_number,
+                content,
+                summary,
+                status,
+                outline_id,
+                sub_index,
+                expansion_plan,
+            } = route_request;
+            Self {
+                project_id,
+                title,
+                chapter_number,
+                content,
+                summary,
+                status,
+                outline_id,
+                sub_index,
+                expansion_plan,
+            }
         }
 
         pub(crate) fn project_id(&self) -> &str {
             &self.project_id
         }
 
-        pub(crate) fn title(&self) -> &str {
-            &self.title
-        }
-
-        pub(crate) fn chapter_number(&self) -> i32 {
-            self.chapter_number
-        }
-
-        pub(crate) fn content(&self) -> Option<&str> {
-            self.content.as_deref()
-        }
-
-        pub(crate) fn summary(&self) -> Option<&str> {
-            self.summary.as_deref()
-        }
-
-        pub(crate) fn status(&self) -> Option<&str> {
-            self.status.as_deref()
-        }
-
-        pub(crate) fn outline_id(&self) -> Option<&str> {
-            self.outline_id.as_deref()
-        }
-
-        pub(crate) fn sub_index(&self) -> Option<i32> {
-            self.sub_index
-        }
-
-        pub(crate) fn expansion_plan(&self) -> Option<&str> {
-            self.expansion_plan.as_deref()
+        pub(crate) fn attributes(&self) -> ChapterCreateAttributes<'_> {
+            ChapterCreateAttributes {
+                title: &self.title,
+                chapter_number: self.chapter_number,
+                content: self.content.as_deref(),
+                summary: self.summary.as_deref(),
+                status: self.status.as_deref(),
+                outline_id: self.outline_id.as_deref(),
+                sub_index: self.sub_index,
+                expansion_plan: self.expansion_plan.as_deref(),
+            }
         }
     }
 
@@ -548,20 +516,7 @@ mod crud_workflow {
         user_id: &str,
         request: &CreateChapterRequest,
     ) -> Result<Value, CreateChapterPayloadError> {
-        match ChapterService::create(
-            db,
-            request.project_id(),
-            user_id,
-            request.title(),
-            request.chapter_number(),
-            request.content(),
-            request.summary(),
-            request.status(),
-            request.outline_id(),
-            request.sub_index(),
-            request.expansion_plan(),
-        )
-        .await
+        match ChapterService::create(db, request.project_id(), user_id, request.attributes()).await
         {
             Ok(Some(chapter)) => Ok(compatible_chapter_payload(chapter)),
             Ok(None) => Err(CrudPayloadError::NotFound(
@@ -698,6 +653,7 @@ mod crud_workflow {
         use serde_json::json;
 
         use crate::models::{chapter, outline};
+        use crate::services::chapter_service::ChapterCreateAttributes;
 
         use super::{
             build_create_chapter_request_from_route_payload,
@@ -706,10 +662,10 @@ mod crud_workflow {
             build_update_expansion_plan_request_from_route_payload,
             compatible_chapter_list_payload, compatible_chapter_payload,
             project_path_chapter_list_payload, project_path_chapter_list_payload_with_outlines,
-            ChapterCrudNotFound, ChapterCrudPayloadError, CreateChapterRequest,
-            CreateChapterRouteRequest, CrudPayloadError, ListChaptersRouteQuery,
-            ProjectCrudNotFound, ProjectCrudPayloadError, UpdateChapterRequest,
-            UpdateChapterRouteRequest, UpdateExpansionPlanRequest, UpdateExpansionPlanRouteRequest,
+            ChapterCrudNotFound, ChapterCrudPayloadError, CreateChapterRouteRequest,
+            CrudPayloadError, ListChaptersRouteQuery, ProjectCrudNotFound, ProjectCrudPayloadError,
+            UpdateChapterRequest, UpdateChapterRouteRequest, UpdateExpansionPlanRequest,
+            UpdateExpansionPlanRouteRequest,
         };
 
         fn chapter_model(id: &str, number: i32) -> chapter::Model {
@@ -855,31 +811,6 @@ mod crud_workflow {
         }
 
         #[test]
-        fn should_build_create_chapter_request() {
-            let request = CreateChapterRequest::new(
-                "project-1",
-                "第一章",
-                1,
-                Some("正文"),
-                Some("摘要"),
-                Some("writing"),
-                Some("outline-1"),
-                Some(2),
-                Some("{\"key_events\":[]}"),
-            );
-
-            assert_eq!(request.project_id(), "project-1");
-            assert_eq!(request.title(), "第一章");
-            assert_eq!(request.chapter_number(), 1);
-            assert_eq!(request.content(), Some("正文"));
-            assert_eq!(request.summary(), Some("摘要"));
-            assert_eq!(request.status(), Some("writing"));
-            assert_eq!(request.outline_id(), Some("outline-1"));
-            assert_eq!(request.sub_index(), Some(2));
-            assert_eq!(request.expansion_plan(), Some("{\"key_events\":[]}"));
-        }
-
-        #[test]
         fn should_build_create_chapter_request_from_route_payload() {
             let request =
                 build_create_chapter_request_from_route_payload(CreateChapterRouteRequest {
@@ -895,14 +826,19 @@ mod crud_workflow {
                 });
 
             assert_eq!(request.project_id(), "project-1");
-            assert_eq!(request.title(), "第一章");
-            assert_eq!(request.chapter_number(), 1);
-            assert_eq!(request.content(), Some("正文"));
-            assert_eq!(request.summary(), Some("摘要"));
-            assert_eq!(request.status(), Some("writing"));
-            assert_eq!(request.outline_id(), Some("outline-1"));
-            assert_eq!(request.sub_index(), Some(2));
-            assert_eq!(request.expansion_plan(), Some("{\"key_events\":[]}"));
+            assert_eq!(
+                request.attributes(),
+                ChapterCreateAttributes {
+                    title: "第一章",
+                    chapter_number: 1,
+                    content: Some("正文"),
+                    summary: Some("摘要"),
+                    status: Some("writing"),
+                    outline_id: Some("outline-1"),
+                    sub_index: Some(2),
+                    expansion_plan: Some("{\"key_events\":[]}"),
+                }
+            );
         }
 
         #[test]
@@ -1471,14 +1407,15 @@ mod tests {
         });
 
         assert_eq!(request.project_id(), "project-1");
-        assert_eq!(request.title(), "第一章");
-        assert_eq!(request.chapter_number(), 1);
-        assert_eq!(request.content(), Some("正文"));
-        assert_eq!(request.summary(), Some("摘要"));
-        assert_eq!(request.status(), Some("writing"));
-        assert_eq!(request.outline_id(), Some("outline-1"));
-        assert_eq!(request.sub_index(), Some(2));
-        assert_eq!(request.expansion_plan(), Some("{\"key_events\":[]}"));
+        let attributes = request.attributes();
+        assert_eq!(attributes.title, "第一章");
+        assert_eq!(attributes.chapter_number, 1);
+        assert_eq!(attributes.content, Some("正文"));
+        assert_eq!(attributes.summary, Some("摘要"));
+        assert_eq!(attributes.status, Some("writing"));
+        assert_eq!(attributes.outline_id, Some("outline-1"));
+        assert_eq!(attributes.sub_index, Some(2));
+        assert_eq!(attributes.expansion_plan, Some("{\"key_events\":[]}"));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 import { useCallback } from 'react';
-import { characterApi } from '../../services/modularApi';
+import { characterApi } from '../../services/modules/characters';
 import { useStore } from '../../store';
 import {
   loadProjectCollection,
+  type ProjectCollectionRefreshMap,
   type RefreshCollectionOptions,
-} from '../../store/projectCollectionRefresh';
+} from '../projects/collectionRefresh';
 import type { Character } from '../../types';
 
-const characterRefreshPromises = new Map<string, Promise<Character[]>>();
+const characterRefreshPromises: ProjectCollectionRefreshMap<Character> = new Map();
 
 export async function loadProjectCharacters(projectId?: string, options: RefreshCollectionOptions = {}) {
   return loadProjectCollection<Character>({
@@ -23,8 +24,11 @@ export async function loadProjectCharacters(projectId?: string, options: Refresh
 }
 
 export function useCharacterQueries() {
-  const refreshCharacters = useCallback(async (projectId?: string) => {
-    return loadProjectCharacters(projectId);
+  const refreshCharacters = useCallback(async (
+    projectId?: string,
+    options: RefreshCollectionOptions = {},
+  ) => {
+    return loadProjectCharacters(projectId, options);
   }, []);
 
   return {

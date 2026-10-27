@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import type { BackgroundTaskFailedChapter } from '../types';
 import { compactTasks, mergeTrackedBackgroundTask, type ActiveTaskScope, type TrackedBackgroundTask, type UpsertTaskPayload } from './backgroundTaskModel';
 import {
   clearTerminalBackgroundTasks,
@@ -8,8 +9,15 @@ import {
   removeBackgroundTask,
   removeBackgroundTasksByProjectId,
 } from './backgroundTaskStateHelpers';
+import {
+  claimBackgroundTaskPollingOwner,
+  releaseBackgroundTaskPollingOwner,
+} from './backgroundTaskPollingOwnership';
 
-const areStringArraysEqual = (left?: Array<Record<string, unknown>>, right?: Array<Record<string, unknown>>) => {
+const areFailedChapterArraysEqual = (
+  left?: BackgroundTaskFailedChapter[],
+  right?: BackgroundTaskFailedChapter[],
+) => {
   const leftSerialized = JSON.stringify(left ?? []);
   const rightSerialized = JSON.stringify(right ?? []);
   return leftSerialized === rightSerialized;
@@ -41,7 +49,7 @@ const isSameTrackedTask = (
     && left.executionMode === right.executionMode
     && left.workflowScope === right.workflowScope
     && areCheckpointsEqual(left.checkpoint, right.checkpoint)
-    && areStringArraysEqual(left.failedChapters, right.failedChapters)
+    && areFailedChapterArraysEqual(left.failedChapters, right.failedChapters)
     && JSON.stringify(left.activeStoryRepairPayload ?? null) === JSON.stringify(right.activeStoryRepairPayload ?? null)
     && left.terminalReason === right.terminalReason
     && left.terminalLabel === right.terminalLabel
@@ -66,12 +74,15 @@ const isSameTaskMap = (
   return leftKeys.every((taskId) => isSameTrackedTask(left[taskId], right[taskId]));
 };
 
-export type { BackgroundTaskRuntimeStatus } from '../services/modules/backgroundTaskTypes';
+export type { BackgroundTaskRuntimeStatus } from '../types';
 export type { ActiveTaskScope, TrackedBackgroundTask } from './backgroundTaskModel';
 export { getTaskTypeLabel, isActiveBackgroundTask } from './backgroundTaskModel';
 
 interface BackgroundTaskState {
   tasks: Record<string, TrackedBackgroundTask>;
+  taskPollingOwners: Record<string, string>;
+  claimTaskPolling: (taskId: string, ownerId: string) => void;
+  releaseTaskPolling: (taskId: string, ownerId: string) => void;
   upsertTask: (task: UpsertTaskPayload) => void;
   removeTask: (taskId: string) => void;
   removeTasksByProjectId: (projectId: string) => void;
@@ -85,6 +96,29 @@ export const useBackgroundTaskStore = create<BackgroundTaskState>()(
   persist(
     (set, get) => ({
       tasks: {},
+      taskPollingOwners: {},
+      claimTaskPolling: (taskId, ownerId) => {
+        const taskPollingOwners = claimBackgroundTaskPollingOwner(
+          get().taskPollingOwners,
+          taskId,
+          ownerId,
+        );
+        if (taskPollingOwners === get().taskPollingOwners) {
+          return;
+        }
+        set({ taskPollingOwners });
+      },
+      releaseTaskPolling: (taskId, ownerId) => {
+        const taskPollingOwners = releaseBackgroundTaskPollingOwner(
+          get().taskPollingOwners,
+          taskId,
+          ownerId,
+        );
+        if (taskPollingOwners === get().taskPollingOwners) {
+          return;
+        }
+        set({ taskPollingOwners });
+      },
       upsertTask: (task) => {
         if (!task.task_id) return;
 

@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
-import { projectApi } from '../../services/modularApi';
+import { projectApi } from '../../services/modules/projects';
 import { normalizeStoreItems } from '../../store/storeMutationHelpers';
-import { refreshProjectsToStore } from '../../store/projectSyncHelpers';
+import { refreshProjectsToStore } from './storeSync';
 import type { Project } from '../../types';
 
 export function useProjectQueries() {

@@ -16,7 +16,7 @@ pub enum GenerationContractSnapshotRead {
     Legacy,
     UnsupportedVersion(String),
     Malformed(String),
-    Valid(GenerationContractSnapshotV1),
+    Valid(Box<GenerationContractSnapshotV1>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +91,7 @@ pub fn read_generation_contract_snapshot_value(
             Err(error) => return GenerationContractSnapshotRead::Malformed(error.to_string()),
         };
     match validate_generation_contract_snapshot(&snapshot) {
-        Ok(()) => GenerationContractSnapshotRead::Valid(snapshot),
+        Ok(()) => GenerationContractSnapshotRead::Valid(Box::new(snapshot)),
         Err(error) => GenerationContractSnapshotRead::Malformed(error.to_string()),
     }
 }

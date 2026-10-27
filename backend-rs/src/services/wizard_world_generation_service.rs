@@ -250,7 +250,7 @@ where
                             .await
                             .map_err(|_| WizardWorldGenerationError::Observer)?;
                         chunk_count += 1;
-                        if chunk_count % 10 == 0 {
+                        if chunk_count.is_multiple_of(10) {
                             let char_bonus = (accumulated_text.chars().count() as f64
                                 / ESTIMATED_WORLD_OUTPUT_CHARS as f64
                                 * 60.0) as u32;

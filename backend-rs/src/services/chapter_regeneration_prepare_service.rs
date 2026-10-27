@@ -5,7 +5,9 @@ pub(crate) mod prompt_prepare_owner;
 pub(crate) mod request_prepare_owner;
 #[cfg(test)]
 pub(crate) use self::prompt_prepare_owner::{
-    build_regeneration_prompt, prepare_partial_regeneration_input, PreparedPartialRegenerationInput,
+    build_regeneration_prompt, prepare_partial_regeneration_input,
+    PartialRegenerationPromptOptions, PartialRegenerationSelection,
+    PreparedPartialRegenerationInput,
 };
 pub(crate) use self::prompt_prepare_owner::{
     prepare_chapter_regeneration_stream, prepare_partial_regeneration_stream,
@@ -94,7 +96,6 @@ pub(crate) fn build_chapter_regeneration_prepare_owner_contract() -> Value {
                 "prepare_partial_regeneration_input",
                 "prepare_chapter_regeneration_stream",
                 "prepare_partial_regeneration_stream",
-                "build_regeneration_ai_service",
                 "build_role_aware_regeneration_execution_config",
                 "load_partial_style_content"
             ],
@@ -107,7 +108,7 @@ pub(crate) fn build_chapter_regeneration_prepare_owner_contract() -> Value {
                 "config_owner": "prepare_role_aware_generation_execution_config_with_provider_payload",
                 "provider_payload_precedence_preserved": true,
                 "partial_max_tokens_override_preserved": true,
-                "legacy_builder_preserved": "build_regeneration_ai_service"
+                "role_aware_builder_owner": "build_role_aware_regeneration_execution_config"
             },
             "full_request_fields": [
                 "target_word_count",
@@ -221,7 +222,7 @@ pub(crate) fn build_chapter_regeneration_prepare_owner_contract() -> Value {
             "partial_prepare_owner": "prepare_partial_regeneration_input",
             "full_stream_prepare_owner": "prepare_chapter_regeneration_stream",
             "partial_stream_prepare_owner": "prepare_partial_regeneration_stream",
-            "ai_service_owner": "build_regeneration_ai_service",
+            "ai_service_owner": "build_role_aware_regeneration_execution_config",
             "source_map_closeout_ready": true,
             "physical_python_closeout_completed": true,
             "remaining_cutover_gate": "separate_shared_prompt_or_research_owner_closeout_outside_direct_regeneration_prepare_package",
@@ -248,7 +249,8 @@ mod tests {
         build_regeneration_prompt, calculate_partial_target_words,
         prepare_partial_regeneration_input, BuildRegenerationAiServiceError,
         FullChapterRegenerationStreamRequest, FullChapterRegenerationStreamRouteRequest,
-        PartialRegenerationLengthMode, PartialRegenerationStreamRouteRequest,
+        PartialRegenerationLengthMode, PartialRegenerationPromptOptions,
+        PartialRegenerationSelection, PartialRegenerationStreamRouteRequest,
         PartialRegenerationStreamWorkflowRequest, PreparePartialRegenerationError,
         PreparedPartialRegenerationInput, MAX_PARTIAL_REGENERATION_CONTEXT_CHARS,
         MIN_REGENERATION_TARGET_WORD_COUNT,
@@ -309,6 +311,21 @@ mod tests {
             external_assets: "[{\"kind\":\"web\",\"summary\":\"夜航税卡协商\"}]".to_string(),
             reference_assets: "[{\"kind\":\"web\",\"summary\":\"夜航税卡协商\"}]".to_string(),
             mcp_references: String::new(),
+        }
+    }
+
+    fn default_partial_prompt_options(
+        provider_payload: &PromptContextProviderPayload,
+    ) -> PartialRegenerationPromptOptions<'_> {
+        PartialRegenerationPromptOptions {
+            user_instructions: "",
+            length_mode: None,
+            target_word_count: None,
+            style_content: None,
+            provider_payload,
+            web_research_note: None,
+            external_assets: None,
+            reference_assets: None,
         }
     }
 
@@ -844,21 +861,26 @@ mod tests {
     #[test]
     fn should_prepare_partial_regeneration_input_with_override_and_context() {
         let chapter = chapter_with_content("一二三四五六七八九十");
+        let provider_payload = regeneration_provider_payload();
 
         let result = prepare_partial_regeneration_input(
             &chapter,
-            "替换文本",
-            2,
-            5,
-            2,
-            "增强张力",
-            Some("custom"),
-            Some(120),
-            Some("风格说明"),
-            &regeneration_provider_payload(),
-            Some("联网说明"),
-            Some("[{\"title\":\"资料A\",\"summary\":\"夜航税卡协商\"}]"),
-            Some("[{\"title\":\"资料A\",\"summary\":\"夜航税卡协商\"}]"),
+            PartialRegenerationSelection {
+                selected_text_override: "替换文本",
+                start_position: 2,
+                end_position: 5,
+                context_chars: 2,
+            },
+            PartialRegenerationPromptOptions {
+                user_instructions: "增强张力",
+                length_mode: Some("custom"),
+                target_word_count: Some(120),
+                style_content: Some("风格说明"),
+                web_research_note: Some("联网说明"),
+                external_assets: Some("[{\"title\":\"资料A\",\"summary\":\"夜航税卡协商\"}]"),
+                reference_assets: Some("[{\"title\":\"资料A\",\"summary\":\"夜航税卡协商\"}]"),
+                ..default_partial_prompt_options(&provider_payload)
+            },
         );
         let prepared = valid_prepared_partial_input(result);
 
@@ -879,21 +901,17 @@ mod tests {
     #[test]
     fn should_prepare_partial_regeneration_input_with_content_fallback_and_edge_context() {
         let chapter = chapter_with_content("一二三四五六七八九十");
+        let provider_payload = build_placeholder_prompt_context_provider_payload();
 
         let result = prepare_partial_regeneration_input(
             &chapter,
-            "  ",
-            0,
-            2,
-            3,
-            "",
-            None,
-            None,
-            None,
-            &build_placeholder_prompt_context_provider_payload(),
-            None,
-            None,
-            None,
+            PartialRegenerationSelection {
+                selected_text_override: "  ",
+                start_position: 0,
+                end_position: 2,
+                context_chars: 3,
+            },
+            default_partial_prompt_options(&provider_payload),
         );
         let prepared = valid_prepared_partial_input(result);
 
@@ -908,38 +926,37 @@ mod tests {
     #[test]
     fn should_clamp_partial_regeneration_max_tokens() {
         let chapter = chapter_with_content("一二三四五");
+        let provider_payload = build_placeholder_prompt_context_provider_payload();
 
         let floor_result = prepare_partial_regeneration_input(
             &chapter,
-            "",
-            1,
-            2,
-            1,
-            "",
-            Some("custom"),
-            Some(1),
-            None,
-            &build_placeholder_prompt_context_provider_payload(),
-            None,
-            None,
-            None,
+            PartialRegenerationSelection {
+                selected_text_override: "",
+                start_position: 1,
+                end_position: 2,
+                context_chars: 1,
+            },
+            PartialRegenerationPromptOptions {
+                length_mode: Some("custom"),
+                target_word_count: Some(1),
+                ..default_partial_prompt_options(&provider_payload)
+            },
         );
         let floor_prepared = valid_prepared_partial_input(floor_result);
 
         let cap_result = prepare_partial_regeneration_input(
             &chapter,
-            "",
-            1,
-            2,
-            1,
-            "",
-            Some("custom"),
-            Some(10_000),
-            None,
-            &build_placeholder_prompt_context_provider_payload(),
-            None,
-            None,
-            None,
+            PartialRegenerationSelection {
+                selected_text_override: "",
+                start_position: 1,
+                end_position: 2,
+                context_chars: 1,
+            },
+            PartialRegenerationPromptOptions {
+                length_mode: Some("custom"),
+                target_word_count: Some(10_000),
+                ..default_partial_prompt_options(&provider_payload)
+            },
         );
         let cap_prepared = valid_prepared_partial_input(cap_result);
 
@@ -952,21 +969,17 @@ mod tests {
     #[test]
     fn should_reject_invalid_partial_regeneration_range() {
         let chapter = chapter_with_content("一二三");
+        let provider_payload = build_placeholder_prompt_context_provider_payload();
 
         let result = prepare_partial_regeneration_input(
             &chapter,
-            "",
-            2,
-            2,
-            1,
-            "",
-            None,
-            None,
-            None,
-            &build_placeholder_prompt_context_provider_payload(),
-            None,
-            None,
-            None,
+            PartialRegenerationSelection {
+                selected_text_override: "",
+                start_position: 2,
+                end_position: 2,
+                context_chars: 1,
+            },
+            default_partial_prompt_options(&provider_payload),
         );
         let error = match result {
             Ok(_) => panic!("empty range should be invalid"),
@@ -982,21 +995,17 @@ mod tests {
     #[test]
     fn should_reject_empty_partial_regeneration_selection() {
         let chapter = chapter_with_content("   ");
+        let provider_payload = build_placeholder_prompt_context_provider_payload();
 
         let result = prepare_partial_regeneration_input(
             &chapter,
-            "",
-            0,
-            1,
-            1,
-            "",
-            None,
-            None,
-            None,
-            &build_placeholder_prompt_context_provider_payload(),
-            None,
-            None,
-            None,
+            PartialRegenerationSelection {
+                selected_text_override: "",
+                start_position: 0,
+                end_position: 1,
+                context_chars: 1,
+            },
+            default_partial_prompt_options(&provider_payload),
         );
         let error = match result {
             Ok(_) => panic!("blank selected text should be invalid"),
@@ -1059,8 +1068,8 @@ mod tests {
         );
         assert_eq!(
             contract["behavior_contract"]["generation_execution_policy"]
-                ["legacy_builder_preserved"],
-            "build_regeneration_ai_service"
+                ["role_aware_builder_owner"],
+            "build_role_aware_regeneration_execution_config"
         );
         assert_eq!(
             contract["behavior_contract"]["full_bounds"]["target_word_count_min"],

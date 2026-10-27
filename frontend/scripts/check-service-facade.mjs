@@ -1,9 +1,20 @@
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { resolve } from 'path'
+import {
+  hasForbiddenServiceFacadeImport,
+  hasForbiddenServiceReverseImport,
+  hasForbiddenStoreServiceImport,
+  hasForbiddenStoreHooksFacadeImport,
+  PROTECTED_SERVICE_FACADE_SOURCE_ROOTS,
+} from './service-boundary-rules.mjs'
 
 const servicesRoot = resolve(process.cwd(), 'src', 'services')
 const facadePath = resolve(servicesRoot, 'api.ts')
 const modularApiPath = resolve(servicesRoot, 'modularApi.ts')
+const protectedSourceRoots = PROTECTED_SERVICE_FACADE_SOURCE_ROOTS.map((directory) => (
+  resolve(process.cwd(), directory)
+))
+const storeRoot = resolve(process.cwd(), 'src', 'store')
 
 function normalizeContent(content) {
   return content.replace(/\r\n/g, '\n')
@@ -62,6 +73,16 @@ function hasSpecifier(statement, expected) {
     && specifier.imported === expected.imported
     && specifier.exported === expected.exported
   ))
+}
+
+function listSourceFiles(directory) {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const entryPath = resolve(directory, entry.name)
+    if (entry.isDirectory()) {
+      return listSourceFiles(entryPath)
+    }
+    return /\.tsx?$/.test(entry.name) ? [entryPath] : []
+  })
 }
 
 const facadeContent = normalizeContent(readFileSync(facadePath, 'utf8'))
@@ -128,6 +149,36 @@ for (const source of invalidModularSources) {
 const hasModuleExports = modularStatements.some((statement) => statement.source.startsWith('./modules/'))
 if (!hasModuleExports) {
   errors.push('services/modularApi.ts 至少应聚合一个 modules/* 导出。')
+}
+
+for (const protectedSourceRoot of protectedSourceRoots) {
+  for (const sourcePath of listSourceFiles(protectedSourceRoot)) {
+    const sourceContent = readFileSync(sourcePath, 'utf8')
+    if (hasForbiddenServiceFacadeImport(sourceContent)) {
+      const relativePath = sourcePath.slice(process.cwd().length + 1).replaceAll('\\', '/')
+      errors.push(`${relativePath} 不应从 services/api 或 services/modularApi 聚合门面导入。`)
+    }
+    if (hasForbiddenStoreHooksFacadeImport(sourceContent)) {
+      const relativePath = sourcePath.slice(process.cwd().length + 1).replaceAll('\\', '/')
+      errors.push(`${relativePath} 不应从已退役的 store/hooks 跨域聚合门面导入。`)
+    }
+  }
+}
+
+for (const sourcePath of listSourceFiles(storeRoot)) {
+  const sourceContent = readFileSync(sourcePath, 'utf8')
+  if (hasForbiddenStoreServiceImport(sourceContent)) {
+    const relativePath = sourcePath.slice(process.cwd().length + 1).replaceAll('\\', '/')
+    errors.push(`${relativePath} 不应依赖 services；Store 只拥有状态与领域输入合同。`)
+  }
+}
+
+for (const sourcePath of listSourceFiles(servicesRoot)) {
+  const sourceContent = readFileSync(sourcePath, 'utf8')
+  if (hasForbiddenServiceReverseImport(sourceContent)) {
+    const relativePath = sourcePath.slice(process.cwd().length + 1).replaceAll('\\', '/')
+    errors.push(`${relativePath} 不应依赖 store 或 features；Service 只拥有 transport 与服务合同。`)
+  }
 }
 
 if (errors.length > 0) {

@@ -1,17 +1,28 @@
-import axios from 'axios';
-
 import type {
   Character,
   CharacterUpdate,
   GenerateCharacterRequest,
 } from '../../types';
-import { api } from '../core/httpClient';
+import {
+  api,
+  silentRequestConfig,
+  type RequestConfigWithToastControl,
+} from '../core/httpClient';
+import { downloadBlobResponse, type BlobDownloadResponse } from '../core/fileDownload';
 
 export const characterApi = {
-  getCharacters: (projectId: string) =>
-    api.get<unknown, { total: number; items: Character[] }>(`/characters/project/${projectId}`).then(res => res.items),
+  getCharacters: (
+    projectId: string,
+    config?: RequestConfigWithToastControl,
+  ) => api.get<unknown, { total: number; items: Character[] }>(
+    `/characters/project/${projectId}`,
+    config,
+  ).then(res => res.items),
 
-  getCharacter: (id: string) => api.get<unknown, Character>(`/characters/${id}`),
+  getCharacter: (
+    id: string,
+    config?: RequestConfigWithToastControl,
+  ) => api.get<unknown, Character>(`/characters/${id}`, config),
 
   createCharacter: (data: {
     project_id: string;
@@ -44,35 +55,25 @@ export const characterApi = {
   generateCharacter: (data: GenerateCharacterRequest) =>
     api.post<unknown, Character>('/characters/generate', data),
 
-  exportCharacters: async (characterIds: string[]) => {
-    const response = await axios.post(
-      '/api/characters/export',
+  exportCharacters: async (
+    characterIds: string[],
+    config?: RequestConfigWithToastControl,
+  ) => {
+    const requestConfig = {
+      ...silentRequestConfig(config),
+      responseType: 'blob' as const,
+      preserveResponse: true,
+      headers: {
+        ...(config?.headers as Record<string, string> | undefined),
+        'Content-Type': 'application/json',
+      },
+    } as RequestConfigWithToastControl;
+    const response = await api.post<Blob, BlobDownloadResponse>(
+      '/characters/export',
       { character_ids: characterIds },
-      {
-        responseType: 'blob',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
+      requestConfig,
     );
-
-    const contentDisposition = response.headers['content-disposition'];
-    let filename = 'characters_export.json';
-    if (contentDisposition) {
-      const matches = /filename=(.+)/.exec(contentDisposition);
-      if (matches && matches[1]) {
-        filename = matches[1];
-      }
-    }
-
-    const url = window.URL.createObjectURL(new Blob([response.data]));
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
+    downloadBlobResponse(response, 'characters_export.json');
   },
 
   validateImportCharacters: (file: File) => {

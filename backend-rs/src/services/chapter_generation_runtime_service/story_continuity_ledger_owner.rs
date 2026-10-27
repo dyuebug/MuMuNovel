@@ -513,10 +513,12 @@ fn build_project_continuity_character_state_items(
             &mut items,
             &mut seen_names,
             name.to_lowercase(),
-            Some(name),
-            Some(unique_join(&fragments, 2)),
-            Some(status),
-            None,
+            ProjectContinuityLedgerEntry {
+                label: Some(name),
+                summary: Some(unique_join(&fragments, 2)),
+                status: Some(status),
+                target_chapter: None,
+            },
             limit,
         );
         if items.len() >= limit {
@@ -547,10 +549,12 @@ fn build_project_continuity_character_state_items(
                 &mut items,
                 &mut seen_names,
                 name.to_lowercase(),
-                Some(name),
-                Some(state_text),
-                None,
-                None,
+                ProjectContinuityLedgerEntry {
+                    label: Some(name),
+                    summary: Some(state_text),
+                    status: None,
+                    target_chapter: None,
+                },
                 limit,
             );
             if items.len() >= limit {
@@ -612,10 +616,12 @@ fn build_project_continuity_relationship_state_items(
             &mut items,
             &mut seen_pairs,
             pair_key,
-            Some(format!("{from_name}/{to_name}")),
-            Some(unique_join(&fragments, 2)),
-            Some(status),
-            None,
+            ProjectContinuityLedgerEntry {
+                label: Some(format!("{from_name}/{to_name}")),
+                summary: Some(unique_join(&fragments, 2)),
+                status: Some(status),
+                target_chapter: None,
+            },
             limit,
         );
         if items.len() >= limit {
@@ -648,10 +654,12 @@ fn build_project_continuity_relationship_state_items(
                     &mut items,
                     &mut seen_pairs,
                     pair_key,
-                    Some(format!("{base_name}/{other_name}")),
-                    Some(change_text),
-                    None,
-                    None,
+                    ProjectContinuityLedgerEntry {
+                        label: Some(format!("{base_name}/{other_name}")),
+                        summary: Some(change_text),
+                        status: None,
+                        target_chapter: None,
+                    },
                     limit,
                 );
                 if items.len() >= limit {
@@ -694,10 +702,12 @@ fn build_project_continuity_foreshadow_state_items(
             &mut items,
             &mut seen_heads,
             head.to_lowercase(),
-            Some(head),
-            summary,
-            Some("planted".to_string()),
-            None,
+            ProjectContinuityLedgerEntry {
+                label: Some(head),
+                summary,
+                status: Some("planted".to_string()),
+                target_chapter: None,
+            },
             limit,
         );
         if items.len() >= limit {
@@ -719,10 +729,12 @@ fn build_project_continuity_foreshadow_state_items(
                 &mut items,
                 &mut seen_heads,
                 head.to_lowercase(),
-                Some(head),
-                None,
-                (!foreshadow_type.is_empty()).then_some(foreshadow_type),
-                None,
+                ProjectContinuityLedgerEntry {
+                    label: Some(head),
+                    summary: None,
+                    status: (!foreshadow_type.is_empty()).then_some(foreshadow_type),
+                    target_chapter: None,
+                },
                 limit,
             );
             if items.len() >= limit {
@@ -770,10 +782,12 @@ fn build_project_continuity_organization_state_items(
             &mut items,
             &mut seen_names,
             name.to_lowercase(),
-            Some(name),
-            Some(unique_join(&fragments, 2)),
-            Some(status),
-            None,
+            ProjectContinuityLedgerEntry {
+                label: Some(name),
+                summary: Some(unique_join(&fragments, 2)),
+                status: Some(status),
+                target_chapter: None,
+            },
             limit,
         );
         if items.len() >= limit {
@@ -824,10 +838,12 @@ fn build_project_continuity_career_state_items(
             &mut items,
             &mut seen_keys,
             dedupe_key,
-            Some(format!("{character_name}/{career_name}")),
-            Some(unique_join(&fragments, 2)),
-            None,
-            None,
+            ProjectContinuityLedgerEntry {
+                label: Some(format!("{character_name}/{career_name}")),
+                summary: Some(unique_join(&fragments, 2)),
+                status: None,
+                target_chapter: None,
+            },
             limit,
         );
         if items.len() >= limit {
@@ -856,10 +872,12 @@ fn build_project_continuity_career_state_items(
                         &mut items,
                         &mut seen_keys,
                         (character_name.to_lowercase(), career_name.to_lowercase()),
-                        Some(format!("{character_name}/{career_name}")),
-                        Some(format!("stage {stage}")),
-                        None,
-                        None,
+                        ProjectContinuityLedgerEntry {
+                            label: Some(format!("{character_name}/{career_name}")),
+                            summary: Some(format!("stage {stage}")),
+                            status: None,
+                            target_chapter: None,
+                        },
                         limit,
                     );
                     if items.len() >= limit {
@@ -893,10 +911,12 @@ fn build_project_continuity_career_state_items(
                 &mut items,
                 &mut seen_keys,
                 (character_name.to_lowercase(), career_name.to_lowercase()),
-                Some(format!("{character_name}/{career_name}")),
-                Some(format!("stage {stage}")),
-                None,
-                None,
+                ProjectContinuityLedgerEntry {
+                    label: Some(format!("{character_name}/{career_name}")),
+                    summary: Some(format!("stage {stage}")),
+                    status: None,
+                    target_chapter: None,
+                },
                 limit,
             );
             if items.len() >= limit {
@@ -997,10 +1017,7 @@ fn append_unique_project_continuity_entry<K>(
     items: &mut Vec<ProjectContinuityLedgerEntry>,
     seen_keys: &mut HashSet<K>,
     dedupe_key: K,
-    label: Option<String>,
-    summary: Option<String>,
-    status: Option<String>,
-    target_chapter: Option<i32>,
+    entry: ProjectContinuityLedgerEntry,
     limit: usize,
 ) where
     K: Eq + Hash,
@@ -1009,19 +1026,22 @@ fn append_unique_project_continuity_entry<K>(
         return;
     }
 
-    let normalized_label = label
+    let normalized_label = entry
+        .label
         .as_deref()
         .map(|value| compact_project_continuity_text(value, 36))
         .filter(|value| !value.is_empty());
-    let normalized_summary = summary
+    let normalized_summary = entry
+        .summary
         .as_deref()
         .map(|value| compact_project_continuity_text(value, 72))
         .filter(|value| !value.is_empty());
-    let normalized_status = status
+    let normalized_status = entry
+        .status
         .as_deref()
         .map(|value| normalize_project_continuity_status_label(Some(value)))
         .filter(|value| !value.is_empty());
-    let normalized_target_chapter = target_chapter.filter(|value| *value > 0);
+    let normalized_target_chapter = entry.target_chapter.filter(|value| *value > 0);
 
     if normalized_label.is_none()
         && normalized_summary.is_none()

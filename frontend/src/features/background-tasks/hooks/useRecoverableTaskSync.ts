@@ -1,24 +1,35 @@
 import { useEffect, useRef } from 'react';
-import { backgroundTaskApi, chapterBatchTaskApi } from '../../../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../trackedClient';
+import { trackedChapterBatchTaskApi as chapterBatchTaskApi } from '../../chapters/batch-generation/trackedClient';
 import { useBackgroundTaskStore } from '../../../store/backgroundTasks';
+import { isBackgroundTasksEndpointSupported } from '../../../services/modules/backgroundTasks';
+import { isChapterActiveTasksEndpointSupported } from '../../../services/modules/chapterBatchTasks';
+import { startSerialPolling } from '../../../utils/serialPolling';
+import {
+  applyRecoverableTaskSyncSnapshot,
+  createRecoverableTaskSyncCoordinator,
+} from '../recoverableTaskSyncCoordinator';
 
-const getErrorResponseStatus = (error: unknown): number | null => {
-  if (typeof error !== 'object' || error === null || !('response' in error)) {
-    return null;
-  }
+const RECOVERABLE_TASK_SYNC_INTERVAL_MS = 8000;
 
-  const response = (error as { response?: unknown }).response;
-  if (typeof response !== 'object' || response === null || !('status' in response)) {
-    return null;
-  }
+const recoverableTaskSyncCoordinator = createRecoverableTaskSyncCoordinator(async () => {
+  const [background, chapterBatch] = await Promise.all([
+    backgroundTaskApi.listTasks({ active_only: true, limit: 100 })
+      .then((response) => ({
+        activeTaskIds: (response.items ?? []).map((item) => item.task_id),
+        authoritative: isBackgroundTasksEndpointSupported(),
+      }))
+      .catch(() => ({ activeTaskIds: [], authoritative: false })),
+    chapterBatchTaskApi.listActiveTasks(100)
+      .then((response) => ({
+        activeTaskIds: (response.items ?? []).map((item) => item.batch_id),
+        authoritative: isChapterActiveTasksEndpointSupported(),
+      }))
+      .catch(() => ({ activeTaskIds: [], authoritative: false })),
+  ]);
 
-  const status = (response as { status?: unknown }).status;
-  return typeof status === 'number' ? status : null;
-};
-
-let backgroundTasksApiSupported = true;
-let chapterActiveTasksApiSupported = true;
-let recoverableTasksSyncPromise: Promise<void> | null = null;
+  return { background, chapterBatch };
+});
 
 export const useRecoverableTaskSync = (params: {
   hiddenByRoute: boolean;
@@ -32,73 +43,55 @@ export const useRecoverableTaskSync = (params: {
     if (hiddenByRoute) return;
 
     let stopped = false;
+    const ownerId = Symbol('recoverable-task-sync-owner');
 
-    const syncRecoverableTasks = async () => {
-      if (stopped) return;
-      if (recoverableTasksSyncPromise) {
-        await recoverableTasksSyncPromise;
-        return;
-      }
+    const syncRecoverableTasks = (
+      startIfIdle: boolean,
+      isPollingOwnerActive: () => boolean = () => true,
+    ) => {
+      if (stopped) return Promise.resolve();
+      return recoverableTaskSyncCoordinator.sync({
+        ownerId,
+        startIfIdle,
+        isOwnerActive: () => !stopped && isPollingOwnerActive(),
+        applySnapshot: (snapshot) => {
+          applyRecoverableTaskSyncSnapshot(
+            snapshot,
+            (activeTaskIds, scope) => {
+              useBackgroundTaskStore.getState().pruneMissingActiveTasks(activeTaskIds, scope);
+            },
+          );
+        },
+      });
+    };
 
-      const backgroundRequest = backgroundTasksApiSupported
-        ? backgroundTaskApi.listTasks({ active_only: true, limit: 100 })
-          .then((response) => ({ ok: true, items: response.items || [] }))
-          .catch((error: unknown) => {
-            if (getErrorResponseStatus(error) === 404) {
-              backgroundTasksApiSupported = false;
-            }
-            return { ok: false, items: [] as Array<{ task_id: string }> };
-          })
-        : Promise.resolve({ ok: false, items: [] as Array<{ task_id: string }> });
-
-      const chapterRequest = chapterActiveTasksApiSupported
-        ? chapterBatchTaskApi.listActiveTasks(100)
-          .then((response) => ({ ok: true, items: response.items || [] }))
-          .catch((error: unknown) => {
-            if (getErrorResponseStatus(error) === 404) {
-              chapterActiveTasksApiSupported = false;
-            }
-            return { ok: false, items: [] as Array<{ batch_id: string }> };
-          })
-        : Promise.resolve({ ok: false, items: [] as Array<{ batch_id: string }> });
-
-      recoverableTasksSyncPromise = (async () => {
-        const [backgroundResult, chapterResult] = await Promise.all([backgroundRequest, chapterRequest]);
-        if (stopped) return;
-
-        if (backgroundResult.ok || chapterResult.ok) {
-          const activeIds = [
-            ...backgroundResult.items.map((item) => item.task_id),
-            ...chapterResult.items.map((item) => item.batch_id),
-          ];
-          useBackgroundTaskStore.getState().pruneMissingActiveTasks(activeIds);
-        }
-      })();
-
-      try {
-        await recoverableTasksSyncPromise;
-      } finally {
-        recoverableTasksSyncPromise = null;
+    const reportSyncError = (error: unknown) => {
+      if (!stopped) {
+        console.error('Failed to synchronize recoverable tasks.', error);
       }
     };
 
+    const requestOneTimeSync = (startIfIdle: boolean) => {
+      void syncRecoverableTasks(startIfIdle).catch(reportSyncError);
+    };
+
     let initialSyncTimer: number | null = null;
-
-    if (!recoverableTasksInitializedRef.current || open) {
-      recoverableTasksInitializedRef.current = true;
-
-      if (!open && activeTasksCount === 0) {
-        initialSyncTimer = window.setTimeout(() => {
-          if (!stopped) {
-            void syncRecoverableTasks();
-          }
-        }, 2500);
-      } else {
-        void syncRecoverableTasks();
-      }
-    }
+    const shouldStartSync = !recoverableTasksInitializedRef.current || open;
 
     if (!open) {
+      if (shouldStartSync && activeTasksCount === 0) {
+        initialSyncTimer = window.setTimeout(() => {
+          if (!stopped) {
+            recoverableTasksInitializedRef.current = true;
+            requestOneTimeSync(true);
+          }
+        }, 2500);
+      } else if (shouldStartSync) {
+        recoverableTasksInitializedRef.current = true;
+        requestOneTimeSync(true);
+      } else {
+        requestOneTimeSync(false);
+      }
       return () => {
         stopped = true;
         if (initialSyncTimer !== null) {
@@ -107,13 +100,18 @@ export const useRecoverableTaskSync = (params: {
       };
     }
 
-    const timer = window.setInterval(() => {
-      void syncRecoverableTasks();
-    }, 8000);
+    recoverableTasksInitializedRef.current = true;
+    const stopPolling = startSerialPolling(
+      (isPollingOwnerActive) => syncRecoverableTasks(true, isPollingOwnerActive),
+      {
+        intervalMs: RECOVERABLE_TASK_SYNC_INTERVAL_MS,
+        onError: reportSyncError,
+      },
+    );
 
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      stopPolling();
     };
   }, [activeTasksCount, hiddenByRoute, open]);
 };

@@ -49,7 +49,7 @@ impl WorldAdapterError {
 pub(crate) enum WorldAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -172,12 +172,7 @@ pub(crate) async fn execute_world_building_step(
     let attempts = generated.attempts;
     let committed = match NovelAutopilotRepository::commit_world_building_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         &expected_world,
         world_commit,
     )
@@ -215,7 +210,7 @@ pub(crate) async fn execute_world_building_step(
     });
     Ok(WorldAdapterOutcome::StepCompleted {
         result,
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 
@@ -243,12 +238,7 @@ async fn finish_waiting_human(
 ) -> Result<WorldAdapterOutcome, WorldAdapterError> {
     let terminal = NovelAutopilotRepository::complete_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         terminal_status,
         NovelAutopilotStepTerminalPatch {
             result_digest,

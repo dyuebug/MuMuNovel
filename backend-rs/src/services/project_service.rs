@@ -20,6 +20,47 @@ use super::novel_workflow_service::{
 
 pub struct ProjectService;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectCreateAttributes<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) theme: Option<&'a str>,
+    pub(crate) genre: Option<&'a str>,
+    pub(crate) outline_mode: Option<&'a str>,
+    pub(crate) target_words: Option<i32>,
+    pub(crate) default_creative_mode: Option<&'a str>,
+    pub(crate) default_story_focus: Option<&'a str>,
+    pub(crate) default_plot_stage: Option<&'a str>,
+    pub(crate) default_story_creation_brief: Option<&'a str>,
+    pub(crate) default_quality_preset: Option<&'a str>,
+    pub(crate) default_quality_notes: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ProjectUpdateAttributes<'a> {
+    pub(crate) title: Option<&'a str>,
+    pub(crate) description: Option<&'a str>,
+    pub(crate) theme: Option<&'a str>,
+    pub(crate) genre: Option<&'a str>,
+    pub(crate) status: Option<&'a str>,
+    pub(crate) workflow_reason: Option<&'a str>,
+    pub(crate) workflow_related_task_id: Option<&'a str>,
+    pub(crate) target_words: Option<i32>,
+    pub(crate) world_time_period: Option<&'a str>,
+    pub(crate) world_location: Option<&'a str>,
+    pub(crate) world_atmosphere: Option<&'a str>,
+    pub(crate) world_rules: Option<&'a str>,
+    pub(crate) chapter_count: Option<i32>,
+    pub(crate) narrative_perspective: Option<&'a str>,
+    pub(crate) character_count: Option<i32>,
+    pub(crate) default_creative_mode: Option<&'a str>,
+    pub(crate) default_story_focus: Option<&'a str>,
+    pub(crate) default_plot_stage: Option<&'a str>,
+    pub(crate) default_story_creation_brief: Option<&'a str>,
+    pub(crate) default_quality_preset: Option<&'a str>,
+    pub(crate) default_quality_notes: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectAccessQueryError {
     NotFoundOrAccessDenied,
@@ -88,19 +129,22 @@ impl ProjectService {
     pub async fn create(
         db: &DatabaseConnection,
         user_id: &str,
-        title: &str,
-        description: Option<&str>,
-        theme: Option<&str>,
-        genre: Option<&str>,
-        outline_mode: Option<&str>,
-        target_words: Option<i32>,
-        default_creative_mode: Option<&str>,
-        default_story_focus: Option<&str>,
-        default_plot_stage: Option<&str>,
-        default_story_creation_brief: Option<&str>,
-        default_quality_preset: Option<&str>,
-        default_quality_notes: Option<&str>,
+        attributes: ProjectCreateAttributes<'_>,
     ) -> Result<project::Model, String> {
+        let ProjectCreateAttributes {
+            title,
+            description,
+            theme,
+            genre,
+            outline_mode,
+            target_words,
+            default_creative_mode,
+            default_story_focus,
+            default_plot_stage,
+            default_story_creation_brief,
+            default_quality_preset,
+            default_quality_notes,
+        } = attributes;
         let now = Utc::now().naive_utc();
         let model = project::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
@@ -287,28 +331,31 @@ impl ProjectService {
         db: &DatabaseConnection,
         project_id: &str,
         user_id: &str,
-        title: Option<&str>,
-        description: Option<&str>,
-        theme: Option<&str>,
-        genre: Option<&str>,
-        status: Option<&str>,
-        workflow_reason: Option<&str>,
-        workflow_related_task_id: Option<&str>,
-        target_words: Option<i32>,
-        world_time_period: Option<&str>,
-        world_location: Option<&str>,
-        world_atmosphere: Option<&str>,
-        world_rules: Option<&str>,
-        chapter_count: Option<i32>,
-        narrative_perspective: Option<&str>,
-        character_count: Option<i32>,
-        default_creative_mode: Option<&str>,
-        default_story_focus: Option<&str>,
-        default_plot_stage: Option<&str>,
-        default_story_creation_brief: Option<&str>,
-        default_quality_preset: Option<&str>,
-        default_quality_notes: Option<&str>,
+        attributes: ProjectUpdateAttributes<'_>,
     ) -> Result<Option<project::Model>, NovelWorkflowError> {
+        let ProjectUpdateAttributes {
+            title,
+            description,
+            theme,
+            genre,
+            status,
+            workflow_reason,
+            workflow_related_task_id,
+            target_words,
+            world_time_period,
+            world_location,
+            world_atmosphere,
+            world_rules,
+            chapter_count,
+            narrative_perspective,
+            character_count,
+            default_creative_mode,
+            default_story_focus,
+            default_plot_stage,
+            default_story_creation_brief,
+            default_quality_preset,
+            default_quality_notes,
+        } = attributes;
         let existing = Self::get(db, project_id, user_id)
             .await
             .map_err(NovelWorkflowError::Internal)?;
@@ -632,18 +679,20 @@ mod tests {
         let model = ProjectService::create(
             db,
             "owner",
-            "Workflow Project",
-            None,
-            None,
-            None,
-            None,
-            Some(100_000),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            ProjectCreateAttributes {
+                title: "Workflow Project",
+                description: Some("Original description"),
+                theme: Some("Original theme"),
+                genre: None,
+                outline_mode: None,
+                target_words: Some(100_000),
+                default_creative_mode: None,
+                default_story_focus: None,
+                default_plot_stage: None,
+                default_story_creation_brief: None,
+                default_quality_preset: None,
+                default_quality_notes: None,
+            },
         )
         .await
         .expect("create project fixture");
@@ -663,8 +712,15 @@ mod tests {
         reason: Option<&str>,
     ) -> Result<Option<project::Model>, NovelWorkflowError> {
         ProjectService::update(
-            db, project_id, "owner", title, None, None, None, status, reason, None, None, None,
-            None, None, None, None, None, None, None, None, None, None, None, None,
+            db,
+            project_id,
+            "owner",
+            ProjectUpdateAttributes {
+                title,
+                status,
+                workflow_reason: reason,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -688,18 +744,20 @@ mod tests {
         let created = ProjectService::create(
             &db,
             "owner",
-            "Simple",
-            None,
-            None,
-            None,
-            None,
-            Some(80_000),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            ProjectCreateAttributes {
+                title: "Simple",
+                description: None,
+                theme: None,
+                genre: None,
+                outline_mode: None,
+                target_words: Some(80_000),
+                default_creative_mode: None,
+                default_story_focus: None,
+                default_plot_stage: None,
+                default_story_creation_brief: None,
+                default_quality_preset: None,
+                default_quality_notes: None,
+            },
         )
         .await
         .expect("create simple project");
@@ -729,6 +787,11 @@ mod tests {
             .expect("owned project");
         assert_eq!(metadata_only.title, "Renamed");
         assert_eq!(metadata_only.status, " Planning ");
+        assert_eq!(
+            metadata_only.description.as_deref(),
+            Some("Original description")
+        );
+        assert_eq!(metadata_only.theme.as_deref(), Some("Original theme"));
 
         let canonical = update_project(&db, &project.id, None, Some("planning"), None)
             .await

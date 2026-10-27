@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use axum::{
     extract::{Extension, Path},
@@ -17,7 +17,7 @@ use crate::{
         schedule_owned_novel_book_autopilot_tick, NovelBookAutopilotTaskScheduleError,
         NovelBookAutopilotTaskScheduleOutcome,
     },
-    models::{novel_autopilot_run, novel_autopilot_step_run},
+    models::{novel_autopilot_human_decision, novel_autopilot_run, novel_autopilot_step_run},
     services::{
         auth::Claims,
         book_import_service::BookImportService,
@@ -25,10 +25,13 @@ use crate::{
         novel_autopilot::{
             coordinator::{NovelAutopilotNextTickLease, HUMAN_DECISION_CANDIDATE_UNAVAILABLE},
             repository::{
-                CreateNovelAutopilotRun, NovelAutopilotRepository, NovelAutopilotRepositoryError,
+                ApplyNovelAutopilotHumanDecision, CreateNovelAutopilotRun,
+                NovelAutopilotHumanDecisionGuidance, NovelAutopilotRepository,
+                NovelAutopilotRepositoryError,
             },
             types::{
-                NovelAutopilotPrivateSnapshot, NovelAutopilotRunConfig, NovelAutopilotRunStatus,
+                NovelAutopilotHumanDecision, NovelAutopilotPrivateSnapshot,
+                NovelAutopilotRunConfig, NovelAutopilotRunStatus,
             },
         },
         project_service::ProjectService,
@@ -48,6 +51,30 @@ const MAX_GUIDANCE_CHARS: usize = 4_000;
 
 type ApiError = (StatusCode, Json<Value>);
 type ApiResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+#[derive(Clone)]
+pub(crate) struct NovelAutopilotDispatchRuntime {
+    registry: TaskRegistry,
+    stream_hub: TaskStreamHub,
+    book_import_service: Arc<BookImportService>,
+    candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+}
+
+impl NovelAutopilotDispatchRuntime {
+    pub(crate) fn new(
+        registry: TaskRegistry,
+        stream_hub: TaskStreamHub,
+        book_import_service: Arc<BookImportService>,
+        candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+    ) -> Self {
+        Self {
+            registry,
+            stream_hub,
+            book_import_service,
+            candidate_gateway_config,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,41 +104,18 @@ struct GuidanceRequest {
     guidance: String,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum HumanDecision {
-    Accept,
-    Retry,
-    Repair,
-    Stop,
-}
-
-impl HumanDecision {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Accept => "accept",
-            Self::Retry => "retry",
-            Self::Repair => "repair",
-            Self::Stop => "stop",
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HumanDecisionRequest {
     expected_version: i64,
-    decision: HumanDecision,
+    decision: NovelAutopilotHumanDecision,
     guidance: Option<String>,
 }
 
 async fn create_run(
     Extension(claims): Extension<Claims>,
     Extension(db): Extension<DatabaseConnection>,
-    Extension(registry): Extension<TaskRegistry>,
-    Extension(stream_hub): Extension<TaskStreamHub>,
-    Extension(book_import_service): Extension<Arc<BookImportService>>,
-    Extension(candidate_gateway_config): Extension<ChapterCandidateRouteGatewayConfig>,
+    Extension(dispatch_runtime): Extension<NovelAutopilotDispatchRuntime>,
     Path(project_id): Path<String>,
     Json(request): Json<CreateRunRequest>,
 ) -> ApiResult {
@@ -140,14 +144,11 @@ async fn create_run(
     .await
     .map_err(map_repository_error)?;
 
-    let task = if run_needs_dispatch_retry(&created.run, &registry).await {
+    let task = if run_needs_dispatch_retry(&created.run, &dispatch_runtime.registry).await {
         Some(
             create_run_task(
                 db.clone(),
-                registry,
-                stream_hub,
-                book_import_service,
-                candidate_gateway_config,
+                dispatch_runtime,
                 &claims.sub,
                 &created.run,
                 None,
@@ -210,6 +211,10 @@ async fn list_steps(
     let steps = NovelAutopilotRepository::list_steps_owned(&db, &path.run_id, &claims.sub)
         .await
         .map_err(map_repository_error)?;
+    let human_decisions =
+        NovelAutopilotRepository::list_human_decisions_owned(&db, &path.run_id, &claims.sub)
+            .await
+            .map_err(map_repository_error)?;
     let candidate_id = match steps.last() {
         Some(step) => NovelAutopilotRepository::find_waiting_chapter_candidate_id(
             &db,
@@ -231,6 +236,10 @@ async fn list_steps(
                         .filter(|candidate_id| step.id.as_str() == *candidate_id);
                     step_view(step, step_candidate_id)
                 })
+                .collect::<Vec<_>>(),
+            "human_decisions": human_decisions
+                .iter()
+                .map(human_decision_view)
                 .collect::<Vec<_>>(),
         })),
     ))
@@ -268,16 +277,13 @@ async fn pause_run(
 async fn resume_run(
     Extension(claims): Extension<Claims>,
     Extension(db): Extension<DatabaseConnection>,
-    Extension(registry): Extension<TaskRegistry>,
-    Extension(stream_hub): Extension<TaskStreamHub>,
-    Extension(book_import_service): Extension<Arc<BookImportService>>,
-    Extension(candidate_gateway_config): Extension<ChapterCandidateRouteGatewayConfig>,
+    Extension(dispatch_runtime): Extension<NovelAutopilotDispatchRuntime>,
     Path(path): Path<ProjectRunPath>,
     Json(request): Json<VersionedControlRequest>,
 ) -> ApiResult {
     let current = find_scoped_run(&db, &path, &claims.sub).await?;
     let run = if current.version == request.expected_version
-        && run_needs_dispatch_retry(&current, &registry).await
+        && run_needs_dispatch_retry(&current, &dispatch_runtime.registry).await
     {
         current
     } else {
@@ -291,17 +297,7 @@ async fn resume_run(
         .await
         .map_err(map_repository_error)?
     };
-    let task = create_run_task(
-        db.clone(),
-        registry.clone(),
-        stream_hub.clone(),
-        book_import_service,
-        candidate_gateway_config,
-        &claims.sub,
-        &run,
-        None,
-    )
-    .await?;
+    let task = create_run_task(db.clone(), dispatch_runtime, &claims.sub, &run, None).await?;
     let run = NovelAutopilotRepository::find_owned(&db, &run.id, &claims.sub)
         .await
         .map_err(map_repository_error)?;
@@ -365,13 +361,41 @@ async fn update_guidance(
 async fn submit_decision(
     Extension(claims): Extension<Claims>,
     Extension(db): Extension<DatabaseConnection>,
-    Extension(registry): Extension<TaskRegistry>,
-    Extension(stream_hub): Extension<TaskStreamHub>,
-    Extension(book_import_service): Extension<Arc<BookImportService>>,
-    Extension(candidate_gateway_config): Extension<ChapterCandidateRouteGatewayConfig>,
+    Extension(dispatch_runtime): Extension<NovelAutopilotDispatchRuntime>,
     Path(path): Path<ProjectRunPath>,
     Json(request): Json<HumanDecisionRequest>,
 ) -> ApiResult {
+    submit_decision_with_scheduler(
+        claims,
+        db,
+        dispatch_runtime,
+        path,
+        request,
+        |db, dispatch_runtime, user_id, run, decision| async move {
+            create_run_task(db, dispatch_runtime, &user_id, &run, Some(decision)).await
+        },
+    )
+    .await
+}
+
+async fn submit_decision_with_scheduler<Schedule, ScheduleFuture>(
+    claims: Claims,
+    db: DatabaseConnection,
+    dispatch_runtime: NovelAutopilotDispatchRuntime,
+    path: ProjectRunPath,
+    request: HumanDecisionRequest,
+    schedule: Schedule,
+) -> ApiResult
+where
+    Schedule: FnOnce(
+        DatabaseConnection,
+        NovelAutopilotDispatchRuntime,
+        String,
+        novel_autopilot_run::Model,
+        NovelAutopilotHumanDecision,
+    ) -> ScheduleFuture,
+    ScheduleFuture: Future<Output = Result<Value, ApiError>>,
+{
     let current = find_scoped_run(&db, &path, &claims.sub).await?;
     if current.status != NovelAutopilotRunStatus::WaitingHuman.as_str() {
         return Err(conflict_error(
@@ -380,57 +404,44 @@ async fn submit_decision(
         ));
     }
 
-    if matches!(request.decision, HumanDecision::Accept) {
-        ensure_accept_decision_available(&db, &path, &claims.sub, &current).await?;
+    if matches!(request.decision, NovelAutopilotHumanDecision::Accept) {
+        ensure_accept_decision_available(&db, &path, &claims.sub).await?;
     }
 
-    let mut expected_version = request.expected_version;
-    if let Some(guidance) = request
+    let guidance = if let Some(guidance) = request
         .guidance
         .as_deref()
-        .filter(|_| !matches!(request.decision, HumanDecision::Stop))
+        .filter(|_| !matches!(request.decision, NovelAutopilotHumanDecision::Stop))
     {
         let guidance = normalize_guidance(guidance)?;
         let digest = digest_normalized_guidance(&guidance);
-        let updated = NovelAutopilotRepository::update_guidance(
-            &db,
-            &path.run_id,
-            &claims.sub,
-            expected_version,
-            &guidance,
-            &digest,
-        )
-        .await
-        .map_err(map_repository_error)?;
-        expected_version = updated.version;
-    }
-
-    let target = match request.decision {
-        HumanDecision::Stop => NovelAutopilotRunStatus::Cancelled,
-        HumanDecision::Accept | HumanDecision::Retry | HumanDecision::Repair => {
-            NovelAutopilotRunStatus::Queued
-        }
+        Some(NovelAutopilotHumanDecisionGuidance {
+            content: guidance,
+            digest,
+        })
+    } else {
+        None
     };
-    let run = NovelAutopilotRepository::transition_owned(
+    let run = NovelAutopilotRepository::apply_human_decision_owned(
         &db,
-        &path.run_id,
-        &claims.sub,
-        expected_version,
-        target,
+        ApplyNovelAutopilotHumanDecision {
+            run_id: path.run_id.clone(),
+            user_id: claims.sub.clone(),
+            expected_version: request.expected_version,
+            decision: request.decision,
+            guidance,
+        },
     )
     .await
     .map_err(map_repository_error)?;
 
-    let task = if target == NovelAutopilotRunStatus::Queued {
-        match create_run_task(
+    let task = if !matches!(request.decision, NovelAutopilotHumanDecision::Stop) {
+        match schedule(
             db.clone(),
-            registry,
-            stream_hub,
-            book_import_service,
-            candidate_gateway_config,
-            &claims.sub,
-            &run,
-            Some(request.decision),
+            dispatch_runtime,
+            claims.sub.clone(),
+            run.clone(),
+            request.decision,
         )
         .await
         {
@@ -463,7 +474,6 @@ async fn ensure_accept_decision_available(
     db: &DatabaseConnection,
     path: &ProjectRunPath,
     user_id: &str,
-    run: &novel_autopilot_run::Model,
 ) -> Result<(), ApiError> {
     let latest_step = NovelAutopilotRepository::list_steps_owned(db, &path.run_id, user_id)
         .await
@@ -479,11 +489,7 @@ async fn ensure_accept_decision_available(
         .map_err(map_repository_error)?,
         None => None,
     };
-    let periodic_gate_without_candidate = run.last_error_code.is_none()
-        && latest_step
-            .as_ref()
-            .is_some_and(|step| step.error_code.is_none());
-    if candidate_id.is_some() || periodic_gate_without_candidate {
+    if candidate_id.is_some() {
         return Ok(());
     }
     Err(conflict_error(
@@ -508,10 +514,7 @@ async fn find_scoped_run(
 
 pub(crate) fn spawn_startup_reconciliation(
     db: DatabaseConnection,
-    registry: TaskRegistry,
-    stream_hub: TaskStreamHub,
-    book_import_service: Arc<BookImportService>,
-    candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+    dispatch_runtime: NovelAutopilotDispatchRuntime,
 ) {
     tokio::spawn(async move {
         let runs = match NovelAutopilotRepository::list_startup_recoverable(&db).await {
@@ -560,10 +563,7 @@ pub(crate) fn spawn_startup_reconciliation(
 
             match create_run_task(
                 db.clone(),
-                registry.clone(),
-                stream_hub.clone(),
-                book_import_service.clone(),
-                candidate_gateway_config.clone(),
+                dispatch_runtime.clone(),
                 &recovered.user_id,
                 &recovered,
                 None,
@@ -623,21 +623,18 @@ fn run_task_lease(user_id: &str, run: &novel_autopilot_run::Model) -> NovelAutop
 
 async fn create_run_task(
     db: DatabaseConnection,
-    registry: TaskRegistry,
-    stream_hub: TaskStreamHub,
-    book_import_service: Arc<BookImportService>,
-    candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+    dispatch_runtime: NovelAutopilotDispatchRuntime,
     user_id: &str,
     run: &novel_autopilot_run::Model,
-    decision: Option<HumanDecision>,
+    decision: Option<NovelAutopilotHumanDecision>,
 ) -> Result<Value, ApiError> {
     let lease = run_task_lease(user_id, run);
     match schedule_owned_novel_book_autopilot_tick(
         db,
-        registry,
-        stream_hub,
-        book_import_service,
-        candidate_gateway_config,
+        dispatch_runtime.registry,
+        dispatch_runtime.stream_hub,
+        dispatch_runtime.book_import_service,
+        dispatch_runtime.candidate_gateway_config,
         &lease,
         decision.as_ref().map(|decision| (*decision).as_str()),
     )
@@ -661,6 +658,20 @@ async fn create_run_task(
             Err(internal_error())
         }
     }
+}
+
+fn human_decision_view(decision: &novel_autopilot_human_decision::Model) -> Value {
+    json!({
+        "id": decision.id,
+        "decision": decision.decision,
+        "source_step_id": decision.source_step_id,
+        "run_version_before": decision.run_version_before,
+        "run_version_after": decision.run_version_after,
+        "run_epoch_before": decision.run_epoch_before,
+        "run_epoch_after": decision.run_epoch_after,
+        "has_guidance": decision.guidance_digest.is_some(),
+        "created_at": utc_rfc3339(decision.created_at),
+    })
 }
 
 async fn cancel_runtime_if_present(
@@ -692,6 +703,7 @@ fn digest_normalized_guidance(guidance: &str) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+#[cfg(test)]
 fn digest_guidance(guidance: &str) -> Result<String, ApiError> {
     normalize_guidance(guidance).map(|guidance| digest_normalized_guidance(&guidance))
 }
@@ -885,7 +897,10 @@ pub fn routes() -> Router {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     use axum::{
         extract::{Extension, Path},
@@ -901,17 +916,18 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::{
-        cancel_run, create_run, digest_guidance, get_run, list_runs, list_steps, pause_run,
-        resume_run, run_needs_dispatch_retry, run_view, step_view, submit_decision, utc_rfc3339,
-        CreateRunRequest, HumanDecision, HumanDecisionRequest, ProjectRunPath,
+        cancel_run, create_run, digest_guidance, get_run, human_decision_view, list_runs,
+        list_steps, pause_run, resume_run, run_needs_dispatch_retry, run_view, step_view,
+        submit_decision, submit_decision_with_scheduler, utc_rfc3339, CreateRunRequest,
+        HumanDecisionRequest, NovelAutopilotDispatchRuntime, ProjectRunPath,
         VersionedControlRequest,
     };
     use crate::{
-        api::background_tasks::{
-            best_effort_wait_for_human_after_schedule_failure, cancel_task_runtime,
-            schedule_owned_novel_book_autopilot_tick,
+        api::background_tasks::{cancel_task_runtime, schedule_owned_novel_book_autopilot_tick},
+        models::{
+            chapter_draft_attempt, novel_autopilot_human_decision, novel_autopilot_run,
+            novel_autopilot_step_run, project,
         },
-        models::{chapter_draft_attempt, novel_autopilot_run, novel_autopilot_step_run, project},
         services::{
             auth::Claims,
             book_import_service::BookImportService,
@@ -919,7 +935,10 @@ mod tests {
             novel_autopilot::{
                 coordinator::NovelAutopilotNextTickLease,
                 repository::{CreateNovelAutopilotRun, NovelAutopilotRepository},
-                types::{NovelAutopilotPrivateSnapshot, NovelAutopilotRunConfig},
+                types::{
+                    NovelAutopilotHumanDecision, NovelAutopilotPrivateSnapshot,
+                    NovelAutopilotRunConfig, NovelAutopilotRunStatus,
+                },
             },
         },
         tasks::{
@@ -1017,8 +1036,22 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
+        let human_decision = novel_autopilot_human_decision::Model {
+            id: "decision-1".into(),
+            run_id: "run-1".into(),
+            actor_user_id: "secret-user".into(),
+            source_step_id: Some("step-1".into()),
+            decision: "repair".into(),
+            guidance_digest: Some("sha256:private-guidance".into()),
+            run_version_before: 2,
+            run_version_after: 4,
+            run_epoch_before: 1,
+            run_epoch_after: 3,
+            created_at: now,
+        };
         let run_payload = run_view(&run);
         let step_payload = step_view(&step, Some("step-1"));
+        let decision_payload = human_decision_view(&human_decision);
         assert_eq!(run_payload["max_step_attempts"], json!(3));
         assert_eq!(run_payload["run_book_review"], json!(true));
         assert_eq!(run_payload["run_book_polish"], json!(true));
@@ -1052,6 +1085,37 @@ mod tests {
             .expect("step started_at string")
             .ends_with('Z'));
         assert_eq!(step_payload["candidate_id"], json!("step-1"));
+        assert_eq!(decision_payload["decision"], json!("repair"));
+        assert_eq!(decision_payload["source_step_id"], json!("step-1"));
+        assert_eq!(decision_payload["run_version_before"], json!(2));
+        assert_eq!(decision_payload["run_version_after"], json!(4));
+        assert_eq!(decision_payload["run_epoch_before"], json!(1));
+        assert_eq!(decision_payload["run_epoch_after"], json!(3));
+        assert_eq!(decision_payload["has_guidance"], json!(true));
+        assert!(decision_payload["created_at"]
+            .as_str()
+            .expect("decision created_at string")
+            .ends_with('Z'));
+        let decision_fields = decision_payload
+            .as_object()
+            .expect("decision payload object")
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            decision_fields,
+            std::collections::BTreeSet::from([
+                "created_at",
+                "decision",
+                "has_guidance",
+                "id",
+                "run_epoch_after",
+                "run_epoch_before",
+                "run_version_after",
+                "run_version_before",
+                "source_step_id",
+            ])
+        );
         assert!(run_payload["paused_at"].is_null());
         assert!(run_payload["completed_at"].is_null());
         assert!(step_payload["completed_at"].is_null());
@@ -1070,6 +1134,12 @@ mod tests {
         for forbidden in ["input_digest", "result_digest"] {
             assert!(
                 step_payload.get(forbidden).is_none(),
+                "must hide {forbidden}"
+            );
+        }
+        for forbidden in ["actor_user_id", "guidance_digest"] {
+            assert!(
+                decision_payload.get(forbidden).is_none(),
                 "must hide {forbidden}"
             );
         }
@@ -1092,6 +1162,11 @@ mod tests {
         )
         .await
         .expect("create novel autopilot step runs table");
+        db.execute(
+            builder.build(&schema.create_table_from_entity(novel_autopilot_human_decision::Entity)),
+        )
+        .await
+        .expect("create novel autopilot human decisions table");
         db.execute(builder.build(&schema.create_table_from_entity(chapter_draft_attempt::Entity)))
             .await
             .expect("create chapter draft attempts table");
@@ -1149,6 +1224,15 @@ mod tests {
         }
     }
 
+    fn dispatch_runtime(registry: TaskRegistry) -> NovelAutopilotDispatchRuntime {
+        NovelAutopilotDispatchRuntime::new(
+            registry,
+            TaskStreamHub::new(),
+            Arc::new(BookImportService::new()),
+            gateway_config(),
+        )
+    }
+
     async fn seed_run(
         db: &DatabaseConnection,
         project_id: &str,
@@ -1166,6 +1250,32 @@ mod tests {
         .await
         .expect("create active run")
         .run
+    }
+
+    async fn seed_waiting_human_run(
+        db: &DatabaseConnection,
+        project_id: &str,
+        user_id: &str,
+    ) -> novel_autopilot_run::Model {
+        let queued = seed_run(db, project_id, user_id).await;
+        let running = NovelAutopilotRepository::transition_owned(
+            db,
+            &queued.id,
+            user_id,
+            queued.version,
+            NovelAutopilotRunStatus::Running,
+        )
+        .await
+        .expect("start human decision run");
+        NovelAutopilotRepository::transition_owned(
+            db,
+            &running.id,
+            user_id,
+            running.version,
+            NovelAutopilotRunStatus::WaitingHuman,
+        )
+        .await
+        .expect("enter human decision gate")
     }
 
     #[tokio::test]
@@ -1269,28 +1379,131 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decision_schedule_failure_restores_waiting_human_for_retry() {
+    async fn decision_handler_schedule_failure_preserves_audit_and_restores_waiting_human() {
         let db = setup_api_db().await;
         insert_project(&db, "project-decision-retry", "owner-decision-retry").await;
-        let run = seed_run(&db, "project-decision-retry", "owner-decision-retry").await;
-        let lease = super::run_task_lease("owner-decision-retry", &run);
+        let waiting =
+            seed_waiting_human_run(&db, "project-decision-retry", "owner-decision-retry").await;
+        let registry = TaskRegistry::new();
+        let schedule_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&schedule_calls);
 
-        best_effort_wait_for_human_after_schedule_failure(
-            &db,
-            &lease,
-            "novel_autopilot_task_schedule_failed",
+        let error = submit_decision_with_scheduler(
+            claims("owner-decision-retry"),
+            db.clone(),
+            dispatch_runtime(registry.clone()),
+            ProjectRunPath {
+                project_id: "project-decision-retry".to_string(),
+                run_id: waiting.id.clone(),
+            },
+            HumanDecisionRequest {
+                expected_version: waiting.version,
+                decision: NovelAutopilotHumanDecision::Retry,
+                guidance: None,
+            },
+            move |_, _, _, _, decision| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(decision, NovelAutopilotHumanDecision::Retry);
+                std::future::ready(Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "code": "injected_decision_schedule_failure",
+                        "detail": "injected scheduler failure",
+                    })),
+                )))
+            },
         )
-        .await;
+        .await
+        .expect_err("injected scheduler failure must reach the decision handler");
+        assert_error(
+            error,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "injected_decision_schedule_failure",
+        );
+        assert_eq!(schedule_calls.load(Ordering::SeqCst), 1);
+        assert!(registry.all_records().await.is_empty());
 
-        let recovered = NovelAutopilotRepository::find_owned(&db, &run.id, "owner-decision-retry")
-            .await
-            .expect("load compensated run");
+        let recovered =
+            NovelAutopilotRepository::find_owned(&db, &waiting.id, "owner-decision-retry")
+                .await
+                .expect("load compensated run");
         assert_eq!(
             recovered.status,
-            crate::services::novel_autopilot::types::NovelAutopilotRunStatus::WaitingHuman.as_str()
+            NovelAutopilotRunStatus::WaitingHuman.as_str()
         );
-        assert_eq!(recovered.version, run.version + 1);
+        assert_eq!(recovered.version, waiting.version + 2);
+        assert_eq!(recovered.epoch, waiting.epoch + 1);
         assert!(recovered.active_background_task_id.is_none());
+        let decisions = NovelAutopilotRepository::list_human_decisions_owned(
+            &db,
+            &waiting.id,
+            "owner-decision-retry",
+        )
+        .await
+        .expect("list decision after schedule recovery");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].decision, "retry");
+        assert_eq!(decisions[0].run_version_before, waiting.version);
+        assert_eq!(decisions[0].run_version_after, waiting.version + 1);
+        assert_eq!(decisions[0].run_epoch_before, waiting.epoch);
+        assert_eq!(decisions[0].run_epoch_after, waiting.epoch + 1);
+    }
+
+    #[tokio::test]
+    async fn stop_decision_handler_persists_audit_without_scheduling_task() {
+        let db = setup_api_db().await;
+        insert_project(&db, "project-decision-stop", "owner-decision-stop").await;
+        let waiting =
+            seed_waiting_human_run(&db, "project-decision-stop", "owner-decision-stop").await;
+        let registry = TaskRegistry::new();
+
+        let response = submit_decision(
+            Extension(claims("owner-decision-stop")),
+            Extension(db.clone()),
+            Extension(dispatch_runtime(registry.clone())),
+            Path(ProjectRunPath {
+                project_id: "project-decision-stop".to_string(),
+                run_id: waiting.id.clone(),
+            }),
+            Json(HumanDecisionRequest {
+                expected_version: waiting.version,
+                decision: NovelAutopilotHumanDecision::Stop,
+                guidance: Some("stop must not persist this guidance".to_string()),
+            }),
+        )
+        .await
+        .expect("stop decision must complete without scheduling");
+
+        assert_eq!(response.0, StatusCode::OK);
+        assert_eq!(response.1 .0["run"]["status"], json!("cancelled"));
+        assert_eq!(response.1 .0["background_task"], Value::Null);
+        assert!(registry.all_records().await.is_empty());
+
+        let cancelled =
+            NovelAutopilotRepository::find_owned(&db, &waiting.id, "owner-decision-stop")
+                .await
+                .expect("load stopped run");
+        assert_eq!(
+            cancelled.status,
+            NovelAutopilotRunStatus::Cancelled.as_str()
+        );
+        assert_eq!(cancelled.version, waiting.version + 1);
+        assert_eq!(cancelled.epoch, waiting.epoch + 1);
+        assert!(cancelled.active_background_task_id.is_none());
+        assert!(cancelled.active_scope_key.is_none());
+        assert!(cancelled.current_step.is_none());
+        assert!(cancelled.guidance_digest.is_none());
+
+        let decisions = NovelAutopilotRepository::list_human_decisions_owned(
+            &db,
+            &waiting.id,
+            "owner-decision-stop",
+        )
+        .await
+        .expect("list stop decision");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].decision, "stop");
+        assert!(decisions[0].guidance_digest.is_none());
     }
 
     #[tokio::test]
@@ -1359,6 +1572,7 @@ mod tests {
         .await
         .expect("owner should list run steps");
         assert_eq!(steps.1 .0["items"], json!([]));
+        assert_eq!(steps.1 .0["human_decisions"], json!([]));
 
         let hidden_list = list_runs(
             Extension(claims("attacker-1")),
@@ -1389,6 +1603,22 @@ mod tests {
             "novel_autopilot_run_not_found",
         );
 
+        let hidden_steps = list_steps(
+            Extension(claims("attacker-1")),
+            Extension(db.clone()),
+            Path(ProjectRunPath {
+                project_id: "project-1".to_string(),
+                run_id: run.id.clone(),
+            }),
+        )
+        .await
+        .expect_err("non-owner must not read decision history");
+        assert_error(
+            hidden_steps,
+            StatusCode::NOT_FOUND,
+            "novel_autopilot_run_not_found",
+        );
+
         let wrong_project = get_run(
             Extension(claims("owner-1")),
             Extension(db),
@@ -1414,10 +1644,7 @@ mod tests {
         let error = create_run(
             Extension(claims("attacker-1")),
             Extension(db.clone()),
-            Extension(TaskRegistry::new()),
-            Extension(TaskStreamHub::new()),
-            Extension(Arc::new(BookImportService::new())),
-            Extension(gateway_config()),
+            Extension(dispatch_runtime(TaskRegistry::new())),
             Path("project-1".to_string()),
             Json(CreateRunRequest {
                 config: NovelAutopilotRunConfig::default(),
@@ -1472,14 +1699,11 @@ mod tests {
         let invalid_decision = submit_decision(
             Extension(claims("owner-1")),
             Extension(db.clone()),
-            Extension(TaskRegistry::new()),
-            Extension(TaskStreamHub::new()),
-            Extension(Arc::new(BookImportService::new())),
-            Extension(gateway_config()),
+            Extension(dispatch_runtime(TaskRegistry::new())),
             Path(path()),
             Json(HumanDecisionRequest {
                 expected_version: run.version,
-                decision: HumanDecision::Accept,
+                decision: NovelAutopilotHumanDecision::Accept,
                 guidance: None,
             }),
         )
@@ -1572,7 +1796,7 @@ mod tests {
             input_digest: Set("sha256:test-input".to_string()),
             result_digest: Set(None),
             quality_decision: Set(Some("manual_review".to_string())),
-            error_code: Set(Some("chapter_analysis_provider_failed".to_string())),
+            error_code: Set(None),
             started_at: Set(Some(now)),
             completed_at: Set(Some(now)),
             created_at: Set(now),
@@ -1585,17 +1809,14 @@ mod tests {
         let error = submit_decision(
             Extension(claims("owner-no-candidate")),
             Extension(db.clone()),
-            Extension(TaskRegistry::new()),
-            Extension(TaskStreamHub::new()),
-            Extension(Arc::new(BookImportService::new())),
-            Extension(gateway_config()),
+            Extension(dispatch_runtime(TaskRegistry::new())),
             Path(ProjectRunPath {
                 project_id: "project-no-candidate".to_string(),
                 run_id: waiting.id.clone(),
             }),
             Json(HumanDecisionRequest {
                 expected_version: waiting.version,
-                decision: HumanDecision::Accept,
+                decision: NovelAutopilotHumanDecision::Accept,
                 guidance: None,
             }),
         )
@@ -1613,6 +1834,13 @@ mod tests {
                 .expect("reload waiting run");
         assert_eq!(unchanged.status, "waiting_human");
         assert_eq!(unchanged.version, waiting.version);
+        assert_eq!(
+            novel_autopilot_human_decision::Entity::find()
+                .count(&db)
+                .await
+                .expect("count rejected accept audits"),
+            0
+        );
     }
 
     #[tokio::test]
@@ -1624,10 +1852,7 @@ mod tests {
         let resumed = resume_run(
             Extension(claims("owner-1")),
             Extension(db),
-            Extension(TaskRegistry::new()),
-            Extension(TaskStreamHub::new()),
-            Extension(Arc::new(BookImportService::new())),
-            Extension(gateway_config()),
+            Extension(dispatch_runtime(TaskRegistry::new())),
             Path(ProjectRunPath {
                 project_id: "project-1".to_string(),
                 run_id: run.id,

@@ -22,7 +22,8 @@ import {
   ReloadOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
-import { chapterApi } from '../services/modularApi';
+import { chapterApi } from '../services/modules/chapters';
+import { trackedChapterPartialRegenerationApi } from '../features/chapters/workflows/trackedRegenerationClient';
 
 const { TextArea } = Input;
 const { Paragraph, Text } = Typography;
@@ -200,7 +201,7 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
     abortControllerRef.current = new AbortController();
 
     try {
-      const result = await chapterApi.partialRegenerateInBackground(
+      const result = await trackedChapterPartialRegenerationApi.partialRegenerateInBackground(
         chapterId,
         {
           selected_text: selectedText,

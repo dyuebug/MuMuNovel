@@ -3,8 +3,8 @@ import type { MutableRefObject } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Card, Tag, Button, Space, message, Typography, theme, Row, Col } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
-import axios from 'axios';
 import type { Node, Edge } from '@xyflow/react';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
 import {
   buildCareerNameMap,
   buildEdgeCategoryOptions,
@@ -16,22 +16,45 @@ import {
   type CareerItem,
   type CareerListResponse,
   type CharacterDetail,
-  type CharacterListResponse,
   type GraphData,
   type RelationshipGraphThemeToken,
   type RelationshipType,
 } from '../components/relationship-graph/types';
 import WorkflowEntryFallback from '../components/WorkflowEntryFallback';
 import { designDisplayFont } from '../theme/themeConfig';
+import { createCompletedTaskRefreshRegistration } from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
+import { silentRequestConfig } from '../services/core/httpClient';
+import { characterApi } from '../services/modules/characters';
+import { relationshipApi } from '../services/modules/relationships';
+import { invalidateProjectCareers, loadProjectCareers } from '../services/projectCareers';
 
 const { Text, Title, Paragraph } = Typography;
 const RelationshipGraphCanvas = lazy(() => import('../components/relationship-graph/RelationshipGraphCanvas'));
 const RelationshipGraphDetailPanel = lazy(() => import('../components/relationship-graph/RelationshipGraphDetailPanel'));
+const RELATIONSHIP_GRAPH_REFRESH_KEY_PREFIX = 'background-task-refresh:relationship-graph:';
+const RELATIONSHIP_GRAPH_REFRESH_RETRY_DELAY_MS = 2_000;
+const relationshipGraphRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+  RELATIONSHIP_GRAPH_REFRESH_KEY_PREFIX,
+  (task) => (
+    isNovelAutopilotDataTaskType(task.taskType)
+    || task.taskType === 'character_generate'
+    || task.taskType === 'organization_generate'
+    || task.taskType === 'careers_generate_system'
+    || task.taskType === 'wizard_characters'
+    || task.taskType === 'wizard_career_system'
+  ),
+);
+const selectCompletedRelationshipGraphRefreshSignature = relationshipGraphRefreshRegistration.selectSignature;
 
 export default function RelationshipGraph() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const { token } = theme.useToken();
+  const completedRefreshSignature = useBackgroundTaskStore(
+    (state) => selectCompletedRelationshipGraphRefreshSignature(state.tasks, projectId),
+  );
 
   const graphTheme = useMemo<RelationshipGraphThemeToken>(
     () => ({
@@ -156,41 +179,47 @@ export default function RelationshipGraph() {
   }, []);
 
   useEffect(() => {
-    if (projectId) {
-      void loadRelationshipTypes();
+    if (!projectId) {
+      return;
     }
-  }, [projectId]);
-
-  const loadRelationshipTypes = async () => {
     const requestId = beginRequest(relationshipTypesRequestIdRef);
 
-    try {
-      const res = await axios.get('/api/relationships/types');
-      if (!isRequestActive(relationshipTypesRequestIdRef, requestId)) {
-        return;
+    const loadRelationshipTypes = async () => {
+      try {
+        const nextRelationshipTypes = await relationshipApi.getRelationshipTypes<RelationshipType>(
+          silentRequestConfig(),
+        );
+        if (!isRequestActive(relationshipTypesRequestIdRef, requestId)) {
+          return;
+        }
+        setRelationshipTypes(nextRelationshipTypes);
+      } catch (error) {
+        if (!isRequestActive(relationshipTypesRequestIdRef, requestId)) {
+          return;
+        }
+        console.error('加载关系类型失败', error);
       }
-      setRelationshipTypes(res.data || []);
-    } catch (error) {
-      if (!isRequestActive(relationshipTypesRequestIdRef, requestId)) {
-        return;
-      }
-      console.error('加载关系类型失败', error);
-    }
-  };
+    };
 
-  const loadGraphData = useCallback(async () => {
+    void loadRelationshipTypes();
+  }, [projectId]);
+
+  const loadGraphData = useCallback(async ({ throwOnError = false }: { throwOnError?: boolean } = {}) => {
     if (!projectId || relationshipTypes.length === 0) return;
 
     const requestId = beginRequest(graphRequestIdRef);
     setLoading(true);
     try {
       const auxiliaryDataPromise = Promise.allSettled([
-        axios.get('/api/characters', { params: { project_id: projectId } }),
-        axios.get('/api/careers', { params: { project_id: projectId } }),
+        characterApi.getCharacters(projectId, silentRequestConfig()),
+        loadProjectCareers(projectId),
       ]);
 
       const [graphRes, layoutModule, graphBuilderModule] = await Promise.all([
-        axios.get(`/api/relationships/graph/${projectId}`),
+        relationshipApi.getRelationshipGraph<GraphData>(
+          projectId,
+          silentRequestConfig(),
+        ),
         import('../components/relationship-graph/layout'),
         import('../components/relationship-graph/buildGraph'),
       ]);
@@ -199,7 +228,7 @@ export default function RelationshipGraph() {
         return;
       }
 
-      const data = graphRes.data as GraphData;
+      const data = graphRes;
       const buildGraph = graphBuilderModule.buildRelationshipGraph;
       applyGraphBuildResult(buildGraph({
         projectId,
@@ -218,10 +247,13 @@ export default function RelationshipGraph() {
       }
 
       const characters = charactersResult.status === 'fulfilled'
-        ? ((charactersResult.value.data as CharacterListResponse)?.items || [])
+        ? charactersResult.value as unknown as CharacterDetail[]
         : [];
       const careersData = careersResult.status === 'fulfilled'
-        ? ((careersResult.value.data as CareerListResponse) || {})
+        ? {
+            main_careers: careersResult.value.mainCareers,
+            sub_careers: careersResult.value.subCareers,
+          } satisfies CareerListResponse
         : {};
 
       if (charactersResult.status === 'rejected') {
@@ -247,17 +279,35 @@ export default function RelationshipGraph() {
       }
       message.error('加载关系图谱失败');
       console.error(error);
+      if (throwOnError) {
+        throw error;
+      }
     } finally {
       if (isRequestActive(graphRequestIdRef, requestId)) {
         setLoading(false);
       }
     }
-  }, [applyGraphBuildResult, projectId, relationshipTypes, graphTheme]);
+  }, [applyGraphBuildResult, graphTheme, projectId, relationshipTypes]);
 
   // 当 relationshipTypes 变化时重新加载图谱数据
   useEffect(() => {
     void loadGraphData();
   }, [loadGraphData]);
+
+  useCompletedTaskRefresh({
+    enabled: Boolean(projectId) && relationshipTypes.length > 0,
+    marker: relationshipGraphRefreshRegistration.marker,
+    signature: completedRefreshSignature,
+    retryDelayMs: RELATIONSHIP_GRAPH_REFRESH_RETRY_DELAY_MS,
+    refresh: async () => {
+      if (!projectId) {
+        return;
+      }
+      invalidateProjectCareers(projectId);
+      await loadGraphData({ throwOnError: true });
+    },
+    onError: (error) => console.error('刷新关系图谱失败:', error),
+  });
 
   const loadNodeDetail = async (nodeId: string) => {
     if (!projectId) return;
@@ -282,11 +332,14 @@ export default function RelationshipGraph() {
     const requestId = beginRequest(detailRequestIdRef);
     setDetailLoading(true);
     try {
-      const res = await axios.get(`/api/characters/${nodeId}`);
+      const character = await characterApi.getCharacter(
+        nodeId,
+        silentRequestConfig(),
+      );
       if (!isRequestActive(detailRequestIdRef, requestId)) {
         return;
       }
-      setNodeDetail(res.data as CharacterDetail);
+      setNodeDetail(character as unknown as CharacterDetail);
     } catch (error) {
       if (!isRequestActive(detailRequestIdRef, requestId)) {
         return;

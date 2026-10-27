@@ -11,7 +11,7 @@ use crate::services::chapter_generation_execution_contract_service::{
 use crate::services::chapter_generation_runtime_service::snapshot_persistence_owner::upsert_chapter_generation_runtime_snapshot;
 use crate::services::chapter_generation_runtime_service::{
     generate_and_persist_single_chapter_content_with_candidate_route_gateway,
-    GeneratedChapterResult,
+    ChapterGenerationRuntimeRequest, GeneratedChapterResult,
 };
 use crate::services::chapter_single_generation_runtime_state_service::{
     build_single_generation_error_terminal_state,
@@ -69,12 +69,15 @@ impl SingleGenerationRuntimeLaunchInput {
             task_id,
             &user_id,
             &chapter_id,
-            target_word_count,
-            provider_payload,
-            &prompt_overrides,
-            ai_config,
-            candidate_gateway_config,
-            role_policy_context,
+            ChapterGenerationRuntimeRequest {
+                ai_config,
+                target_word_count,
+                provider_payload,
+                overrides: &prompt_overrides,
+                additional_guidance: None,
+                gateway_config: candidate_gateway_config,
+                role_policy_context,
+            },
         )
         .await
     }

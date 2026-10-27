@@ -1,13 +1,14 @@
 import { useCallback } from 'react';
-import { chapterApi } from '../../services/modularApi';
+import { chapterApi } from '../../services/modules/chapters';
 import { useStore } from '../../store';
 import {
   loadProjectCollection,
+  type ProjectCollectionRefreshMap,
   type RefreshCollectionOptions,
-} from '../../store/projectCollectionRefresh';
+} from '../projects/collectionRefresh';
 import type { Chapter } from '../../types';
 
-const chapterRefreshPromises = new Map<string, Promise<Chapter[]>>();
+const chapterRefreshPromises: ProjectCollectionRefreshMap<Chapter> = new Map();
 
 export async function loadProjectChapters(projectId?: string, options: RefreshCollectionOptions = {}) {
   return loadProjectCollection<Chapter>({
@@ -23,8 +24,11 @@ export async function loadProjectChapters(projectId?: string, options: RefreshCo
 }
 
 export function useChapterQueries() {
-  const refreshChapters = useCallback(async (projectId?: string) => {
-    return loadProjectChapters(projectId);
+  const refreshChapters = useCallback(async (
+    projectId?: string,
+    options: RefreshCollectionOptions = {},
+  ) => {
+    return loadProjectChapters(projectId, options);
   }, []);
 
   return {

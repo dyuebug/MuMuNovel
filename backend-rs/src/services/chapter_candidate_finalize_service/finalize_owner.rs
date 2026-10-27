@@ -48,14 +48,16 @@ pub(crate) struct ChapterCandidateFinalizeDependencies<
     pub(crate) should_prefer_word_budget_repair_candidate_fn: PreferWordBudgetRepair,
 }
 
-pub(crate) fn build_default_finalize_dependencies() -> ChapterCandidateFinalizeDependencies<
-    impl FnMut(Value, ChapterCandidateFinalizeMetadataContext) -> Value,
-    impl FnMut(Value, Value) -> Value,
-    impl FnMut(Value, i64, i64, Value) -> Value,
-    impl FnMut(Vec<Value>, i64, Option<i64>) -> Value,
-    impl FnMut(Vec<Value>) -> Option<Value>,
-    impl FnMut(Value, Value) -> bool,
-> {
+pub(crate) type ChapterCandidateFinalizeDefaultDependencies = ChapterCandidateFinalizeDependencies<
+    fn(Value, ChapterCandidateFinalizeMetadataContext) -> Value,
+    fn(Value, Value) -> Value,
+    fn(Value, i64, i64, Value) -> Value,
+    fn(Vec<Value>, i64, Option<i64>) -> Value,
+    fn(Vec<Value>) -> Option<Value>,
+    fn(Value, Value) -> bool,
+>;
+
+pub(crate) fn build_default_finalize_dependencies() -> ChapterCandidateFinalizeDefaultDependencies {
     ChapterCandidateFinalizeDependencies {
         build_candidate_selection_metadata_fn:
             |quality_metrics, context: ChapterCandidateFinalizeMetadataContext| {
@@ -182,16 +184,18 @@ where
 
     let mut final_quality_metrics = candidate_view.quality_metrics;
     let provisional_quality_gate_plan = candidate_view.quality_gate_plan;
-    let metadata_context = build_finalize_metadata_context(
-        request,
-        candidates.len() as i64,
-        winner_candidate_index,
-        final_attempt_kind.clone(),
-        final_generation_path.clone(),
+    let metadata_context = ChapterCandidateFinalizeMetadataContext {
+        word_count: candidate_view.word_count,
+        target_word_count: request.target_word_count,
+        candidate_index: winner_candidate_index,
+        candidate_count: candidates.len() as i64,
+        source: request.source.clone(),
+        generation_path: final_generation_path.clone(),
+        attempt_kind: final_attempt_kind.clone(),
         rerank_used,
         word_budget_repair_used,
-        candidate_view.word_count,
-    );
+        winner_candidate_index,
+    };
     let (_selection_metadata, attached_quality_metrics) = build_attached_final_selection_metadata(
         final_quality_metrics,
         &provisional_quality_gate_plan,
@@ -380,30 +384,6 @@ where
         },
     );
     Value::Object(selected_candidate)
-}
-
-fn build_finalize_metadata_context(
-    request: &ChapterCandidateFinalizeRequest,
-    candidate_count: i64,
-    winner_candidate_index: i64,
-    final_attempt_kind: String,
-    final_generation_path: String,
-    rerank_used: bool,
-    word_budget_repair_used: bool,
-    word_count: i64,
-) -> ChapterCandidateFinalizeMetadataContext {
-    ChapterCandidateFinalizeMetadataContext {
-        word_count,
-        target_word_count: request.target_word_count,
-        candidate_index: winner_candidate_index,
-        candidate_count,
-        source: request.source.clone(),
-        generation_path: final_generation_path,
-        attempt_kind: final_attempt_kind,
-        rerank_used,
-        word_budget_repair_used,
-        winner_candidate_index,
-    }
 }
 
 fn build_attached_final_selection_metadata<

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -45,7 +45,7 @@ import {
   QUALITY_PRESET_OPTIONS,
   STORY_FOCUS_OPTIONS,
 } from '../utils/generationPreferenceOptions';
-import { chapterPartialRegenerationApi } from '../services/modules/chapterPartialRegeneration';
+import { trackedChapterPartialRegenerationApi as chapterPartialRegenerationApi } from '../features/chapters/workflows/trackedRegenerationClient';
 import { useStore } from '../store';
 import { useModelOutputStream } from '../hooks/useModelOutputStream';
 import { SSEProgressModal } from './SSEProgressModal';
@@ -243,20 +243,20 @@ const ChapterRegenerationModal: React.FC<ChapterRegenerationModalProps> = ({
       || trendLabel,
   );
 
-  const clearSuccessTimeout = () => {
+  const clearSuccessTimeout = useCallback(() => {
     if (successTimeoutRef.current !== null) {
       window.clearTimeout(successTimeoutRef.current);
       successTimeoutRef.current = null;
     }
-  };
+  }, []);
 
-  const cancelActiveRequest = () => {
+  const cancelActiveRequest = useCallback(() => {
     requestCancelledRef.current = true;
     requestIdRef.current += 1;
     requestAbortRef.current?.abort();
     requestAbortRef.current = null;
     clearSuccessTimeout();
-  };
+  }, [clearSuccessTimeout]);
 
   const beginRequest = () => {
     requestCancelledRef.current = false;
@@ -316,13 +316,14 @@ const ChapterRegenerationModal: React.FC<ChapterRegenerationModalProps> = ({
     recommendedRepairDefaults,
     recommendedFocusAreasKey,
     recommendedRepairDefaultsKey,
+    cancelActiveRequest,
   ]);
 
   useEffect(() => {
     return () => {
       cancelActiveRequest();
     };
-  }, []);
+  }, [cancelActiveRequest]);
 
   const handleSubmit = async () => {
     let abortController: AbortController | null = null;

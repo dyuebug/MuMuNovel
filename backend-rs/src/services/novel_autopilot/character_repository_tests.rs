@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    EntityTrait, PaginatorTrait, QueryFilter, Schema, Set, Statement,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection,
+    DbBackend, EntityTrait, PaginatorTrait, QueryFilter, Schema, Set, Statement,
 };
 use serde_json::{json, Value};
 
@@ -479,6 +479,52 @@ async fn character_design_commit_rejects_business_data_changes_without_terminali
     );
     assert_no_generated_dependents(&db).await;
     assert_still_claimed(&db, &claimed).await;
+}
+
+#[tokio::test]
+async fn character_design_commit_rejects_a_different_step_type_before_writing() {
+    let db = setup_repository_db().await;
+    insert_project(&db).await;
+    seed_careers(&db).await;
+    let claimed = claim_character_step(&db).await;
+    let snapshot = NovelAutopilotCharacterSnapshot::load(&db, PROJECT_ID)
+        .await
+        .expect("load expected character snapshot");
+
+    novel_autopilot_step_run::Entity::update_many()
+        .col_expr(
+            novel_autopilot_step_run::Column::StepType,
+            Expr::value(NovelAutopilotStepType::WorldBuilding.as_str()),
+        )
+        .filter(novel_autopilot_step_run::Column::Id.eq(&claimed.step.id))
+        .exec(&db)
+        .await
+        .expect("change step type for fence test");
+
+    let error = NovelAutopilotRepository::commit_character_design_step(
+        &db,
+        &claimed.step.id,
+        USER_ID,
+        claimed.run.version,
+        claimed.run.epoch,
+        STEP_KEY,
+        Some(TASK_ID),
+        &snapshot,
+        character_commit(),
+    )
+    .await
+    .expect_err("a different step type must reject the commit");
+
+    assert_eq!(error, NovelAutopilotRepositoryError::InvalidTransition);
+    assert_eq!(
+        character::Entity::find()
+            .filter(character::Column::ProjectId.eq(PROJECT_ID))
+            .count(&db)
+            .await
+            .expect("count characters after step type rejection"),
+        0
+    );
+    assert_no_generated_dependents(&db).await;
 }
 
 #[tokio::test]

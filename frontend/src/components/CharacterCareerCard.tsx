@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Card, Button, Modal, Form, Select, InputNumber, Input, message, Progress, Tag, Space, Divider, Typography, theme } from 'antd';
 import { EditOutlined, PlusOutlined, DeleteOutlined, TrophyOutlined } from '@ant-design/icons';
 import { api } from '../services/core/httpClient';
+import { getApiErrorMessage } from '../utils/httpError';
 import { designDisplayFont } from '../theme/themeConfig';
 
 const { TextArea } = Input;
@@ -99,8 +100,7 @@ export const CharacterCareerCard: React.FC<Props> = ({
             setMainCareer(response.main_career || null);
             setSubCareers(response.sub_careers || []);
         } catch (error: unknown) {
-            const axiosError = error as { response?: { data?: { detail?: string } } };
-            message.error(axiosError.response?.data?.detail || '获取职业信息失败');
+            message.error(getApiErrorMessage(error, '获取职业信息失败'));
         } finally {
             setLoading(false);
         }
@@ -138,8 +138,7 @@ export const CharacterCareerCard: React.FC<Props> = ({
             fetchCharacterCareers();
             onUpdate?.();
         } catch (error: unknown) {
-            const axiosError = error as { response?: { data?: { detail?: string } } };
-            message.error(axiosError.response?.data?.detail || '设置主职业失败');
+            message.error(getApiErrorMessage(error, '设置主职业失败'));
         }
     };
 
@@ -155,8 +154,7 @@ export const CharacterCareerCard: React.FC<Props> = ({
             fetchCharacterCareers();
             onUpdate?.();
         } catch (error: unknown) {
-            const axiosError = error as { response?: { data?: { detail?: string } } };
-            message.error(axiosError.response?.data?.detail || '添加副职业失败');
+            message.error(getApiErrorMessage(error, '添加副职业失败'));
         }
     };
 
@@ -174,8 +172,7 @@ export const CharacterCareerCard: React.FC<Props> = ({
             fetchCharacterCareers();
             onUpdate?.();
         } catch (error: unknown) {
-            const axiosError = error as { response?: { data?: { detail?: string } } };
-            message.error(axiosError.response?.data?.detail || '更新职业阶段失败');
+            message.error(getApiErrorMessage(error, '更新职业阶段失败'));
         }
     };
 
@@ -193,8 +190,7 @@ export const CharacterCareerCard: React.FC<Props> = ({
                     fetchCharacterCareers();
                     onUpdate?.();
                 } catch (error: unknown) {
-                    const axiosError = error as { response?: { data?: { detail?: string } } };
-                    message.error(axiosError.response?.data?.detail || '删除副职业失败');
+                    message.error(getApiErrorMessage(error, '删除副职业失败'));
                 }
             }
         });

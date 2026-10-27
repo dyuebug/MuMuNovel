@@ -14,10 +14,10 @@ import {
   theme,
 } from 'antd';
 import { InboxOutlined, ReloadOutlined } from '@ant-design/icons';
-import { bookImportApi } from '../services/modularApi';
+import { trackedBookImportApi as bookImportApi } from '../features/book-import/trackedClient';
+import { startBookImportTaskPolling } from '../features/book-import/taskPollingRuntime';
 import { isRequestCancelledError } from '../services/core/httpClient';
-import { MAX_CONSECUTIVE_TASK_POLL_ERRORS } from '../utils/taskPolling';
-import { syncProjectToStoreById } from '../store/hooks';
+import { syncProjectToStoreById } from '../features/projects/storeSync';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { designDisplayFont } from '../theme/themeConfig';
 import type {
@@ -198,16 +198,19 @@ export default function BookImport() {
   const [retryProgress, setRetryProgress] = useState(0);
   const [retryMessage, setRetryMessage] = useState('');
   const importedProjectId = useRef<string | null>(null);
-  const taskPollErrorCountRef = useRef(0);
   const mountedRef = useRef(true);
+  const cacheRestoredRef = useRef(false);
   const pageSessionRef = useRef(0);
+  const previewRunRef = useRef(0);
   const applyRunRef = useRef(0);
   const retryRunRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       pageSessionRef.current += 1;
+      previewRunRef.current += 1;
       applyRunRef.current += 1;
       retryRunRef.current += 1;
     };
@@ -224,6 +227,19 @@ export default function BookImport() {
 
   const isPageSessionActive = useCallback((sessionId: number) => {
     return mountedRef.current && pageSessionRef.current === sessionId;
+  }, []);
+
+  const beginPreviewRun = useCallback(() => {
+    previewRunRef.current += 1;
+    return previewRunRef.current;
+  }, []);
+
+  const invalidatePreviewRun = useCallback(() => {
+    previewRunRef.current += 1;
+  }, []);
+
+  const isPreviewRunActive = useCallback((runId: number) => {
+    return mountedRef.current && previewRunRef.current === runId;
   }, []);
 
   const beginApplyRun = useCallback(() => {
@@ -304,6 +320,8 @@ export default function BookImport() {
     { label: '导入状态', value: isApplyComplete ? '已完成' : retrying ? '重试中' : applying ? '导入中' : '待处理', compact: true },
   ];
   useEffect(() => {
+    if (cacheRestoredRef.current) return;
+    cacheRestoredRef.current = true;
     const sessionId = beginPageSession();
     const cache = loadBookImportCache();
     if (!isPageSessionActive(sessionId)) {
@@ -410,66 +428,46 @@ export default function BookImport() {
     if (!taskId) return;
     if (isTaskTerminal) return;
 
-    let disposed = false;
-    const sessionId = beginPageSession();
-    taskPollErrorCountRef.current = 0;
-
-    const timer = setInterval(async () => {
-      try {
-        const status = await bookImportApi.getTaskStatus(taskId);
-        if (disposed || !isPageSessionActive(sessionId)) {
-          return;
-        }
-        taskPollErrorCountRef.current = 0;
-        setTaskStatus(status);
-      } catch (error) {
-        if (disposed || isRequestCancelledError(error) || !isPageSessionActive(sessionId)) {
-          return;
-        }
+    return startBookImportTaskPolling({
+      pollTask: () => bookImportApi.getTaskStatus(taskId),
+      isCancelledError: isRequestCancelledError,
+      isMissingTaskError: isNotFoundError,
+      onTask: setTaskStatus,
+      onMissingTask: () => {
+        clearBookImportCache();
+        setTaskId(null);
+        setTaskStatus(null);
+        setPreview(null);
+        setApplyProgress(0);
+        setApplyMessage('');
+        setApplyError(null);
+        setIsApplyComplete(false);
+        message.warning('拆书任务已失效（可能因服务重启），请重新上传TXT并开始解析');
+      },
+      onPollingError: (error, exhausted) => {
         console.error('轮询任务状态失败:', error);
-        if (isNotFoundError(error)) {
-          clearBookImportCache();
-          setTaskId(null);
-          setTaskStatus(null);
-          setPreview(null);
-          setApplyProgress(0);
-          setApplyMessage('');
-          setApplyError(null);
-          setIsApplyComplete(false);
-          message.warning('拆书任务已失效（可能因服务重启），请重新上传TXT并开始解析');
-          return;
-        }
-        taskPollErrorCountRef.current += 1;
-        if (taskPollErrorCountRef.current < MAX_CONSECUTIVE_TASK_POLL_ERRORS) {
-          return;
-        }
-        window.clearInterval(timer);
+        if (!exhausted) return;
         setTaskStatus((prev) => prev ? { ...prev, message: '任务状态同步失败，请刷新页面确认最新结果' } : prev);
         message.error('拆书任务状态同步失败，请刷新页面确认最新结果');
-      }
-    }, 1500);
-
-    return () => {
-      disposed = true;
-      clearInterval(timer);
-    };
-  }, [beginPageSession, isPageSessionActive, taskId, isTaskTerminal]);
+      },
+    });
+  }, [taskId, isTaskTerminal]);
 
   useEffect(() => {
-    const sessionId = beginPageSession();
-    const fetchPreview = async () => {
-      if (!taskId || !taskStatus) return;
-      if (taskStatus.status !== 'completed' || preview) return;
+    if (!taskId || !taskStatus) return;
+    if (taskStatus.status !== 'completed' || preview) return;
 
+    const runId = beginPreviewRun();
+    const fetchPreview = async () => {
       try {
         setLoadingPreview(true);
         const data = await bookImportApi.getPreview(taskId);
-        if (!isPageSessionActive(sessionId)) {
+        if (!isPreviewRunActive(runId)) {
           return;
         }
         setPreview(data);
       } catch (error) {
-        if (!isPageSessionActive(sessionId)) {
+        if (!isPreviewRunActive(runId)) {
           return;
         }
         console.error('获取预览失败:', error);
@@ -487,14 +485,14 @@ export default function BookImport() {
           message.error('获取预览失败');
         }
       } finally {
-        if (isPageSessionActive(sessionId)) {
+        if (isPreviewRunActive(runId)) {
           setLoadingPreview(false);
         }
       }
     };
 
     fetchPreview();
-  }, [beginPageSession, isPageSessionActive, preview, taskId, taskStatus]);
+  }, [beginPreviewRun, isPreviewRunActive, preview, taskId, taskStatus]);
 
   const startTask = async () => {
     if (!file) {
@@ -698,6 +696,7 @@ export default function BookImport() {
 
   const restartImport = useCallback(() => {
     invalidatePageSession();
+    invalidatePreviewRun();
     invalidateApplyRun();
     invalidateRetryRun();
     clearBookImportCache();
@@ -722,7 +721,7 @@ export default function BookImport() {
     setRetryMessage('');
 
     message.success('已重新开始，请重新上传 TXT 并解析');
-  }, [invalidateApplyRun, invalidatePageSession, invalidateRetryRun]);
+  }, [invalidateApplyRun, invalidatePageSession, invalidatePreviewRun, invalidateRetryRun]);
 
   const updateChapter = (index: number, patch: Partial<BookImportPreview['chapters'][number]>) => {
     setPreview(prev => {

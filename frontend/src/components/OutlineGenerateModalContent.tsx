@@ -673,9 +673,7 @@ export default function OutlineGenerateModalContent({
                             optionFilterProp="label"
                             options={loadedModels}
                             onChange={(value) => {
-                              console.log('用户在下拉框中选择了模型:', value);
                               generateForm.setFieldsValue({ model: value });
-                              console.log('已同步到 Form，当前 Form 值:', generateForm.getFieldsValue());
                             }}
                           />
                           <div style={{ color: 'var(--color-text-tertiary)', fontSize: 12, marginTop: 4 }}>

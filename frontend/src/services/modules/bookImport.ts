@@ -58,7 +58,9 @@ const normalizeBookImportRetryResult = (result: BookImportRetryResult): BookImpo
   still_failed: normalizeBookImportStepFailures(result.still_failed),
 });
 
-export const bookImportApi = {
+export const createBookImportApi = (
+  taskApi: Pick<typeof backgroundTaskApi, 'createTask' | 'getTaskStatus'> = backgroundTaskApi,
+) => ({
   createTask: (params: { file: File }) => {
     const formData = new FormData();
     formData.append('file', params.file);
@@ -80,7 +82,7 @@ export const bookImportApi = {
     api.post<unknown, BookImportResult>(`/book-import/tasks/${taskId}/apply`, payload),
 
   applyImportInBackground: async (taskId: string, payload: BookImportApplyPayload) => {
-    const createdTask = await backgroundTaskApi.createTask({
+    const createdTask = await taskApi.createTask({
       task_type: 'book_import_apply',
       payload: {
         ...payload,
@@ -89,7 +91,7 @@ export const bookImportApi = {
     });
 
     const result = await waitForBackgroundTaskCompletion<typeof createdTask, BookImportResult>(createdTask, {
-      pollTask: backgroundTaskApi.getTaskStatus,
+      pollTask: taskApi.getTaskStatus,
       progressMessage: '拆书导入任务已创建，正在后台执行',
       resolveValue: (task) => normalizeBookImportResult(((task.result as unknown) as BookImportResult) ?? {} as BookImportResult),
     });
@@ -118,7 +120,7 @@ export const bookImportApi = {
   ),
 
   retryFailedStepsInBackground: async (taskId: string, steps: string[]) => {
-    const createdTask = await backgroundTaskApi.createTask({
+    const createdTask = await taskApi.createTask({
       task_type: 'book_import_retry_failed_steps',
       payload: {
         book_import_task_id: taskId,
@@ -127,7 +129,7 @@ export const bookImportApi = {
     });
 
     const result = await waitForBackgroundTaskCompletion<typeof createdTask, BookImportRetryResult>(createdTask, {
-      pollTask: backgroundTaskApi.getTaskStatus,
+      pollTask: taskApi.getTaskStatus,
       progressMessage: '拆书失败步骤重试任务已创建，正在后台执行',
       resolveValue: (task) => normalizeBookImportRetryResult(((task.result as unknown) as BookImportRetryResult) ?? {} as BookImportRetryResult),
     });
@@ -137,4 +139,6 @@ export const bookImportApi = {
 
   cancelTask: (taskId: string) =>
     api.delete<unknown, { success: boolean; message: string }>(`/book-import/tasks/${taskId}`),
-};
+});
+
+export const bookImportApi = createBookImportApi();

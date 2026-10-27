@@ -5,7 +5,6 @@ import pytest
 
 from tests.test_support.ai_gateway.ai_providers.openai_provider import OpenAIProvider
 
-pytestmark = pytest.mark.asyncio
 
 
 async def _failing_stream(*args, **kwargs):
@@ -146,4 +145,3 @@ async def test_should_raise_runtime_error_when_empty_stream_and_non_stream_fallb
             pass
 
     client.chat_completion.assert_not_awaited()
-

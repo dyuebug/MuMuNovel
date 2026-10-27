@@ -1,7 +1,10 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { Button, Empty, Popconfirm, Space, Tag, Typography, theme } from 'antd';
 
-import { buildStoryCreationSnapshotDiffLabels } from '../utils/storyCreationDraft';
+import {
+  buildStoryCreationSnapshotDiffLabels,
+  type PersistedStoryCreationDraft,
+  type StoryCreationSnapshot,
+} from '../utils/storyCreationDraft';
 import { renderCompactSelectionSummary, renderCompactStoryControlHeader } from './storyCreationCommonUi';
 
 const { Text } = Typography;
@@ -9,11 +12,11 @@ const { Text } = Typography;
 type StoryCreationSnapshotPanelProps = {
   scopeLabel: 'single' | 'batch';
   emptyText: string;
-  snapshots: any[];
-  currentDraft: any;
+  snapshots: StoryCreationSnapshot[];
+  currentDraft: PersistedStoryCreationDraft;
   canSave: boolean;
   onSave: () => void;
-  onApply: (snapshot: any) => void;
+  onApply: (snapshot: StoryCreationSnapshot) => void;
   onDelete: (snapshotId: string) => void;
   onCopy: (content: string | undefined, scopeLabel: 'single' | 'batch') => Promise<void>;
   includeNarrativePerspective?: boolean;

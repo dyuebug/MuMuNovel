@@ -39,7 +39,6 @@ pub(crate) fn build_default_chapter_candidate_executor_wiring_plan(
             "backend-rs/src/services/chapter_candidate_route_gateway_service.rs",
             "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
             "backend-rs/src/services/chapter_candidate_executor_default_dependency_service.rs",
-            "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
             "backend-rs/src/services/chapter_candidate_executor_service.rs",
             "backend-rs/src/services/chapter_candidate_generation_service.rs",
             "backend-rs/src/services/chapter_candidate_record_service.rs",
@@ -188,9 +187,15 @@ pub(crate) fn validate_candidate_executor_wiring_plan(
     let required_rust_target_files = [
         "backend-rs/src/services/chapter_candidate_executor_default_dependency_service.rs",
         "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
-        "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
         "backend-rs/src/services/chapter_candidate_record_service.rs",
     ];
+    for (index, target_file) in plan.rust_target_files.iter().enumerate() {
+        if plan.rust_target_files[..index].contains(target_file) {
+            return Err(format!(
+                "candidate executor wiring plan contains duplicate Rust target file: {target_file}"
+            ));
+        }
+    }
     for required_stage in required_stages {
         if !plan.stages.iter().any(|stage| stage.name == required_stage) {
             return Err(format!(
@@ -199,22 +204,14 @@ pub(crate) fn validate_candidate_executor_wiring_plan(
         }
     }
     for required_file in required_rust_target_files {
-        if !plan
-            .rust_target_files
-            .iter()
-            .any(|target_file| *target_file == required_file)
-        {
+        if !plan.rust_target_files.contains(&required_file) {
             return Err(format!(
                 "missing candidate executor Rust target file: {required_file}"
             ));
         }
     }
     for retired_file in retired_rust_target_files {
-        if plan
-            .rust_target_files
-            .iter()
-            .any(|target_file| *target_file == retired_file)
-        {
+        if plan.rust_target_files.contains(&retired_file) {
             return Err(format!(
                 "candidate executor wiring plan references retired Rust target file: {retired_file}"
             ));
@@ -228,10 +225,7 @@ pub(crate) fn validate_candidate_executor_wiring_plan(
                 stage.name
             ));
         }
-        if retired_rust_target_files
-            .iter()
-            .any(|retired_file| stage.owner_file == *retired_file)
-        {
+        if retired_rust_target_files.contains(&stage.owner_file) {
             return Err(format!(
                 "candidate executor wiring stage {} references retired Rust owner file: {}",
                 stage.name, stage.owner_file
@@ -244,10 +238,7 @@ pub(crate) fn validate_candidate_executor_wiring_plan(
             ));
         }
         for dependency in &stage.dependencies {
-            if retired_rust_target_files
-                .iter()
-                .any(|retired_file| dependency.target_owner == *retired_file)
-            {
+            if retired_rust_target_files.contains(&dependency.target_owner) {
                 return Err(format!(
                     "candidate executor wiring dependency {} references retired Rust target file: {}",
                     dependency.name, dependency.target_owner
@@ -273,7 +264,7 @@ fn route_gateway_smoke_stage() -> CandidateExecutorWiringStage {
                 "backend-rs/src/services/chapter_candidate_route_gateway_service.rs",
             ),
             rust_dependency(
-                "execute_chapter_candidate_route_gateway",
+                "execute_chapter_candidate_route_gateway_with_executor",
                 "backend-rs/src/services/chapter_candidate_route_gateway_service.rs",
             ),
         ],
@@ -294,11 +285,11 @@ fn route_gateway_stage() -> CandidateExecutorWiringStage {
                 "backend-rs/src/services/chapter_candidate_route_gateway_service.rs",
             ),
             rust_dependency(
-                "execute_chapter_candidate_route_gateway",
+                "execute_chapter_candidate_route_gateway_with_executor",
                 "backend-rs/src/services/chapter_candidate_route_gateway_service.rs",
             ),
             rust_dependency(
-                "execute_chapter_candidate_production_adapter",
+                "execute_chapter_candidate_production_adapter_with_executor",
                 "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
             ),
         ],
@@ -316,7 +307,7 @@ fn production_adapter_stage() -> CandidateExecutorWiringStage {
                 "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
             ),
             rust_dependency(
-                "execute_chapter_candidate_production_adapter",
+                "execute_chapter_candidate_production_adapter_with_executor",
                 "backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs",
             ),
             rust_dependency(
@@ -699,6 +690,19 @@ mod tests {
         let plan = build_default_chapter_candidate_executor_wiring_plan();
 
         validate_candidate_executor_wiring_plan(&plan).expect("default plan should be valid");
+    }
+
+    #[test]
+    fn should_reject_duplicate_candidate_executor_target_files() {
+        let mut plan = build_default_chapter_candidate_executor_wiring_plan();
+        let duplicate = plan.rust_target_files[0];
+        plan.rust_target_files.push(duplicate);
+
+        let error = validate_candidate_executor_wiring_plan(&plan)
+            .expect_err("duplicate target should fail validation");
+
+        assert!(error.contains("duplicate Rust target file"));
+        assert!(error.contains("chapter_candidate_route_gateway_service"));
     }
 
     #[test]

@@ -2,9 +2,10 @@ import { Suspense, lazy, useEffect, useState, useRef, useCallback, useMemo } fro
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Button, Drawer, Menu, Modal, message, Space, Tag, theme } from 'antd';
 import { EditOutlined, BookOutlined, CalendarOutlined, FileTextOutlined, TrophyOutlined, SettingOutlined, UploadOutlined, ApiOutlined, FileSearchOutlined, MenuUnfoldOutlined, MenuFoldOutlined, BulbOutlined, MoonOutlined, DesktopOutlined } from '@ant-design/icons';
-import { projectApi } from '../services/modularApi';
+import { projectApi } from '../services/modules/projects';
 import { useStore } from '../store';
-import { useProjectSync } from '../store/hooks';
+import { useProjectCommands } from '../features/projects/commands';
+import { useProjectQueries } from '../features/projects/queries';
 import { eventBus, EventNames } from '../store/eventBus';
 import type { ReactNode } from 'react';
 import type { Project } from '../types';
@@ -82,7 +83,8 @@ export default function ProjectList() {
     includeMemories: false,
     includePlotAnalysis: false,
   });
-  const { refreshProjects, deleteProject } = useProjectSync();
+  const { refreshProjects } = useProjectQueries();
+  const { deleteProject } = useProjectCommands();
   const { mode, resolvedMode, setMode } = useThemeMode();
   const { token } = theme.useToken();
   const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;

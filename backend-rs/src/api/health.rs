@@ -707,7 +707,7 @@ mod chapter_batch_generation_active_gateway_smoke_owner {
                 "create_write_workflow": "start_owned_batch_generation_write_workflow",
                 "resume_task_command": "resume_owned_batch_generation_task_command",
                 "runtime_execution_input": "BatchGenerationExecutionInput",
-                "runtime_generation": "generate_and_persist_chapter_content_with_candidate_route_gateway",
+                "runtime_generation": "generate_and_persist_batch_chapter_content_with_candidate_route_gateway",
                 "selected_candidate_snapshot": "build_batch_generation_selected_candidate_event_snapshot",
                 "read_context": "BatchGenerationStreamState::from_task_state_with_quality_context",
                 "status_stream": "BatchGenerationStreamState::events",
@@ -863,10 +863,11 @@ mod chapter_batch_generation_active_gateway_smoke_owner {
     }
 
     fn smoke_ai_config() -> AIConfig {
-        let mut ai_config = AIConfig::default();
-        ai_config.temperature = 0.72;
-        ai_config.max_tokens = 4096;
-        ai_config
+        AIConfig {
+            temperature: 0.72,
+            max_tokens: 4096,
+            ..Default::default()
+        }
     }
 
     fn smoke_quality_adapter(
@@ -1030,7 +1031,7 @@ mod chapter_batch_generation_active_gateway_smoke_owner {
             );
             assert_eq!(
                 readiness["runtime_owner_chain"]["runtime_generation"],
-                "generate_and_persist_chapter_content_with_candidate_route_gateway"
+                "generate_and_persist_batch_chapter_content_with_candidate_route_gateway"
             );
             assert_eq!(
                 readiness["runtime_owner_chain"]["selected_candidate_snapshot"],
@@ -1072,7 +1073,7 @@ mod chapter_batch_generation_active_gateway_smoke_owner {
             );
             assert_eq!(
                 readiness["candidate_route_gateway_owner_contract"]["behavior_contract"]
-                    ["gateway_entrypoints"][1],
+                    ["gateway_entrypoints"][0],
                 "execute_chapter_candidate_route_gateway_with_executor"
             );
             assert_eq!(
@@ -2326,9 +2327,11 @@ mod chapter_single_generation_active_gateway_smoke_owner {
     pub(crate) async fn run_chapter_single_generation_active_gateway_smoke_probe(
         probe: ChapterSingleGenerationActiveGatewaySmokeProbe,
     ) -> Result<ChapterSingleGenerationActiveGatewaySmokeResult, String> {
-        let mut ai_config = AIConfig::default();
-        ai_config.temperature = 0.72;
-        ai_config.max_tokens = 4096;
+        let ai_config = AIConfig {
+            temperature: 0.72,
+            max_tokens: 4096,
+            ..Default::default()
+        };
 
         let mut request = build_single_generation_candidate_executor_request(
             probe.prompt,
@@ -2565,7 +2568,7 @@ mod chapter_single_generation_active_gateway_smoke_owner {
                 "stream_lifecycle": "SingleGenerationStreamLifecyclePlan::from_runtime_launch_with_gateway_config",
                 "background_lifecycle": "SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config",
                 "runtime_generation": "SingleGenerationRuntimeLaunchInput::execute_generation_with_gateway_config",
-                "candidate_gateway": "generate_and_persist_chapter_content_with_candidate_route_gateway",
+                "candidate_gateway": "generate_and_persist_single_chapter_content_with_candidate_route_gateway",
                 "candidate_request": "build_single_generation_candidate_executor_request",
                 "candidate_metadata": "build_single_generation_candidate_gateway_metadata",
             },
@@ -2947,7 +2950,7 @@ fn smoke_quality_adapter(
             );
             assert_eq!(
                 result.readiness_evidence["runtime_owner_chain"]["candidate_gateway"],
-                "generate_and_persist_chapter_content_with_candidate_route_gateway"
+                "generate_and_persist_single_chapter_content_with_candidate_route_gateway"
             );
             assert_eq!(
                 result.readiness_evidence["stream_response"]["content_source"],
@@ -3157,7 +3160,7 @@ fn smoke_quality_adapter(
             );
             assert_eq!(
                 enabled_readiness["candidate_route_gateway_owner_contract"]["behavior_contract"]
-                    ["gateway_entrypoints"][1],
+                    ["gateway_entrypoints"][0],
                 "execute_chapter_candidate_route_gateway_with_executor"
             );
             assert_eq!(
@@ -3634,7 +3637,7 @@ fn smoke_quality_adapter(
             );
             assert_eq!(
                 enabled_readiness["candidate_route_gateway_owner_contract"]["behavior_contract"]
-                    ["gateway_entrypoints"][1],
+                    ["gateway_entrypoints"][0],
                 "execute_chapter_candidate_route_gateway_with_executor"
             );
             assert_eq!(
@@ -4573,38 +4576,34 @@ mod tests {
             body["probes"][0]["readiness_evidence"]["owner_scope"],
             "candidate_executor_route_gateway_cutover"
         );
-        assert_eq!(
+        assert!(
             body["probes"][0]["readiness_evidence"]["covered_rust_owners"]
                 .as_array()
                 .expect("covered rust owners")
                 .iter()
-                .any(|owner| owner == "chapter_candidate_executor_production_adapter_service"),
-            true
+                .any(|owner| owner == "chapter_candidate_executor_production_adapter_service")
         );
-        assert_eq!(
+        assert!(
             body["probes"][0]["readiness_evidence"]["covered_rust_owners"]
                 .as_array()
                 .expect("covered rust owners")
                 .iter()
                 .any(|owner| owner
-                    == "chapter_candidate_executor_production_adapter_service::quality_adapter_owner"),
-            true
+                    == "chapter_candidate_executor_production_adapter_service::quality_adapter_owner")
         );
-        assert_eq!(
+        assert!(
             body["probes"][0]["readiness_evidence"]["covered_rust_owners"]
                 .as_array()
                 .expect("covered rust owners")
                 .iter()
-                .any(|owner| owner == "chapter_candidate_generation_service"),
-            true
+                .any(|owner| owner == "chapter_candidate_generation_service")
         );
-        assert_eq!(
-            body["probes"][0]["readiness_evidence"]["covered_rust_owners"]
+        assert!(
+            !body["probes"][0]["readiness_evidence"]["covered_rust_owners"]
                 .as_array()
                 .expect("covered rust owners")
                 .iter()
-                .any(|owner| owner == "chapter_candidate_provider_stream_service"),
-            false
+                .any(|owner| owner == "chapter_candidate_provider_stream_service")
         );
         assert_eq!(
             body["probes"][0]["readiness_evidence"]["runtime_owner_chain"]["generation"],

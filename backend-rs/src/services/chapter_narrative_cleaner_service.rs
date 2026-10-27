@@ -9,7 +9,7 @@ pub fn is_likely_chapter_meta_line(line: &str) -> bool {
 
     let lowered = stripped.to_lowercase();
     let meta_prefixes = ["以下是章节正文：", "以下是正文：", "章节正文：", "正文："];
-    if meta_prefixes.iter().any(|prefix| stripped == *prefix) {
+    if meta_prefixes.contains(&stripped) {
         return true;
     }
 

@@ -1,15 +1,22 @@
 use chrono::{NaiveDate, Utc};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
-    IntoActiveModel, PaginatorTrait, Schema, Set, Statement,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend,
+    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, Schema, Set, Statement,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::models::{
-    chapter, chapter_draft_attempt, generation_history, novel_autopilot_run,
-    novel_autopilot_step_run, plot_analysis, project,
+    career, chapter, chapter_draft_attempt, character, character_career, foreshadow,
+    generation_history, novel_autopilot_run, novel_autopilot_step_run, organization,
+    organization_member, plot_analysis, project, relationship, story_memory,
 };
-use crate::services::chapter_content_digest_service::chapter_content_digest;
+use crate::services::{
+    chapter_content_digest_service::chapter_content_digest,
+    chapter_generation_history_persistence_service::{
+        build_applied_chapter_generation_history_active_model,
+        AppliedChapterGenerationHistoryContext,
+    },
+};
 
 use super::{
     chapter_analysis_repository::NovelAutopilotChapterAnalysisCommit,
@@ -43,6 +50,36 @@ const REPAIR_TASK_ID: &str = "chapter-repair-task";
 const INITIAL_CONTENT: &str = "旧正文，等待生成。";
 const INITIAL_WORD_COUNT: i32 = 8;
 
+#[test]
+fn chapter_business_snapshot_reference_validation_is_checked_and_shared() {
+    let snapshot = ChapterBusinessSnapshot {
+        project_id: PROJECT_ID.to_string(),
+        chapter_id: CHAPTER_ID.to_string(),
+        chapter_number: CHAPTER_NUMBER,
+        title: "第一章".to_string(),
+        content: Some("有效正文".to_string()),
+        summary: None,
+        word_count: INITIAL_WORD_COUNT,
+        status: "draft".to_string(),
+        outline_id: None,
+        sub_index: 0,
+        expansion_plan: None,
+        updated_at: None,
+    };
+
+    assert!(snapshot.matches_chapter_reference(CHAPTER_ID, 1));
+    assert!(!snapshot.matches_chapter_reference("other-chapter", 1));
+    assert!(!snapshot.matches_chapter_reference(CHAPTER_ID, 2));
+    assert!(!snapshot.matches_chapter_reference(CHAPTER_ID, u32::MAX));
+    assert!(snapshot.has_non_empty_content());
+
+    let mut empty_snapshot = snapshot.clone();
+    empty_snapshot.content = Some(" \n\t".to_string());
+    assert!(!empty_snapshot.has_non_empty_content());
+    empty_snapshot.content = None;
+    assert!(!empty_snapshot.has_non_empty_content());
+}
+
 async fn setup_repository_db() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:")
         .await
@@ -52,10 +89,18 @@ async fn setup_repository_db() -> DatabaseConnection {
 
     for statement in [
         builder.build(&schema.create_table_from_entity(project::Entity)),
+        builder.build(&schema.create_table_from_entity(career::Entity)),
+        builder.build(&schema.create_table_from_entity(character::Entity)),
+        builder.build(&schema.create_table_from_entity(character_career::Entity)),
+        builder.build(&schema.create_table_from_entity(organization::Entity)),
+        builder.build(&schema.create_table_from_entity(organization_member::Entity)),
+        builder.build(&schema.create_table_from_entity(relationship::Entity)),
         builder.build(&schema.create_table_from_entity(chapter::Entity)),
         builder.build(&schema.create_table_from_entity(chapter_draft_attempt::Entity)),
         builder.build(&schema.create_table_from_entity(generation_history::Entity)),
         builder.build(&schema.create_table_from_entity(plot_analysis::Entity)),
+        builder.build(&schema.create_table_from_entity(story_memory::Entity)),
+        builder.build(&schema.create_table_from_entity(foreshadow::Entity)),
         builder.build(&schema.create_table_from_entity(novel_autopilot_run::Entity)),
         builder.build(&schema.create_table_from_entity(novel_autopilot_step_run::Entity)),
     ] {
@@ -88,7 +133,7 @@ async fn insert_project(db: &DatabaseConnection) {
         user_id: Set(USER_ID.to_string()),
         title: Set("章节生成测试项目".to_string()),
         target_words: Set(100_000),
-        current_words: Set(0),
+        current_words: Set(INITIAL_WORD_COUNT),
         status: Set("writing".to_string()),
         wizard_status: Set("completed".to_string()),
         wizard_step: Set(4),
@@ -239,6 +284,155 @@ fn accepted_analysis_commit() -> NovelAutopilotChapterAnalysisCommit {
     }
 }
 
+async fn insert_analysis_derivative_fixtures(db: &DatabaseConnection) {
+    let now = test_time();
+    career::ActiveModel {
+        id: Set("career-observer".to_string()),
+        project_id: Set(PROJECT_ID.to_string()),
+        name: Set("观测员".to_string()),
+        career_type: Set("main".to_string()),
+        description: Set(None),
+        category: Set(None),
+        stages: Set("[]".to_string()),
+        max_stage: Set(5),
+        requirements: Set(None),
+        special_abilities: Set(None),
+        worldview_rules: Set(None),
+        attribute_bonuses: Set(None),
+        source: Set("test".to_string()),
+        created_at: Set(now),
+        updated_at: Set(Some(now)),
+    }
+    .insert(db)
+    .await
+    .expect("insert analysis career fixture");
+
+    for (id, name, is_organization) in [
+        ("character-linzhou", "林舟", false),
+        ("character-suwan", "苏晚", false),
+        ("character-lighthouse", "灯塔局", true),
+    ] {
+        character::ActiveModel {
+            id: Set(id.to_string()),
+            project_id: Set(PROJECT_ID.to_string()),
+            name: Set(name.to_string()),
+            age: Set(None),
+            gender: Set(None),
+            is_organization: Set(is_organization),
+            role_type: Set(Some("supporting".to_string())),
+            personality: Set(None),
+            background: Set(None),
+            appearance: Set(None),
+            relationships: Set(None),
+            organization_type: Set(is_organization.then(|| "官方机构".to_string())),
+            organization_purpose: Set(is_organization.then(|| "维护城市记忆秩序".to_string())),
+            organization_members: Set(None),
+            status: Set("active".to_string()),
+            status_changed_chapter: Set(None),
+            current_state: Set((name == "林舟").then(|| "仍在犹疑".to_string())),
+            state_updated_chapter: Set(None),
+            main_career_id: Set((name == "林舟").then(|| "career-observer".to_string())),
+            main_career_stage: Set((name == "林舟").then_some(2)),
+            sub_careers: Set(None),
+            avatar_url: Set(None),
+            traits: Set(None),
+            created_at: Set(now),
+            updated_at: Set(Some(now)),
+        }
+        .insert(db)
+        .await
+        .expect("insert analysis character fixture");
+    }
+
+    character_career::ActiveModel {
+        id: Set("character-career-linzhou".to_string()),
+        character_id: Set("character-linzhou".to_string()),
+        career_id: Set("career-observer".to_string()),
+        career_type: Set("main".to_string()),
+        current_stage: Set(2),
+        stage_progress: Set(None),
+        started_at: Set(Some("第一章前".to_string())),
+        reached_current_stage_at: Set(None),
+        notes: Set(None),
+        created_at: Set(now),
+        updated_at: Set(Some(now)),
+    }
+    .insert(db)
+    .await
+    .expect("insert analysis character career fixture");
+
+    organization::ActiveModel {
+        id: Set("organization-lighthouse".to_string()),
+        character_id: Set("character-lighthouse".to_string()),
+        project_id: Set(PROJECT_ID.to_string()),
+        parent_org_id: Set(None),
+        level: Set(1),
+        power_level: Set(40),
+        member_count: Set(0),
+        location: Set(Some("旧城区".to_string())),
+        motto: Set(None),
+        color: Set(None),
+        created_at: Set(now),
+        updated_at: Set(Some(now)),
+    }
+    .insert(db)
+    .await
+    .expect("insert analysis organization fixture");
+
+    build_applied_chapter_generation_history_active_model(AppliedChapterGenerationHistoryContext {
+        project_id: PROJECT_ID,
+        chapter_id: CHAPTER_ID,
+        chapter_number: CHAPTER_NUMBER,
+        chapter_title: "星门初启",
+        content: INITIAL_CONTENT,
+        quality_metrics: None,
+        source: "novel_autopilot_chapter_generate",
+        created_at: now,
+    })
+    .insert(db)
+    .await
+    .expect("insert shared chapter generation history fixture");
+}
+
+fn analysis_commit_with_derivatives() -> NovelAutopilotChapterAnalysisCommit {
+    let mut commit = accepted_analysis_commit();
+    commit.payload["foreshadows"] = json!([{
+        "type": "planted",
+        "title": "失真的旧照片",
+        "content": "旧照片中的第三个人影会随记忆删除而变化",
+        "keyword": "第三个人影",
+        "strength": 8,
+        "subtlety": 7,
+        "category": "identity",
+        "related_characters": ["林舟"]
+    }]);
+    commit.payload["character_states"] = json!([{
+        "character_name": "林舟",
+        "state_before": "仍在犹疑",
+        "state_after": "决定追查被删除的记忆",
+        "relationship_changes": {
+            "苏晚": "信任加深"
+        },
+        "career_changes": {
+            "main_career_stage_change": 1,
+            "career_breakthrough": "识破记忆伪装"
+        },
+        "organization_changes": [{
+            "organization_name": "灯塔局",
+            "change_type": "joined",
+            "new_position": "外勤观测员",
+            "loyalty_change": "信任提升",
+            "description": "共同处理星门异常"
+        }]
+    }]);
+    commit.payload["organization_states"] = json!([{
+        "organization_name": "灯塔局",
+        "power_change": 7,
+        "new_location": "北区观测站"
+    }]);
+    commit
+}
+
 async fn analysis_count(db: &DatabaseConnection) -> u64 {
     plot_analysis::Entity::find()
         .count(db)
@@ -275,6 +469,7 @@ fn accepted_chapter_commit() -> NovelAutopilotChapterGenerateCommit {
         status: "completed".to_string(),
         result_digest: "chapter-generate-result-digest".to_string(),
         quality_decision: NovelAutopilotQualityDecision::Accept.as_str().to_string(),
+        quality_metrics: Some(json!({"quality_gate": {"decision": "continue"}})),
     }
 }
 
@@ -284,6 +479,7 @@ fn accepted_repair_commit() -> NovelAutopilotChapterRepairCommit {
         word_count: 24,
         status: "completed".to_string(),
         result_digest: "chapter-repair-result-digest".to_string(),
+        quality_metrics: Some(json!({"quality_gate": {"decision": "continue"}})),
     }
 }
 
@@ -333,6 +529,13 @@ async fn assert_repair_failure_not_applied(
     db: &DatabaseConnection,
     claimed: &ClaimedNovelAutopilotStep,
 ) {
+    assert_eq!(
+        generation_history::Entity::find()
+            .count(db)
+            .await
+            .expect("count rejected repair histories"),
+        0
+    );
     let run = NovelAutopilotRepository::find_owned(db, &claimed.run.id, USER_ID)
         .await
         .expect("reload repair run");
@@ -360,11 +563,28 @@ async fn load_chapter(db: &DatabaseConnection) -> chapter::Model {
         .expect("chapter exists")
 }
 
+async fn load_project_current_words(db: &DatabaseConnection) -> i32 {
+    project::Entity::find_by_id(PROJECT_ID)
+        .one(db)
+        .await
+        .expect("reload project")
+        .expect("project exists")
+        .current_words
+}
+
 async fn assert_commit_not_applied(db: &DatabaseConnection, claimed: &ClaimedNovelAutopilotStep) {
     let chapter_after = load_chapter(db).await;
     assert_eq!(chapter_after.content.as_deref(), Some(INITIAL_CONTENT));
     assert_eq!(chapter_after.word_count, INITIAL_WORD_COUNT);
     assert_eq!(chapter_after.status, "pending");
+    assert_eq!(load_project_current_words(db).await, INITIAL_WORD_COUNT);
+    assert_eq!(
+        generation_history::Entity::find()
+            .count(db)
+            .await
+            .expect("count rejected chapter histories"),
+        0
+    );
 
     let run_after = NovelAutopilotRepository::find_owned(db, &claimed.run.id, USER_ID)
         .await
@@ -912,6 +1132,11 @@ async fn accepting_manual_review_candidate_commits_chapter_history_and_run_progr
     )
     .await
     .expect("persist chapter manual-review candidate");
+    assert_eq!(
+        load_project_current_words(&db).await,
+        INITIAL_WORD_COUNT,
+        "waiting candidate must not change the formal project word count"
+    );
     let decision_task_id = "chapter-candidate-accept-task";
     let running = resume_manual_candidate_for_accept(&db, &waiting.run, decision_task_id).await;
 
@@ -931,6 +1156,7 @@ async fn accepting_manual_review_candidate_commits_chapter_history_and_run_progr
     let chapter_after = load_chapter(&db).await;
     assert_eq!(chapter_after.content.as_deref(), Some(candidate_content));
     assert_eq!(chapter_after.word_count, expected_word_count);
+    assert_eq!(load_project_current_words(&db).await, expected_word_count);
     assert_eq!(
         chapter_after.status,
         NovelAutopilotStepStatus::Completed.as_str()
@@ -959,6 +1185,24 @@ async fn accepting_manual_review_candidate_commits_chapter_history_and_run_progr
             .await
             .expect("count candidate apply history"),
         1
+    );
+    let history = generation_history::Entity::find()
+        .one(&db)
+        .await
+        .expect("load candidate apply history")
+        .expect("candidate apply history exists");
+    assert_eq!(history.model.as_deref(), Some("chapter_candidate_apply_v1"));
+    let history_payload: Value = serde_json::from_str(
+        history
+            .generated_content
+            .as_deref()
+            .expect("candidate history payload exists"),
+    )
+    .expect("candidate history payload is valid JSON");
+    assert_eq!(history_payload["content_applied"], json!(true));
+    assert_eq!(
+        history_payload["attempt_state"],
+        json!("applied_from_candidate")
     );
 }
 
@@ -1078,6 +1322,7 @@ async fn accepting_repair_manual_review_candidate_updates_only_word_count_delta(
     let chapter = load_chapter(&db).await;
     assert_eq!(chapter.content.as_deref(), Some(candidate_content));
     assert_eq!(chapter.word_count, expected_word_count);
+    assert_eq!(load_project_current_words(&db).await, expected_word_count);
     assert_eq!(chapter.status, NovelAutopilotStepStatus::Completed.as_str());
     assert_eq!(
         accepted.run.completed_chapters,
@@ -1208,6 +1453,7 @@ async fn chapter_generate_commit_enters_waiting_human_in_same_transaction() {
     let chapter = load_chapter(&db).await;
     assert_eq!(chapter.content.as_deref(), Some(expected_content.as_str()));
     assert_eq!(chapter.word_count, expected_word_count);
+    assert_eq!(load_project_current_words(&db).await, expected_word_count);
     assert_eq!(chapter.status, NovelAutopilotStepStatus::Completed.as_str());
 }
 
@@ -1244,6 +1490,16 @@ async fn chapter_generate_commit_updates_chapter_progress_cursor_and_step_atomic
     );
     assert_eq!(chapter_after.word_count, chapter_commit.word_count);
     assert_eq!(chapter_after.status, "completed");
+    assert_eq!(
+        load_project_current_words(&db).await,
+        chapter_commit.word_count
+    );
+    let histories = generation_history::Entity::find()
+        .all(&db)
+        .await
+        .expect("load chapter generation histories");
+    assert_eq!(histories.len(), 1);
+    assert_eq!(histories[0].model.as_deref(), Some("chapter_generation_v1"));
     assert_eq!(chapter_after.summary.as_deref(), Some("主角发现沉睡的星门"));
     assert_eq!(chapter_after.outline_id.as_deref(), Some("outline-1"));
 
@@ -1569,6 +1825,13 @@ async fn chapter_analysis_commit_persists_analysis_and_completes_step_atomically
     assert_eq!(analysis.source_content_digest, expected.content_digest());
     assert_eq!(analysis.overall_quality_score, Some(8.6));
     assert_eq!(
+        story_memory::Entity::find()
+            .count(&db)
+            .await
+            .expect("count analysis memories"),
+        1
+    );
+    assert_eq!(
         analysis.analysis_report.as_deref(),
         Some(
             "剧情阶段：opening
@@ -1599,6 +1862,155 @@ async fn chapter_analysis_commit_persists_analysis_and_completes_step_atomically
         Some(NovelAutopilotQualityDecision::Accept.as_str())
     );
     assert!(committed.step.error_code.is_none());
+}
+
+#[tokio::test]
+async fn chapter_analysis_commit_updates_shared_derivative_data_and_history_atomically() {
+    let db = setup_repository_db().await;
+    insert_project(&db).await;
+    insert_chapter(&db).await;
+    insert_analysis_derivative_fixtures(&db).await;
+    let claimed = claim_chapter_analysis_step(&db).await;
+    let expected = ChapterBusinessSnapshot::load(&db, PROJECT_ID, CHAPTER_ID)
+        .await
+        .expect("load expected chapter snapshot");
+
+    let committed = NovelAutopilotRepository::commit_chapter_analysis_step(
+        &db,
+        &claimed.step.id,
+        USER_ID,
+        claimed.run.version,
+        claimed.run.epoch,
+        ANALYSIS_STEP_KEY,
+        Some(ANALYSIS_TASK_ID),
+        &expected,
+        analysis_commit_with_derivatives(),
+    )
+    .await
+    .expect("commit chapter analysis with shared derivatives");
+
+    let planted = foreshadow::Entity::find()
+        .filter(foreshadow::Column::ProjectId.eq(PROJECT_ID))
+        .one(&db)
+        .await
+        .expect("load analysis foreshadow")
+        .expect("analysis foreshadow exists");
+    assert_eq!(planted.title, "失真的旧照片");
+    assert_eq!(planted.status, "planted");
+    assert_eq!(planted.plant_chapter_id.as_deref(), Some(CHAPTER_ID));
+
+    let linzhou = character::Entity::find_by_id("character-linzhou")
+        .one(&db)
+        .await
+        .expect("load updated character")
+        .expect("updated character exists");
+    assert_eq!(
+        linzhou.current_state.as_deref(),
+        Some("决定追查被删除的记忆")
+    );
+    assert_eq!(linzhou.state_updated_chapter, Some(CHAPTER_NUMBER));
+    assert_eq!(linzhou.main_career_stage, Some(3));
+
+    let relationship = relationship::Entity::find()
+        .filter(relationship::Column::ProjectId.eq(PROJECT_ID))
+        .one(&db)
+        .await
+        .expect("load analysis relationship")
+        .expect("analysis relationship exists");
+    assert_eq!(relationship.character_from_id, "character-linzhou");
+    assert_eq!(relationship.character_to_id, "character-suwan");
+    assert_eq!(relationship.source, "analysis");
+    assert_eq!(relationship.relationship_name.as_deref(), Some("信任加深"));
+
+    let career = character_career::Entity::find_by_id("character-career-linzhou")
+        .one(&db)
+        .await
+        .expect("load updated character career")
+        .expect("updated character career exists");
+    assert_eq!(career.current_stage, 3);
+
+    let membership = organization_member::Entity::find()
+        .one(&db)
+        .await
+        .expect("load analysis organization membership")
+        .expect("analysis organization membership exists");
+    assert_eq!(membership.organization_id, "organization-lighthouse");
+    assert_eq!(membership.character_id, "character-linzhou");
+    assert_eq!(membership.position, "外勤观测员");
+    assert_eq!(membership.status, "active");
+    assert_eq!(membership.source, "analysis");
+
+    let organization = organization::Entity::find_by_id("organization-lighthouse")
+        .one(&db)
+        .await
+        .expect("load updated organization")
+        .expect("updated organization exists");
+    assert_eq!(organization.member_count, 1);
+    assert_eq!(organization.power_level, 47);
+    assert_eq!(organization.location.as_deref(), Some("北区观测站"));
+
+    let history = generation_history::Entity::find()
+        .filter(generation_history::Column::ChapterId.eq(Some(CHAPTER_ID.to_string())))
+        .one(&db)
+        .await
+        .expect("load shared generation history")
+        .expect("shared generation history exists");
+    let history_payload = serde_json::from_str::<Value>(
+        history
+            .generated_content
+            .as_deref()
+            .expect("shared history payload exists"),
+    )
+    .expect("parse shared history payload");
+    assert_eq!(history_payload["quality_metrics"]["overall_score"], 8.6);
+    assert_eq!(
+        history_payload["quality_metrics"]["quality_gate"]["status"],
+        "passed"
+    );
+    assert_eq!(
+        history_payload["quality_metrics"]["quality_runtime_context"]["source"],
+        "plot_analysis"
+    );
+
+    assert_eq!(
+        committed.step.status,
+        NovelAutopilotStepStatus::Completed.as_str()
+    );
+    assert_eq!(committed.run.version, claimed.run.version + 1);
+}
+
+#[tokio::test]
+async fn chapter_analysis_derivative_failure_rolls_back_analysis_run_and_step() {
+    let db = setup_repository_db().await;
+    insert_project(&db).await;
+    insert_chapter(&db).await;
+    let claimed = claim_chapter_analysis_step(&db).await;
+    let expected = ChapterBusinessSnapshot::load(&db, PROJECT_ID, CHAPTER_ID)
+        .await
+        .expect("load expected chapter snapshot");
+    db.execute(Statement::from_string(
+        DbBackend::Sqlite,
+        "DROP TABLE story_memories".to_string(),
+    ))
+    .await
+    .expect("remove derivative table for failure injection");
+
+    let error = NovelAutopilotRepository::commit_chapter_analysis_step(
+        &db,
+        &claimed.step.id,
+        USER_ID,
+        claimed.run.version,
+        claimed.run.epoch,
+        ANALYSIS_STEP_KEY,
+        Some(ANALYSIS_TASK_ID),
+        &expected,
+        accepted_analysis_commit(),
+    )
+    .await
+    .expect_err("derivative persistence failure must abort durable analysis commit");
+
+    assert!(matches!(error, NovelAutopilotRepositoryError::Database(_)));
+    assert_analysis_not_applied(&db, &claimed).await;
 }
 
 #[tokio::test]
@@ -1875,6 +2287,8 @@ async fn chapter_analysis_provider_failure_updates_budget_without_persisting_ana
         );
         assert!(terminal.step.result_digest.is_none());
         assert!(terminal.step.quality_decision.is_none());
+        assert_eq!(terminal.run.updated_at, terminal.step.updated_at);
+        assert_eq!(terminal.step.completed_at, Some(terminal.run.updated_at));
         assert_eq!(
             terminal.step.error_code.as_deref(),
             Some("chapter_analysis_provider_failed")
@@ -1920,6 +2334,16 @@ async fn chapter_repair_commit_updates_content_by_delta_without_advancing_chapte
     assert_eq!(chapter.content, Some(accepted_repair_commit().content));
     assert_eq!(chapter.word_count, accepted_repair_commit().word_count);
     assert_eq!(chapter.status, "completed");
+    assert_eq!(
+        load_project_current_words(&db).await,
+        accepted_repair_commit().word_count
+    );
+    let histories = generation_history::Entity::find()
+        .all(&db)
+        .await
+        .expect("load chapter repair histories");
+    assert_eq!(histories.len(), 1);
+    assert_eq!(histories[0].model.as_deref(), Some("chapter_generation_v1"));
     assert_eq!(committed.run.total_word_count, 24);
     assert_eq!(committed.run.completed_chapters, 1);
     assert_eq!(
@@ -1943,6 +2367,50 @@ async fn chapter_repair_commit_updates_content_by_delta_without_advancing_chapte
         committed.step.result_digest.as_deref(),
         Some("chapter-repair-result-digest")
     );
+}
+
+#[tokio::test]
+async fn chapter_repair_commit_decreases_project_and_run_words_by_delta() {
+    let db = setup_repository_db().await;
+    insert_project(&db).await;
+    insert_chapter(&db).await;
+    let claimed = claim_chapter_repair_step(&db).await;
+    let expected = ChapterBusinessSnapshot::load(&db, PROJECT_ID, CHAPTER_ID)
+        .await
+        .expect("load repair chapter snapshot");
+
+    let run = NovelAutopilotRepository::find_owned(&db, &claimed.run.id, USER_ID)
+        .await
+        .expect("load repair run before shorter commit");
+    let mut run = run.into_active_model();
+    run.total_word_count = Set(i64::from(INITIAL_WORD_COUNT));
+    run.completed_chapters = Set(1);
+    run.update(&db)
+        .await
+        .expect("seed shorter repair run counters");
+
+    let mut repair = accepted_repair_commit();
+    repair.content = "精简正文".to_string();
+    repair.word_count = 3;
+    repair.result_digest = "shorter-chapter-repair-result-digest".to_string();
+    let committed = NovelAutopilotRepository::commit_chapter_repair_step(
+        &db,
+        &claimed.step.id,
+        USER_ID,
+        claimed.run.version,
+        claimed.run.epoch,
+        REPAIR_STEP_KEY,
+        Some(REPAIR_TASK_ID),
+        &expected,
+        repair,
+    )
+    .await
+    .expect("commit shorter chapter repair");
+
+    assert_eq!(load_chapter(&db).await.word_count, 3);
+    assert_eq!(load_project_current_words(&db).await, 3);
+    assert_eq!(committed.run.total_word_count, 3);
+    assert_eq!(committed.run.completed_chapters, 1);
 }
 
 #[tokio::test]
@@ -2007,21 +2475,21 @@ async fn chapter_repair_failure_tracks_provider_and_quality_budgets_independentl
         (
             NovelAutopilotFailureCounterKind::Provider,
             false,
-            NovelAutopilotQualityDecision::Retry,
+            None,
             1,
             0,
         ),
         (
             NovelAutopilotFailureCounterKind::Quality,
             true,
-            NovelAutopilotQualityDecision::ManualReview,
+            Some(NovelAutopilotQualityDecision::ManualReview),
             0,
             1,
         ),
         (
             NovelAutopilotFailureCounterKind::None,
             true,
-            NovelAutopilotQualityDecision::ManualReview,
+            Some(NovelAutopilotQualityDecision::ManualReview),
             0,
             0,
         ),
@@ -2033,6 +2501,7 @@ async fn chapter_repair_failure_tracks_provider_and_quality_budgets_independentl
         let failure_started_at = Utc::now().naive_utc();
         let retry_after_seconds =
             (counter_kind == NovelAutopilotFailureCounterKind::Provider).then_some(120);
+        let expected_quality_decision = decision.as_ref().map(|value| value.as_str());
 
         let terminal = NovelAutopilotRepository::finish_chapter_repair_failure(
             &db,
@@ -2081,8 +2550,10 @@ async fn chapter_repair_failure_tracks_provider_and_quality_budgets_independentl
         );
         assert_eq!(
             terminal.step.quality_decision.as_deref(),
-            Some(decision.as_str())
+            expected_quality_decision
         );
+        assert_eq!(terminal.run.updated_at, terminal.step.updated_at);
+        assert_eq!(terminal.step.completed_at, Some(terminal.run.updated_at));
         assert_eq!(
             terminal.step.error_code.as_deref(),
             Some("chapter_repair_failed")
@@ -2115,7 +2586,7 @@ async fn chapter_repair_quality_failure_atomically_persists_retry_candidate_and_
         NovelAutopilotFailureCounterKind::Quality,
         None,
         false,
-        NovelAutopilotQualityDecision::Retry,
+        Some(NovelAutopilotQualityDecision::Retry),
         Some(evidence),
     )
     .await
@@ -2187,7 +2658,7 @@ async fn chapter_repair_retry_candidate_insert_failure_rolls_back_run_and_step()
         NovelAutopilotFailureCounterKind::Quality,
         None,
         false,
-        NovelAutopilotQualityDecision::Retry,
+        Some(NovelAutopilotQualityDecision::Retry),
         Some(evidence),
     )
     .await
@@ -2243,7 +2714,7 @@ async fn chapter_repair_retry_candidate_rejects_stale_chapter_and_invalid_scope(
             NovelAutopilotFailureCounterKind::Quality,
             None,
             false,
-            NovelAutopilotQualityDecision::Retry,
+            Some(NovelAutopilotQualityDecision::Retry),
             Some(evidence),
         )
         .await

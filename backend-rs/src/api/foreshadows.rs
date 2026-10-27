@@ -157,24 +157,15 @@ async fn list_project(
     let request = ListForeshadowsQueryRequest::from_route_query(params)
         .map_err(map_foreshadow_query_request_error)?;
 
-    ForeshadowService::list_project(
-        &db,
-        &project_id,
-        request.status(),
-        request.category(),
-        request.source_type(),
-        request.is_long_term(),
-        Some(request.page()),
-        Some(request.limit()),
-    )
-    .await
-    .map(Json)
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": format!("{}", e)})),
-        )
-    })
+    ForeshadowService::list_project(&db, &project_id, &request)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
 }
 
 async fn get_stats(
@@ -281,6 +272,145 @@ fn map_foreshadow_query_request_error(
     };
 
     (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail })))
+}
+
+async fn create(
+    Extension(db): Extension<DatabaseConnection>,
+    Json(body): Json<CreateForeshadowRouteRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let request = build_create_foreshadow_request_from_route_payload(body);
+
+    ForeshadowService::create(&db, &request)
+        .await
+        .map(|v| (StatusCode::CREATED, Json(v)))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+async fn update(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(foreshadow_id): Path<String>,
+    Json(body): Json<UpdateForeshadowRouteRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let request = build_update_foreshadow_request_from_route_payload(body);
+
+    ForeshadowService::update(&db, &foreshadow_id, &request)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+async fn delete_foreshadow(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(foreshadow_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ForeshadowService::delete(&db, &foreshadow_id)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+async fn plant(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(foreshadow_id): Path<String>,
+    Json(body): Json<PlantForeshadowRouteRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let request = build_plant_foreshadow_request_from_route_payload(body);
+
+    ForeshadowService::plant(&db, &foreshadow_id, &request)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+async fn resolve(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(foreshadow_id): Path<String>,
+    Json(body): Json<ResolveForeshadowRouteRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let request = build_resolve_foreshadow_request_from_route_payload(body);
+
+    ForeshadowService::resolve(&db, &foreshadow_id, &request)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+async fn abandon(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(foreshadow_id): Path<String>,
+    Query(params): Query<AbandonQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ForeshadowService::abandon(&db, &foreshadow_id, params.reason.as_deref())
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+async fn sync_from_analysis(
+    Extension(db): Extension<DatabaseConnection>,
+    Path(project_id): Path<String>,
+    Json(body): Json<SyncForeshadowFromAnalysisRouteRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let request = build_sync_foreshadow_from_analysis_request_from_route_payload(body);
+
+    ForeshadowService::sync_from_analysis(&db, &project_id, &request)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("{}", e)})),
+            )
+        })
+}
+
+pub fn routes() -> Router {
+    Router::new()
+        .route(FORESHADOWS_PROJECT_LIST_ROUTE, get(list_project))
+        .route(FORESHADOWS_PROJECT_STATS_ROUTE, get(get_stats))
+        .route(FORESHADOWS_CONTEXT_ROUTE, get(get_context))
+        .route(FORESHADOWS_PENDING_RESOLVE_ROUTE, get(list_pending_resolve))
+        .route(
+            FORESHADOWS_SYNC_FROM_ANALYSIS_ROUTE,
+            post(sync_from_analysis),
+        )
+        .route(FORESHADOWS_CREATE_ROUTE, post(create))
+        .route(FORESHADOWS_DETAIL_ROUTE, get(get_one))
+        .route(FORESHADOWS_DETAIL_ROUTE, put(update))
+        .route(FORESHADOWS_DETAIL_ROUTE, route_delete(delete_foreshadow))
+        .route(FORESHADOWS_PLANT_ROUTE, post(plant))
+        .route(FORESHADOWS_RESOLVE_ROUTE, post(resolve))
+        .route(FORESHADOWS_ABANDON_ROUTE, post(abandon))
 }
 
 #[cfg(test)]
@@ -456,143 +586,4 @@ mod tests {
             "/foreshadows/{foreshadowId}/abandon"
         );
     }
-}
-
-async fn create(
-    Extension(db): Extension<DatabaseConnection>,
-    Json(body): Json<CreateForeshadowRouteRequest>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let request = build_create_foreshadow_request_from_route_payload(body);
-
-    ForeshadowService::create(&db, &request)
-        .await
-        .map(|v| (StatusCode::CREATED, Json(v)))
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-async fn update(
-    Extension(db): Extension<DatabaseConnection>,
-    Path(foreshadow_id): Path<String>,
-    Json(body): Json<UpdateForeshadowRouteRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let request = build_update_foreshadow_request_from_route_payload(body);
-
-    ForeshadowService::update(&db, &foreshadow_id, &request)
-        .await
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-async fn delete_foreshadow(
-    Extension(db): Extension<DatabaseConnection>,
-    Path(foreshadow_id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ForeshadowService::delete(&db, &foreshadow_id)
-        .await
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-async fn plant(
-    Extension(db): Extension<DatabaseConnection>,
-    Path(foreshadow_id): Path<String>,
-    Json(body): Json<PlantForeshadowRouteRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let request = build_plant_foreshadow_request_from_route_payload(body);
-
-    ForeshadowService::plant(&db, &foreshadow_id, &request)
-        .await
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-async fn resolve(
-    Extension(db): Extension<DatabaseConnection>,
-    Path(foreshadow_id): Path<String>,
-    Json(body): Json<ResolveForeshadowRouteRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let request = build_resolve_foreshadow_request_from_route_payload(body);
-
-    ForeshadowService::resolve(&db, &foreshadow_id, &request)
-        .await
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-async fn abandon(
-    Extension(db): Extension<DatabaseConnection>,
-    Path(foreshadow_id): Path<String>,
-    Query(params): Query<AbandonQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ForeshadowService::abandon(&db, &foreshadow_id, params.reason.as_deref())
-        .await
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-async fn sync_from_analysis(
-    Extension(db): Extension<DatabaseConnection>,
-    Path(project_id): Path<String>,
-    Json(body): Json<SyncForeshadowFromAnalysisRouteRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let request = build_sync_foreshadow_from_analysis_request_from_route_payload(body);
-
-    ForeshadowService::sync_from_analysis(&db, &project_id, &request)
-        .await
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": format!("{}", e)})),
-            )
-        })
-}
-
-pub fn routes() -> Router {
-    Router::new()
-        .route(FORESHADOWS_PROJECT_LIST_ROUTE, get(list_project))
-        .route(FORESHADOWS_PROJECT_STATS_ROUTE, get(get_stats))
-        .route(FORESHADOWS_CONTEXT_ROUTE, get(get_context))
-        .route(FORESHADOWS_PENDING_RESOLVE_ROUTE, get(list_pending_resolve))
-        .route(
-            FORESHADOWS_SYNC_FROM_ANALYSIS_ROUTE,
-            post(sync_from_analysis),
-        )
-        .route(FORESHADOWS_CREATE_ROUTE, post(create))
-        .route(FORESHADOWS_DETAIL_ROUTE, get(get_one))
-        .route(FORESHADOWS_DETAIL_ROUTE, put(update))
-        .route(FORESHADOWS_DETAIL_ROUTE, route_delete(delete_foreshadow))
-        .route(FORESHADOWS_PLANT_ROUTE, post(plant))
-        .route(FORESHADOWS_RESOLVE_ROUTE, post(resolve))
-        .route(FORESHADOWS_ABANDON_ROUTE, post(abandon))
 }

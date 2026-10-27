@@ -372,10 +372,10 @@ impl BatchGenerationResumeLaunchPersistencePlan {
 #[derive(Debug, Clone)]
 pub(crate) enum ResumeExecutionDispatchPlan {
     SingleChapter {
-        runtime_input: SingleGenerationRuntimeLaunchInput,
+        runtime_input: Box<SingleGenerationRuntimeLaunchInput>,
     },
     Batch {
-        runtime_input: BatchGenerationExecutionInput,
+        runtime_input: Box<BatchGenerationExecutionInput>,
     },
 }
 
@@ -507,7 +507,12 @@ impl ResumeExecutionDispatchPlan {
                     )
                     .await?;
 
-                Ok((Self::SingleChapter { runtime_input }, runtime_state_seed))
+                Ok((
+                    Self::SingleChapter {
+                        runtime_input: Box::new(runtime_input),
+                    },
+                    runtime_state_seed,
+                ))
             }
             ValidatedResumeExecutionPlan::Batch { chapter_ids } => {
                 let PreparedBatchGenerationResumeRuntimeLaunch {
@@ -523,7 +528,12 @@ impl ResumeExecutionDispatchPlan {
                     )
                     .await?;
 
-                Ok((Self::Batch { runtime_input }, runtime_state_seed))
+                Ok((
+                    Self::Batch {
+                        runtime_input: Box::new(runtime_input),
+                    },
+                    runtime_state_seed,
+                ))
             }
         }
     }
@@ -538,14 +548,14 @@ impl ResumeExecutionDispatchPlan {
             ResumeExecutionDispatchPlan::SingleChapter { runtime_input } => {
                 SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config(
                     task_id,
-                    runtime_input,
+                    *runtime_input,
                     single_generation_gateway_config,
                 )
                 .spawn(db)
             }
             ResumeExecutionDispatchPlan::Batch { mut runtime_input } => {
                 runtime_input.candidate_gateway_config = single_generation_gateway_config;
-                dispatch_batch_generation_runtime(db, task_id, runtime_input)
+                dispatch_batch_generation_runtime(db, task_id, *runtime_input)
             }
         }
     }

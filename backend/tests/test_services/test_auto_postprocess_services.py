@@ -8,7 +8,6 @@ from tests.test_support.outlines_route_test_adapter import (
 from tests.test_support import outlines_route_test_adapter as outlines_api
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def _fake_get_template(*args, **kwargs):

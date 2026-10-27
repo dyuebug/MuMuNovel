@@ -7,7 +7,8 @@ use crate::{
         chapter_candidate_route_gateway_service::ChapterCandidateRouteGatewayConfig,
         chapter_generation_execution_contract_service::prepare_role_aware_generation_execution_config,
         chapter_repair_generation_service::{
-            generate_chapter_repair_candidate_for_autopilot, ChapterRepairCandidate,
+            generate_chapter_repair_candidate_for_autopilot,
+            AutopilotChapterRepairGenerationRequest, ChapterRepairCandidate,
             ChapterRepairGenerationError,
         },
         cooperative_cancellation_service::CooperativeCancellationToken,
@@ -59,7 +60,7 @@ impl ChapterRepairAdapterError {
 pub(crate) enum ChapterRepairAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -73,12 +74,51 @@ enum ChapterRepairQualityRoute {
     ManualReview,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct ChapterRepairStepContext<'a> {
+    db: &'a DatabaseConnection,
+    record: &'a TaskRecord,
+    step: &'a AutopilotStepPlan,
+}
+
+impl<'a> ChapterRepairStepContext<'a> {
+    pub(crate) const fn new(
+        db: &'a DatabaseConnection,
+        record: &'a TaskRecord,
+        step: &'a AutopilotStepPlan,
+    ) -> Self {
+        Self { db, record, step }
+    }
+}
+
+struct ChapterRepairFailureInput<'a> {
+    reason_code: &'a str,
+    failure_counter_kind: NovelAutopilotFailureCounterKind,
+    waiting_human: bool,
+    quality_decision: Option<NovelAutopilotQualityDecision>,
+    candidate_evidence: Option<NovelAutopilotChapterRepairFailureEvidence>,
+    failure_diagnostic: Option<NovelAutopilotFailureDiagnostic>,
+}
+
+impl<'a> ChapterRepairFailureInput<'a> {
+    fn manual_review_context(
+        reason_code: &'a str,
+        failure_diagnostic: NovelAutopilotFailureDiagnostic,
+    ) -> Self {
+        Self {
+            reason_code,
+            failure_counter_kind: NovelAutopilotFailureCounterKind::None,
+            waiting_human: true,
+            quality_decision: Some(NovelAutopilotQualityDecision::ManualReview),
+            candidate_evidence: None,
+            failure_diagnostic: Some(failure_diagnostic),
+        }
+    }
+}
+
 pub(crate) async fn execute_chapter_repair_step(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterRepairStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     additional_guidance: Option<&str>,
     gateway_config: &ChapterCandidateRouteGatewayConfig,
@@ -86,57 +126,44 @@ pub(crate) async fn execute_chapter_repair_step(
     cancellation_token: &CooperativeCancellationToken,
 ) -> Result<ChapterRepairAdapterOutcome, ChapterRepairAdapterError> {
     ensure_not_cancelled(cancellation_token)?;
-    let (Some(chapter_id), Some(chapter_number)) =
-        (step.chapter_id.as_deref(), step.chapter_number)
-    else {
+    let (Some(chapter_id), Some(chapter_number)) = (
+        context.step.chapter_id.as_deref(),
+        context.step.chapter_number,
+    ) else {
         return finish_failure(
-            db,
-            record,
+            context,
             claimed,
-            step,
-            CHAPTER_REPAIR_FACTS_INVALID,
-            NovelAutopilotFailureCounterKind::None,
-            true,
-            NovelAutopilotQualityDecision::ManualReview,
-            None,
-            Some(NovelAutopilotFailureDiagnostic::context_invalid(
-                "invalid_input",
-            )),
+            ChapterRepairFailureInput::manual_review_context(
+                CHAPTER_REPAIR_FACTS_INVALID,
+                NovelAutopilotFailureDiagnostic::context_invalid("invalid_input"),
+            ),
         )
         .await;
     };
 
-    let expected_chapter = ChapterBusinessSnapshot::load(db, &claimed.run.project_id, chapter_id)
-        .await
-        .map_err(ChapterRepairAdapterError::Repository)?;
-    if expected_chapter.chapter_number != i32::try_from(chapter_number).unwrap_or_default()
-        || expected_chapter
-            .content
-            .as_deref()
-            .is_none_or(|content| content.trim().is_empty())
+    let expected_chapter =
+        ChapterBusinessSnapshot::load(context.db, &claimed.run.project_id, chapter_id)
+            .await
+            .map_err(ChapterRepairAdapterError::Repository)?;
+    if !expected_chapter.matches_chapter_reference(chapter_id, chapter_number)
+        || !expected_chapter.has_non_empty_content()
         || claimed.step.chapter_id.as_deref() != Some(chapter_id)
         || claimed.step.chapter_number != Some(expected_chapter.chapter_number)
     {
         return finish_failure(
-            db,
-            record,
+            context,
             claimed,
-            step,
-            CHAPTER_REPAIR_FACTS_INVALID,
-            NovelAutopilotFailureCounterKind::None,
-            true,
-            NovelAutopilotQualityDecision::ManualReview,
-            None,
-            Some(NovelAutopilotFailureDiagnostic::context_invalid(
-                "invalid_input",
-            )),
+            ChapterRepairFailureInput::manual_review_context(
+                CHAPTER_REPAIR_FACTS_INVALID,
+                NovelAutopilotFailureDiagnostic::context_invalid("invalid_input"),
+            ),
         )
         .await;
     }
 
     let execution_config = match prepare_role_aware_generation_execution_config(
-        db,
-        &record.user_id,
+        context.db,
+        &context.record.user_id,
         GenerationIntentKind::ChapterRepair,
         None,
     )
@@ -150,10 +177,8 @@ pub(crate) async fn execute_chapter_repair_step(
             );
             let reason_code = diagnostic.reason_code(NovelAutopilotFailureDomain::ChapterRepair);
             return finish_provider_failure(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 config,
                 &reason_code,
                 Some(diagnostic),
@@ -164,15 +189,17 @@ pub(crate) async fn execute_chapter_repair_step(
     ensure_not_cancelled(cancellation_token)?;
 
     let generated = match generate_chapter_repair_candidate_for_autopilot(
-        db,
-        &record.user_id,
-        chapter_id,
-        &claimed.run.id,
-        claimed.run.epoch,
-        execution_config,
-        additional_guidance,
-        gateway_config.clone(),
-        Some(cancellation_token),
+        context.db,
+        AutopilotChapterRepairGenerationRequest {
+            user_id: &context.record.user_id,
+            chapter_id,
+            run_id: &claimed.run.id,
+            run_epoch: claimed.run.epoch,
+            execution_config,
+            additional_guidance,
+            gateway_config: gateway_config.clone(),
+            cancellation_token: Some(cancellation_token),
+        },
     )
     .await
     {
@@ -195,16 +222,14 @@ pub(crate) async fn execute_chapter_repair_step(
                 run_id = %claimed.run.id,
                 step_id = %claimed.step.id,
                 attempt = claimed.step.attempt,
-                background_task_id = %record.task_id,
+                background_task_id = %context.record.task_id,
                 chapter_id,
                 chapter_number,
                 "durable chapter repair candidate generation failed"
             );
             return finish_provider_failure(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 config,
                 &reason_code,
                 Some(diagnostic),
@@ -219,32 +244,24 @@ pub(crate) async fn execute_chapter_repair_step(
         || generated.chapter_number != expected_chapter.chapter_number
     {
         return finish_failure(
-            db,
-            record,
+            context,
             claimed,
-            step,
-            CHAPTER_REPAIR_FACTS_INVALID,
-            NovelAutopilotFailureCounterKind::None,
-            true,
-            NovelAutopilotQualityDecision::ManualReview,
-            None,
-            Some(NovelAutopilotFailureDiagnostic::context_invalid(
-                "invalid_result",
-            )),
+            ChapterRepairFailureInput::manual_review_context(
+                CHAPTER_REPAIR_FACTS_INVALID,
+                NovelAutopilotFailureDiagnostic::context_invalid("invalid_result"),
+            ),
         )
         .await;
     }
 
     match route_quality_action(generated.quality_gate_action.as_deref()) {
         ChapterRepairQualityRoute::Accept => {
-            commit_accepted_repair(db, record, claimed, step, expected_chapter, generated).await
+            commit_accepted_repair(context, claimed, expected_chapter, generated).await
         }
         ChapterRepairQualityRoute::Retry(decision) => {
             finish_quality_failure(
-                db,
-                record,
+                context,
                 claimed,
-                step,
                 config,
                 &expected_chapter,
                 generated,
@@ -253,17 +270,14 @@ pub(crate) async fn execute_chapter_repair_step(
             .await
         }
         ChapterRepairQualityRoute::ManualReview => {
-            persist_manual_review_candidate(db, record, claimed, step, &expected_chapter, generated)
-                .await
+            persist_manual_review_candidate(context, claimed, &expected_chapter, generated).await
         }
     }
 }
 
 async fn persist_manual_review_candidate(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterRepairStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     expected_chapter: &ChapterBusinessSnapshot,
     generated: ChapterRepairCandidate,
 ) -> Result<ChapterRepairAdapterOutcome, ChapterRepairAdapterError> {
@@ -272,14 +286,14 @@ async fn persist_manual_review_candidate(
     let quality_gate_action = generated.quality_gate_action.clone();
     let quality_gate_message = generated.quality_gate_message.clone();
     let terminal = NovelAutopilotRepository::persist_chapter_manual_review_candidate(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
+        &context.step.step_key,
         NovelAutopilotStepType::ChapterRepair,
-        Some(&record.task_id),
+        Some(&context.record.task_id),
         expected_chapter,
         NovelAutopilotStepStatus::Failed,
         CHAPTER_REPAIR_MANUAL_REVIEW,
@@ -310,7 +324,7 @@ async fn persist_manual_review_candidate(
             "reason_code": CHAPTER_REPAIR_MANUAL_REVIEW,
             "step_id": terminal.step.id,
             "candidate_id": terminal.step.id,
-            "step_type": step.step_type,
+            "step_type": context.step.step_type,
             "step_status": terminal.step.status,
             "chapter_id": expected_chapter.chapter_id,
             "chapter_number": expected_chapter.chapter_number,
@@ -324,29 +338,29 @@ async fn persist_manual_review_candidate(
 }
 
 async fn commit_accepted_repair(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterRepairStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     expected_chapter: ChapterBusinessSnapshot,
     generated: ChapterRepairCandidate,
 ) -> Result<ChapterRepairAdapterOutcome, ChapterRepairAdapterError> {
     let word_count = generated.word_count;
     let result_digest = generated.content_digest.clone();
+    let quality_metrics = generated.quality_metrics.clone();
     let committed = match NovelAutopilotRepository::commit_chapter_repair_step(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        &context.step.step_key,
+        Some(&context.record.task_id),
         &expected_chapter,
         NovelAutopilotChapterRepairCommit {
             content: generated.content,
             word_count,
             status: generated.chapter_status,
             result_digest,
+            quality_metrics,
         },
     )
     .await
@@ -354,18 +368,12 @@ async fn commit_accepted_repair(
         Ok(committed) => committed,
         Err(NovelAutopilotRepositoryError::BusinessDataChanged) => {
             return finish_failure(
-                db,
-                record,
+                context,
                 claimed,
-                step,
-                CHAPTER_REPAIR_BUSINESS_DATA_CHANGED,
-                NovelAutopilotFailureCounterKind::None,
-                true,
-                NovelAutopilotQualityDecision::ManualReview,
-                None,
-                Some(NovelAutopilotFailureDiagnostic::context_invalid(
-                    "business_data_changed",
-                )),
+                ChapterRepairFailureInput::manual_review_context(
+                    CHAPTER_REPAIR_BUSINESS_DATA_CHANGED,
+                    NovelAutopilotFailureDiagnostic::context_invalid("business_data_changed"),
+                ),
             )
             .await;
         }
@@ -380,7 +388,7 @@ async fn commit_accepted_repair(
             "run_version": committed.run.version,
             "dispatch_status": "step_completed",
             "step_id": committed.step.id,
-            "step_type": step.step_type,
+            "step_type": context.step.step_type,
             "step_status": committed.step.status,
             "chapter_id": expected_chapter.chapter_id,
             "chapter_number": expected_chapter.chapter_number,
@@ -388,15 +396,13 @@ async fn commit_accepted_repair(
             "quality_decision": NovelAutopilotQualityDecision::Accept,
             "result_digest": committed.step.result_digest,
         }),
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 
 async fn finish_provider_failure(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterRepairStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     reason_code: &str,
     failure_diagnostic: Option<NovelAutopilotFailureDiagnostic>,
@@ -413,29 +419,27 @@ async fn finish_provider_failure(
         || (counts_as_provider_failure
             && next_failures >= i32_from_u32(config.max_consecutive_provider_failures));
     finish_failure(
-        db,
-        record,
+        context,
         claimed,
-        step,
-        reason_code,
-        if counts_as_provider_failure {
-            NovelAutopilotFailureCounterKind::Provider
-        } else {
-            NovelAutopilotFailureCounterKind::None
+        ChapterRepairFailureInput {
+            reason_code,
+            failure_counter_kind: if counts_as_provider_failure {
+                NovelAutopilotFailureCounterKind::Provider
+            } else {
+                NovelAutopilotFailureCounterKind::None
+            },
+            waiting_human,
+            quality_decision: None,
+            candidate_evidence: None,
+            failure_diagnostic,
         },
-        waiting_human,
-        NovelAutopilotQualityDecision::Retry,
-        None,
-        failure_diagnostic,
     )
     .await
 }
 
 async fn finish_quality_failure(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterRepairStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
     config: &NovelAutopilotRunConfig,
     expected_chapter: &ChapterBusinessSnapshot,
     generated: ChapterRepairCandidate,
@@ -458,15 +462,8 @@ async fn finish_quality_failure(
         decision
     };
     if waiting_human {
-        return persist_manual_review_candidate(
-            db,
-            record,
-            claimed,
-            step,
-            expected_chapter,
-            generated,
-        )
-        .await;
+        return persist_manual_review_candidate(context, claimed, expected_chapter, generated)
+            .await;
     }
     let draft_attempt = generated.build_retry_draft_attempt(
         &expected_chapter.project_id,
@@ -478,37 +475,37 @@ async fn finish_quality_failure(
     );
     let result_digest = generated.content_digest.clone();
     finish_failure(
-        db,
-        record,
+        context,
         claimed,
-        step,
-        reason_code,
-        NovelAutopilotFailureCounterKind::Quality,
-        false,
-        persisted_decision,
-        Some(NovelAutopilotChapterRepairFailureEvidence {
-            expected_chapter: expected_chapter.clone(),
-            draft_attempt,
-            result_digest,
-        }),
-        None,
+        ChapterRepairFailureInput {
+            reason_code,
+            failure_counter_kind: NovelAutopilotFailureCounterKind::Quality,
+            waiting_human: false,
+            quality_decision: Some(persisted_decision),
+            candidate_evidence: Some(NovelAutopilotChapterRepairFailureEvidence {
+                expected_chapter: expected_chapter.clone(),
+                draft_attempt,
+                result_digest,
+            }),
+            failure_diagnostic: None,
+        },
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finish_failure(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
+    context: ChapterRepairStepContext<'_>,
     claimed: ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
-    reason_code: &str,
-    failure_counter_kind: NovelAutopilotFailureCounterKind,
-    waiting_human: bool,
-    quality_decision: NovelAutopilotQualityDecision,
-    candidate_evidence: Option<NovelAutopilotChapterRepairFailureEvidence>,
-    failure_diagnostic: Option<NovelAutopilotFailureDiagnostic>,
+    failure: ChapterRepairFailureInput<'_>,
 ) -> Result<ChapterRepairAdapterOutcome, ChapterRepairAdapterError> {
+    let ChapterRepairFailureInput {
+        reason_code,
+        failure_counter_kind,
+        waiting_human,
+        quality_decision,
+        candidate_evidence,
+        failure_diagnostic,
+    } = failure;
     let quality_diagnostics = candidate_evidence.as_ref().map(|evidence| {
         build_safe_quality_diagnostic(
             evidence.draft_attempt.quality_metrics.as_ref(),
@@ -520,13 +517,13 @@ async fn finish_failure(
         .as_ref()
         .and_then(NovelAutopilotFailureDiagnostic::retry_after_seconds);
     let terminal = NovelAutopilotRepository::finish_chapter_repair_failure(
-        db,
+        context.db,
         &claimed.step.id,
-        &record.user_id,
+        &context.record.user_id,
         claimed.run.version,
         claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        &context.step.step_key,
+        Some(&context.record.task_id),
         reason_code,
         failure_counter_kind,
         retry_after_seconds,
@@ -545,10 +542,10 @@ async fn finish_failure(
         "dispatch_status": if waiting_human { "waiting_human" } else { "retry_scheduled" },
         "reason_code": reason_code,
         "step_id": terminal.step.id,
-        "step_type": step.step_type,
+        "step_type": context.step.step_type,
         "step_status": terminal.step.status,
-        "chapter_id": step.chapter_id,
-        "chapter_number": step.chapter_number,
+        "chapter_id": context.step.chapter_id,
+        "chapter_number": context.step.chapter_number,
         "attempt": terminal.step.attempt,
         "quality_decision": terminal.step.quality_decision,
         "result_digest": terminal.step.result_digest,
@@ -564,7 +561,7 @@ async fn finish_failure(
     } else {
         Ok(ChapterRepairAdapterOutcome::StepCompleted {
             result,
-            run: terminal.run,
+            run: Box::new(terminal.run),
         })
     }
 }

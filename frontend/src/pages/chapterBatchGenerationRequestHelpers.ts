@@ -13,7 +13,7 @@ import type {
 import type {
   BatchProgressState,
   BatchTaskMeta,
-} from './chapterBatchGenerationPollingHelpers';
+} from '../features/chapters/batch-generation/types';
 
 export interface BatchGenerateFormValues {
   startChapterNumber: number;

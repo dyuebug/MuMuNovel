@@ -38,7 +38,7 @@ use crate::services::autopilot_coordinator_service::execute_novel_autopilot_task
 use crate::services::autopilot_invocation_audit_service::{
     create_queued_autopilot_invocation_audit, mark_autopilot_invocation_cancelled,
 };
-use crate::services::book_import_service::BookImportService;
+use crate::services::book_import_service::{BookImportApplyInput, BookImportService};
 use crate::services::chapter_candidate_route_gateway_service::ChapterCandidateRouteGatewayConfig;
 use crate::services::chapter_regeneration_prepare_service::{
     build_full_chapter_regeneration_stream_request_from_route_payload,
@@ -466,7 +466,7 @@ enum AuthenticatedTaskPreparation {
     Existing(AuthenticatedTaskCreateResponse),
     Ready {
         response: AuthenticatedTaskCreateResponse,
-        record: TaskRecord,
+        record: Box<TaskRecord>,
         execution_payload: Value,
     },
 }
@@ -572,7 +572,7 @@ async fn prepare_task_for_authenticated_user(
     };
     Ok(AuthenticatedTaskPreparation::Ready {
         response,
-        record,
+        record: Box::new(record),
         execution_payload,
     })
 }
@@ -598,7 +598,7 @@ pub(crate) async fn create_task_for_authenticated_user(
                 stream_hub,
                 book_import_service,
                 None,
-                record,
+                *record,
                 execution_payload,
             );
             Ok(response)
@@ -684,7 +684,7 @@ pub(crate) async fn schedule_owned_novel_book_autopilot_tick(
                     stream_hub,
                     book_import_service,
                     Some(candidate_gateway_config),
-                    record,
+                    *record,
                     execution_payload,
                 );
             }
@@ -717,7 +717,7 @@ pub(crate) async fn schedule_owned_novel_book_autopilot_tick(
                         stream_hub,
                         book_import_service,
                         Some(candidate_gateway_config),
-                        record,
+                        *record,
                         execution_payload,
                     );
                 }
@@ -828,11 +828,13 @@ fn spawn_task_execution(
             biased;
             _ = cancellation_token.cancelled() => None,
             result = execute_task(
-                &db,
-                &registry,
-                &stream_hub,
-                book_import_service.clone(),
-                candidate_gateway_config.clone(),
+                TaskExecutorDependencies {
+                    db: &db,
+                    registry: &registry,
+                    stream_hub: &stream_hub,
+                    book_import_service: book_import_service.clone(),
+                    candidate_gateway_config: candidate_gateway_config.clone(),
+                },
                 &record,
                 payload,
                 cancellation_token.clone(),
@@ -1380,16 +1382,27 @@ async fn best_effort_wait_for_human_after_execution_failure(
     }
 }
 
-async fn execute_task(
-    db: &DatabaseConnection,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+struct TaskExecutorDependencies<'a> {
+    db: &'a DatabaseConnection,
+    registry: &'a TaskRegistry,
+    stream_hub: &'a TaskStreamHub,
     book_import_service: Arc<BookImportService>,
     candidate_gateway_config: Option<ChapterCandidateRouteGatewayConfig>,
+}
+
+async fn execute_task(
+    dependencies: TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<(), String> {
+    let TaskExecutorDependencies {
+        db,
+        registry,
+        stream_hub,
+        book_import_service,
+        candidate_gateway_config,
+    } = dependencies;
     match record.task_type.as_str() {
         "novel_autopilot" => {
             let result = execute_novel_autopilot_task(db, record, payload).await?;
@@ -2129,6 +2142,14 @@ async fn run_book_import_apply(
         .and_then(Value::as_str)
         .unwrap_or("append")
         .to_string();
+    let input = BookImportApplyInput::new(
+        book_import_task_id,
+        record.user_id.clone(),
+        project_suggestion,
+        chapters,
+        outlines,
+        import_mode,
+    );
 
     let (tx, mut rx) = mpsc::channel(256);
     let result_capture = Arc::new(Mutex::new(None));
@@ -2143,18 +2164,7 @@ async fn run_book_import_apply(
     );
     let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
-    service
-        .apply_import_stream(
-            db,
-            &book_import_task_id,
-            &record.user_id,
-            &project_suggestion,
-            &chapters,
-            &outlines,
-            &import_mode,
-            &channel,
-        )
-        .await;
+    service.apply_import_stream(db, input, &channel).await;
 
     drop(channel);
     let _ = drain_handle.await;
@@ -2312,6 +2322,274 @@ fn map_task_list_query_request_error(
     (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail })))
 }
 
+/// GET /api/background-tasks/:task_id
+pub async fn get_task(
+    Extension(claims): Extension<Claims>,
+    Extension(registry): Extension<TaskRegistry>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    match registry.get(&task_id).await {
+        Some(record) => {
+            if record.user_id != claims.sub {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"success": false, "message": "无权限访问此任务"})),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, Json(compatible_task_payload(&record))).into_response()
+        }
+        None => (StatusCode::OK, Json(build_missing_task_payload(&task_id))).into_response(),
+    }
+}
+
+async fn cancel_active_task(
+    registry: &TaskRegistry,
+    task_id: &str,
+    user_id: &str,
+) -> Option<TaskRecord> {
+    let now = Utc::now();
+    registry
+        .update_if(
+            task_id,
+            |record| record.user_id == user_id && record.status.is_active(),
+            |record| {
+                let checkpoint = touch_checkpoint_at(
+                    record.checkpoint.as_ref(),
+                    "cancelled",
+                    Some(record.progress),
+                    Some("任务已取消"),
+                    Some(&json!({"error": "用户取消"})),
+                    now,
+                );
+                record.status = TaskStatus::Cancelled;
+                record.message = "任务已取消".into();
+                record.completed_at = Some(now);
+                record.updated_at = now;
+                record.checkpoint = Some(checkpoint);
+            },
+        )
+        .await
+}
+
+pub(crate) async fn cancel_task_runtime(
+    registry: &TaskRegistry,
+    stream_hub: &TaskStreamHub,
+    task_id: &str,
+    user_id: &str,
+) -> Option<TaskRecord> {
+    let updated = cancel_active_task(registry, task_id, user_id).await?;
+    global_cooperative_cancellation_registry()
+        .cancel(CooperativeCancellationScope::BackgroundTask, task_id);
+    let event = TaskEvent {
+        event_type: "cancelled".into(),
+        task_id: Some(task_id.to_string()),
+        message: Some("任务已取消".into()),
+        progress: None,
+        status: Some("cancelled".into()),
+        content: None,
+        data: None,
+        error: None,
+    };
+    stream_hub.fanout_terminal(task_id, &event).await;
+    Some(updated)
+}
+
+/// POST /api/background-tasks/:task_id/cancel
+pub async fn cancel_task(
+    Extension(claims): Extension<Claims>,
+    Extension(db): Extension<DatabaseConnection>,
+    Extension(registry): Extension<TaskRegistry>,
+    Extension(stream_hub): Extension<TaskStreamHub>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    match registry.get(&task_id).await {
+        Some(record) if record.user_id == claims.sub && record.status.is_active() => {
+            let Some(updated) =
+                cancel_task_runtime(&registry, &stream_hub, &task_id, &claims.sub).await
+            else {
+                return (
+                    StatusCode::OK,
+                    Json(json!({"success": false, "message": "任务不存在或已完成"})),
+                )
+                    .into_response();
+            };
+
+            if updated.task_type == "novel_autopilot" {
+                if let Err(error) = mark_autopilot_invocation_cancelled(&db, &task_id).await {
+                    tracing::error!(
+                        event = "autopilot_invocation_audit_cancel_update_failed",
+                        task_id = %task_id,
+                        error_code = error.code(),
+                        "autopilot invocation audit cancellation could not be persisted"
+                    );
+                }
+            }
+
+            (
+                StatusCode::OK,
+                Json({
+                    let mut payload = compatible_task_payload(&updated);
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("message".to_string(), json!("任务已取消"));
+                    }
+                    payload
+                }),
+            )
+                .into_response()
+        }
+        Some(_) => (
+            StatusCode::OK,
+            Json(json!({"success": false, "message": "任务不存在或已完成"})),
+        )
+            .into_response(),
+        None => (
+            StatusCode::OK,
+            Json(json!({"success": false, "message": "任务不存在"})),
+        )
+            .into_response(),
+    }
+}
+
+/// PATCH /api/background-tasks/:task_id/workflow-state
+pub async fn update_workflow_state(
+    Extension(claims): Extension<Claims>,
+    Extension(registry): Extension<TaskRegistry>,
+    Extension(stream_hub): Extension<TaskStreamHub>,
+    Path(task_id): Path<String>,
+    Json(update): Json<TaskWorkflowUpdate>,
+) -> impl IntoResponse {
+    match registry.get(&task_id).await {
+        Some(record) if record.user_id == claims.sub => {
+            registry
+                .update(&task_id, |r| {
+                    if let Some(sc) = &update.stage_code {
+                        r.stage_code = Some(sc.clone());
+                    }
+                    if let Some(em) = &update.execution_mode {
+                        r.execution_mode = em.clone();
+                    }
+                    if let Some(ws) = &update.workflow_scope {
+                        r.workflow_scope = Some(ws.clone());
+                    }
+                    if let Some(msg) = &update.message {
+                        r.message = msg.clone();
+                    }
+                    if let Some(prog) = update.progress {
+                        r.progress = prog.clamp(0, 100);
+                    }
+                    if let Some(cp) = &update.checkpoint {
+                        r.checkpoint = Some(cp.clone());
+                    }
+                    r.updated_at = Utc::now();
+                })
+                .await;
+
+            if let Some(updated) = registry.get(&task_id).await {
+                let event = TaskEvent {
+                    event_type: "progress".into(),
+                    task_id: Some(task_id.clone()),
+                    message: Some(updated.message.clone()),
+                    progress: Some(updated.progress),
+                    status: Some(updated.status.to_string()),
+                    content: None,
+                    data: None,
+                    error: None,
+                };
+                stream_hub.fanout(&task_id, &event).await;
+
+                return (StatusCode::OK, Json(compatible_task_payload(&updated))).into_response();
+            }
+
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"success": false, "message": "任务不存在"})),
+            )
+                .into_response()
+        }
+        Some(_) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"success": false, "message": "无权限修改此任务"})),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"success": false, "message": "任务不存在"})),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/background-tasks/:task_id/stream — SSE real-time progress stream
+pub async fn stream_task(
+    Extension(claims): Extension<Claims>,
+    Extension(registry): Extension<TaskRegistry>,
+    Extension(stream_hub): Extension<TaskStreamHub>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    // Verify task exists and belongs to user, capture current state
+    let record = match registry.get(&task_id).await {
+        Some(r) if r.user_id != claims.sub => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"success": false, "message": "无权限访问此任务"})),
+            )
+                .into_response();
+        }
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"success": false, "message": "任务不存在"})),
+            )
+                .into_response();
+        }
+        Some(r) => r,
+    };
+
+    // Subscribe before refreshing the snapshot so a transition after authorization is represented
+    // either by the latest connected snapshot or by the queued broadcast stream.
+    let (rx, record) =
+        subscribe_task_with_latest_snapshot(&registry, &stream_hub, &task_id, record).await;
+    let status_event = build_connected_task_event(&task_id, &record);
+    let initial_json = serde_json::to_string(&status_event).unwrap_or_default();
+
+    let events = futures::stream::unfold(
+        TaskStreamState::new(rx, registry.clone(), task_id.clone()),
+        next_task_stream_data,
+    )
+    .map(|data| {
+        Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(data))
+    });
+    let init = tokio_stream::once(Ok::<_, std::convert::Infallible>(
+        axum::response::sse::Event::default().data(initial_json),
+    ));
+
+    Sse::new(init.chain(events))
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(std::time::Duration::from_secs(10))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+pub fn routes() -> axum::Router {
+    use axum::routing::{get, patch, post};
+
+    axum::Router::new()
+        .route(
+            BACKGROUND_TASKS_LIST_CREATE_ROUTE,
+            post(create_task).get(list_tasks),
+        )
+        .route(BACKGROUND_TASKS_DETAIL_ROUTE, get(get_task))
+        .route(BACKGROUND_TASKS_STREAM_ROUTE, get(stream_task))
+        .route(BACKGROUND_TASKS_CANCEL_ROUTE, post(cancel_task))
+        .route(
+            BACKGROUND_TASKS_WORKFLOW_STATE_ROUTE,
+            patch(update_workflow_state),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2338,8 +2616,8 @@ mod tests {
         normalize_task_statuses_query, novel_book_autopilot_completion_message,
         prepare_task_execution_payload, spawn_channel_progress_bridge, spawn_task_execution,
         subscribe_task_with_latest_snapshot, sync_channel_state_to_task,
-        task_type_allows_empty_project, wait_for_task_not_before, TaskListQueryRequestError,
-        TaskListRequest, TaskStreamState, BACKGROUND_TASKS_CANCEL_ROUTE,
+        task_type_allows_empty_project, wait_for_task_not_before, TaskExecutorDependencies,
+        TaskListQueryRequestError, TaskListRequest, TaskStreamState, BACKGROUND_TASKS_CANCEL_ROUTE,
         BACKGROUND_TASKS_DETAIL_ROUTE, BACKGROUND_TASKS_LIST_CREATE_ROUTE,
         BACKGROUND_TASKS_STREAM_ROUTE, BACKGROUND_TASKS_WORKFLOW_STATE_ROUTE,
     };
@@ -2646,11 +2924,13 @@ mod tests {
         let service = BookImportService::new();
 
         execute_task(
-            &db,
-            &registry,
-            &stream_hub,
-            Arc::new(service),
-            None,
+            TaskExecutorDependencies {
+                db: &db,
+                registry: &registry,
+                stream_hub: &stream_hub,
+                book_import_service: Arc::new(service),
+                candidate_gateway_config: None,
+            },
             &record,
             payload,
             cancellation_registration.token(),
@@ -3705,272 +3985,4 @@ mod tests {
             Err(TaskListQueryRequestError::LimitTooLarge)
         );
     }
-}
-
-/// GET /api/background-tasks/:task_id
-pub async fn get_task(
-    Extension(claims): Extension<Claims>,
-    Extension(registry): Extension<TaskRegistry>,
-    Path(task_id): Path<String>,
-) -> impl IntoResponse {
-    match registry.get(&task_id).await {
-        Some(record) => {
-            if record.user_id != claims.sub {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"success": false, "message": "无权限访问此任务"})),
-                )
-                    .into_response();
-            }
-            (StatusCode::OK, Json(compatible_task_payload(&record))).into_response()
-        }
-        None => (StatusCode::OK, Json(build_missing_task_payload(&task_id))).into_response(),
-    }
-}
-
-async fn cancel_active_task(
-    registry: &TaskRegistry,
-    task_id: &str,
-    user_id: &str,
-) -> Option<TaskRecord> {
-    let now = Utc::now();
-    registry
-        .update_if(
-            task_id,
-            |record| record.user_id == user_id && record.status.is_active(),
-            |record| {
-                let checkpoint = touch_checkpoint_at(
-                    record.checkpoint.as_ref(),
-                    "cancelled",
-                    Some(record.progress),
-                    Some("任务已取消"),
-                    Some(&json!({"error": "用户取消"})),
-                    now,
-                );
-                record.status = TaskStatus::Cancelled;
-                record.message = "任务已取消".into();
-                record.completed_at = Some(now);
-                record.updated_at = now;
-                record.checkpoint = Some(checkpoint);
-            },
-        )
-        .await
-}
-
-pub(crate) async fn cancel_task_runtime(
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
-    task_id: &str,
-    user_id: &str,
-) -> Option<TaskRecord> {
-    let updated = cancel_active_task(registry, task_id, user_id).await?;
-    global_cooperative_cancellation_registry()
-        .cancel(CooperativeCancellationScope::BackgroundTask, task_id);
-    let event = TaskEvent {
-        event_type: "cancelled".into(),
-        task_id: Some(task_id.to_string()),
-        message: Some("任务已取消".into()),
-        progress: None,
-        status: Some("cancelled".into()),
-        content: None,
-        data: None,
-        error: None,
-    };
-    stream_hub.fanout_terminal(task_id, &event).await;
-    Some(updated)
-}
-
-/// POST /api/background-tasks/:task_id/cancel
-pub async fn cancel_task(
-    Extension(claims): Extension<Claims>,
-    Extension(db): Extension<DatabaseConnection>,
-    Extension(registry): Extension<TaskRegistry>,
-    Extension(stream_hub): Extension<TaskStreamHub>,
-    Path(task_id): Path<String>,
-) -> impl IntoResponse {
-    match registry.get(&task_id).await {
-        Some(record) if record.user_id == claims.sub && record.status.is_active() => {
-            let Some(updated) =
-                cancel_task_runtime(&registry, &stream_hub, &task_id, &claims.sub).await
-            else {
-                return (
-                    StatusCode::OK,
-                    Json(json!({"success": false, "message": "任务不存在或已完成"})),
-                )
-                    .into_response();
-            };
-
-            if updated.task_type == "novel_autopilot" {
-                if let Err(error) = mark_autopilot_invocation_cancelled(&db, &task_id).await {
-                    tracing::error!(
-                        event = "autopilot_invocation_audit_cancel_update_failed",
-                        task_id = %task_id,
-                        error_code = error.code(),
-                        "autopilot invocation audit cancellation could not be persisted"
-                    );
-                }
-            }
-
-            (
-                StatusCode::OK,
-                Json({
-                    let mut payload = compatible_task_payload(&updated);
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert("message".to_string(), json!("任务已取消"));
-                    }
-                    payload
-                }),
-            )
-                .into_response()
-        }
-        Some(_) => (
-            StatusCode::OK,
-            Json(json!({"success": false, "message": "任务不存在或已完成"})),
-        )
-            .into_response(),
-        None => (
-            StatusCode::OK,
-            Json(json!({"success": false, "message": "任务不存在"})),
-        )
-            .into_response(),
-    }
-}
-
-/// PATCH /api/background-tasks/:task_id/workflow-state
-pub async fn update_workflow_state(
-    Extension(claims): Extension<Claims>,
-    Extension(registry): Extension<TaskRegistry>,
-    Extension(stream_hub): Extension<TaskStreamHub>,
-    Path(task_id): Path<String>,
-    Json(update): Json<TaskWorkflowUpdate>,
-) -> impl IntoResponse {
-    match registry.get(&task_id).await {
-        Some(record) if record.user_id == claims.sub => {
-            registry
-                .update(&task_id, |r| {
-                    if let Some(sc) = &update.stage_code {
-                        r.stage_code = Some(sc.clone());
-                    }
-                    if let Some(em) = &update.execution_mode {
-                        r.execution_mode = em.clone();
-                    }
-                    if let Some(ws) = &update.workflow_scope {
-                        r.workflow_scope = Some(ws.clone());
-                    }
-                    if let Some(msg) = &update.message {
-                        r.message = msg.clone();
-                    }
-                    if let Some(prog) = update.progress {
-                        r.progress = prog.clamp(0, 100);
-                    }
-                    if let Some(cp) = &update.checkpoint {
-                        r.checkpoint = Some(cp.clone());
-                    }
-                    r.updated_at = Utc::now();
-                })
-                .await;
-
-            if let Some(updated) = registry.get(&task_id).await {
-                let event = TaskEvent {
-                    event_type: "progress".into(),
-                    task_id: Some(task_id.clone()),
-                    message: Some(updated.message.clone()),
-                    progress: Some(updated.progress),
-                    status: Some(updated.status.to_string()),
-                    content: None,
-                    data: None,
-                    error: None,
-                };
-                stream_hub.fanout(&task_id, &event).await;
-
-                return (StatusCode::OK, Json(compatible_task_payload(&updated))).into_response();
-            }
-
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"success": false, "message": "任务不存在"})),
-            )
-                .into_response()
-        }
-        Some(_) => (
-            StatusCode::FORBIDDEN,
-            Json(json!({"success": false, "message": "无权限修改此任务"})),
-        )
-            .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"success": false, "message": "任务不存在"})),
-        )
-            .into_response(),
-    }
-}
-
-/// GET /api/background-tasks/:task_id/stream — SSE real-time progress stream
-pub async fn stream_task(
-    Extension(claims): Extension<Claims>,
-    Extension(registry): Extension<TaskRegistry>,
-    Extension(stream_hub): Extension<TaskStreamHub>,
-    Path(task_id): Path<String>,
-) -> impl IntoResponse {
-    // Verify task exists and belongs to user, capture current state
-    let record = match registry.get(&task_id).await {
-        Some(r) if r.user_id != claims.sub => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"success": false, "message": "无权限访问此任务"})),
-            )
-                .into_response();
-        }
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"success": false, "message": "任务不存在"})),
-            )
-                .into_response();
-        }
-        Some(r) => r,
-    };
-
-    // Subscribe before refreshing the snapshot so a transition after authorization is represented
-    // either by the latest connected snapshot or by the queued broadcast stream.
-    let (rx, record) =
-        subscribe_task_with_latest_snapshot(&registry, &stream_hub, &task_id, record).await;
-    let status_event = build_connected_task_event(&task_id, &record);
-    let initial_json = serde_json::to_string(&status_event).unwrap_or_default();
-
-    let events = futures::stream::unfold(
-        TaskStreamState::new(rx, registry.clone(), task_id.clone()),
-        next_task_stream_data,
-    )
-    .map(|data| {
-        Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(data))
-    });
-    let init = tokio_stream::once(Ok::<_, std::convert::Infallible>(
-        axum::response::sse::Event::default().data(initial_json),
-    ));
-
-    Sse::new(init.chain(events))
-        .keep_alive(
-            axum::response::sse::KeepAlive::new()
-                .interval(std::time::Duration::from_secs(10))
-                .text("ping"),
-        )
-        .into_response()
-}
-
-pub fn routes() -> axum::Router {
-    use axum::routing::{get, patch, post};
-
-    axum::Router::new()
-        .route(
-            BACKGROUND_TASKS_LIST_CREATE_ROUTE,
-            post(create_task).get(list_tasks),
-        )
-        .route(BACKGROUND_TASKS_DETAIL_ROUTE, get(get_task))
-        .route(BACKGROUND_TASKS_STREAM_ROUTE, get(stream_task))
-        .route(BACKGROUND_TASKS_CANCEL_ROUTE, post(cancel_task))
-        .route(
-            BACKGROUND_TASKS_WORKFLOW_STATE_ROUTE,
-            patch(update_workflow_state),
-        )
 }

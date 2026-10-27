@@ -30,7 +30,6 @@ use crate::services::chapter_candidate_targeted_final_repair_service::{
     ChapterCandidateTargetedFinalRepairOutputCollectInput,
     ChapterCandidateTargetedFinalRepairRecordBuildInput,
     ChapterCandidateTargetedFinalRepairRequest, ChapterCandidateTargetedFinalRepairResult,
-    ChapterCandidateTargetedFinalRepairSuffixInput,
 };
 use crate::services::chapter_candidate_word_budget_repair_service::{
     build_default_word_budget_repair_dependencies, maybe_apply_word_budget_repair_workflow,
@@ -204,13 +203,12 @@ where
                 let collect_output = Arc::clone(&collect_output);
                 let build_record = Arc::clone(&build_record);
                 Box::pin(async move {
-                    let mut targeted_dependencies =
-                        build_default_targeted_repair_dependencies(collect_output, build_record);
-                    execute_targeted_final_repair_pass_workflow(
+                    execute_default_targeted_repair_pass(
                         targeted_request,
                         selected_candidate,
                         candidates,
-                        &mut targeted_dependencies,
+                        collect_output,
+                        build_record,
                     )
                     .await
                 })
@@ -243,21 +241,13 @@ where
         .await
 }
 
-fn build_default_targeted_repair_dependencies<CollectOutput, CollectFuture, BuildRecord>(
+async fn execute_default_targeted_repair_pass<CollectOutput, CollectFuture, BuildRecord>(
+    targeted_request: &mut ChapterCandidateTargetedFinalRepairRequest,
+    selected_candidate: Value,
+    candidates: Vec<Value>,
     collect_output: Arc<Mutex<CollectOutput>>,
     build_record: Arc<Mutex<BuildRecord>>,
-) -> crate::services::chapter_candidate_targeted_final_repair_service::ChapterCandidateTargetedFinalRepairDependencies<
-    impl FnMut(ChapterCandidateTargetedFinalRepairSuffixInput) -> Option<String>,
-    impl FnMut(f64, Option<Value>) -> f64,
-    impl FnMut(i64, i64) -> i64,
-    impl FnMut(ChapterCandidateTargetedFinalRepairOutputCollectInput) -> Pin<Box<dyn Future<Output = Result<ChapterCandidateOutput, String>> + Send>>,
-    impl FnMut(i64) -> Option<i64>,
-    impl FnMut(ChapterCandidateTargetedFinalRepairRecordBuildInput) -> Result<Value, String>,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Value) -> bool,
->
+) -> ChapterCandidateTargetedFinalRepairResult
 where
     CollectOutput:
         FnMut(ChapterCandidateDefaultOutputCollectInput) -> CollectFuture + Send + 'static,
@@ -265,7 +255,7 @@ where
     BuildRecord:
         FnMut(ChapterCandidateDefaultRecordBuildInput) -> Result<Value, String> + Send + 'static,
 {
-    build_default_targeted_final_repair_dependencies(
+    let mut targeted_dependencies = build_default_targeted_final_repair_dependencies(
         move |input| {
             let collect_output = Arc::clone(&collect_output);
             let future: Pin<
@@ -283,7 +273,14 @@ where
                 (build_record)(default_record_input_from_targeted(input))
             })
         },
+    );
+    execute_targeted_final_repair_pass_workflow(
+        targeted_request,
+        selected_candidate,
+        candidates,
+        &mut targeted_dependencies,
     )
+    .await
 }
 
 fn resolve_default_finalize_state_from_input<QualityGatePlanBuilder>(

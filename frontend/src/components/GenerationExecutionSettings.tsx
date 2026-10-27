@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Card, Select, Space, Switch, Typography, theme } from 'antd';
 
-import { settingsApi } from '../services/modularApi';
+import { settingsApi } from '../services/modules/settings';
 import { renderCompactSettingHint } from './storyCreationCommonUi';
 
 const { Text } = Typography;

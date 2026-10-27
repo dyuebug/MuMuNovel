@@ -1,46 +1,11 @@
 import { create } from 'zustand';
 import type {
-  ActiveStoryRepairPayload,
-  ChapterLatestQualityMetrics,
-  ChapterQualityMetricsSummary,
-  ChapterQualityProfileSummary,
-} from '../types';
+  BatchGenerationCheckpointLike,
+  BatchProgressState,
+} from '../features/chapters/batch-generation/types';
 
-type BatchGenerationCheckpointCompactionDetail = {
-  before?: number | null;
-  after?: number | null;
-};
-
-export type BatchGenerationCheckpointUiState = {
-  current_chapter_number?: number | null;
-  candidate_index?: number | null;
-  candidate_count?: number | null;
-  word_count?: number | null;
-  generation_path?: string | null;
-  attempt_kind?: string | null;
-  rerank_used?: boolean | null;
-  word_budget_repair_used?: boolean | null;
-  winner_candidate_index?: number | null;
-  pre_compaction_total_length?: number | null;
-  context_budget_limit?: number | null;
-  compaction_applied?: boolean | null;
-  compaction_details?: Record<string, BatchGenerationCheckpointCompactionDetail> | null;
-};
-
-export type BatchGenerationProgressUiState = {
-  status: string;
-  total: number;
-  completed: number;
-  current_chapter_number: number | null;
-  progress_percent?: number;
-  checkpoint?: BatchGenerationCheckpointUiState | null;
-  estimated_time_minutes?: number;
-  latest_quality_metrics?: ChapterLatestQualityMetrics | null;
-  quality_metrics_summary?: ChapterQualityMetricsSummary | null;
-  quality_profile_summary?: ChapterQualityProfileSummary | null;
-  failed_chapters?: Array<Record<string, unknown>>;
-  active_story_repair_payload?: ActiveStoryRepairPayload | null;
-};
+export type BatchGenerationCheckpointUiState = BatchGenerationCheckpointLike;
+export type BatchGenerationProgressUiState = BatchProgressState;
 
 type SingleChapterGenerationOverlayState = {
   loading: boolean;

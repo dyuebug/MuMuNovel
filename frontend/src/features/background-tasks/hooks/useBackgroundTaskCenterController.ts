@@ -1,14 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { message } from 'antd';
 import type { NavigateFunction } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { noAuthRedirectConfig } from '../../../services/core/httpClient';
-import {
-  backgroundTaskApi,
-  chapterApi,
-  chapterBatchTaskApi,
-  chapterSingleTaskApi,
-} from '../../../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../trackedClient';
+import { trackedChapterApi as chapterApi } from '../../chapters/trackedClient';
+import { trackedChapterBatchTaskApi as chapterBatchTaskApi } from '../../chapters/batch-generation/trackedClient';
+import { trackedChapterSingleTaskApi as chapterSingleTaskApi } from '../../chapters/workflows/trackedSingleTaskClient';
 import {
   consumePendingBackgroundTaskCenterOpen,
   OPEN_BACKGROUND_TASK_CENTER_EVENT,
@@ -28,6 +26,7 @@ import {
 import { buildBackgroundTaskCenterSummary } from '../model/summary';
 import { useRecoverableTaskSync } from './useRecoverableTaskSync';
 import { useTaskNotifications } from './useTaskNotifications';
+import { startBackgroundTaskCenterPolling } from '../backgroundTaskCenterPollingRuntime';
 
 const statusPriority: Record<TrackedBackgroundTask['status'], number> = {
   running: 0,
@@ -142,6 +141,13 @@ export const useBackgroundTaskCenterController = (params: {
       ),
     ),
   );
+  const claimedTaskPollingIds = useBackgroundTaskStore(
+    useShallow((state) => Object.keys(state.taskPollingOwners)),
+  );
+  const claimedTaskPollingIdSet = useMemo(
+    () => new Set(claimedTaskPollingIds),
+    [claimedTaskPollingIds],
+  );
   const removeTask = useBackgroundTaskStore((state) => state.removeTask);
   const clearTerminalTasks = useBackgroundTaskStore((state) => state.clearTerminalTasks);
 
@@ -173,8 +179,10 @@ export const useBackgroundTaskCenterController = (params: {
   const pollingActiveTasks = useMemo(
     () => (
       open
-        ? activeTasks
-        : closedActiveTaskPollKeys.map((entry) => {
+        ? activeTasks.filter((task) => !claimedTaskPollingIdSet.has(task.taskId))
+        : closedActiveTaskPollKeys
+          .filter((entry) => !claimedTaskPollingIdSet.has(entry.split('|')[1] || ''))
+          .map((entry) => {
           const [taskType, taskId, projectId = '', chapterId = ''] = entry.split('|');
           return {
             taskId,
@@ -182,18 +190,27 @@ export const useBackgroundTaskCenterController = (params: {
             projectId: projectId || undefined,
             checkpoint: chapterId ? { chapter_id: chapterId } : null,
           } as Pick<TrackedBackgroundTask, 'taskId' | 'taskType' | 'projectId' | 'checkpoint'>;
-        })
+          })
     ),
-    [activeTasks, closedActiveTaskPollKeys, open],
+    [activeTasks, claimedTaskPollingIdSet, closedActiveTaskPollKeys, open],
   );
   const activeTaskPollKey = useMemo(
-    () => (
-      open
-        ? activeTasks.map((task) => `${task.taskType}:${task.taskId}`).join('|')
-        : closedActiveTaskPollKeys.join('::')
+    () => JSON.stringify(
+      pollingActiveTasks
+        .map((task) => [
+          task.taskType,
+          task.taskId,
+          task.projectId ?? '',
+          typeof task.checkpoint?.chapter_id === 'string' ? task.checkpoint.chapter_id : '',
+        ])
+        .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
     ),
-    [activeTasks, closedActiveTaskPollKeys, open],
+    [pollingActiveTasks],
   );
+  const pollingActiveTasksRef = useRef(pollingActiveTasks);
+  useEffect(() => {
+    pollingActiveTasksRef.current = pollingActiveTasks;
+  }, [pollingActiveTasks]);
 
   const filterOptions = useMemo(
     () => [
@@ -260,27 +277,31 @@ export const useBackgroundTaskCenterController = (params: {
 
   useEffect(() => {
     if (hiddenByRoute) return;
-    if (pollingActiveTasks.length === 0) return;
+    if (activeTaskPollKey === '[]') return;
 
-    let stopped = false;
-    const handleMissingTask = (taskId: string, error: unknown) => {
+    const handleMissingTask = (
+      taskId: string,
+      error: unknown,
+      isOwnerActive: () => boolean,
+    ) => {
+      if (!isOwnerActive()) return;
       if (getErrorResponseStatus(error) !== 404) return;
       removeTask(taskId);
     };
 
-    const poll = async () => {
-      if (stopped) return;
+    const poll = async (isOwnerActive: () => boolean) => {
+      const tasks = pollingActiveTasksRef.current;
       await Promise.allSettled(
-        pollingActiveTasks.map((task) => {
+        tasks.map((task) => {
           if (task.taskType === 'chapters_batch_generate') {
             return chapterBatchTaskApi
-              .getBatchGenerateStatus(task.taskId, task.projectId)
-              .catch((error: unknown) => handleMissingTask(task.taskId, error));
+              .getBatchGenerateStatus(task.taskId, task.projectId, isOwnerActive)
+              .catch((error: unknown) => handleMissingTask(task.taskId, error, isOwnerActive));
           }
           if (task.taskType === 'chapter_single_generate') {
             return chapterSingleTaskApi
-              .getSingleGenerateTaskStatus(task.taskId, task.projectId)
-              .catch((error: unknown) => handleMissingTask(task.taskId, error));
+              .getSingleGenerateTaskStatus(task.taskId, task.projectId, isOwnerActive)
+              .catch((error: unknown) => handleMissingTask(task.taskId, error, isOwnerActive));
           }
           if (task.taskType === 'chapter_analysis') {
             const chapterId = typeof task.checkpoint?.chapter_id === 'string'
@@ -288,26 +309,23 @@ export const useBackgroundTaskCenterController = (params: {
               : undefined;
             if (!chapterId) return Promise.resolve(null);
             return chapterApi
-              .getChapterAnalysisStatus(chapterId, task.projectId, noAuthRedirectConfig())
-              .catch((error: unknown) => handleMissingTask(task.taskId, error));
+              .getChapterAnalysisStatus(
+                chapterId,
+                task.projectId,
+                noAuthRedirectConfig(),
+                isOwnerActive,
+              )
+              .catch((error: unknown) => handleMissingTask(task.taskId, error, isOwnerActive));
           }
           return backgroundTaskApi
-            .getTaskStatus(task.taskId)
-            .catch((error: unknown) => handleMissingTask(task.taskId, error));
+            .getTaskStatus(task.taskId, isOwnerActive)
+            .catch((error: unknown) => handleMissingTask(task.taskId, error, isOwnerActive));
         }),
       );
     };
 
-    void poll();
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 2000);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [activeTaskPollKey, hiddenByRoute, pollingActiveTasks, removeTask]);
+    return startBackgroundTaskCenterPolling(poll);
+  }, [activeTaskPollKey, hiddenByRoute, removeTask]);
 
   useTaskNotifications({
     knownProjectIds,

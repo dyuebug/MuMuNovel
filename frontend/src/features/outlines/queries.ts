@@ -1,13 +1,14 @@
 import { useCallback } from 'react';
-import { outlineApi } from '../../services/modularApi';
+import { outlineApi } from '../../services/modules/outlines';
 import { useStore } from '../../store';
 import {
   loadProjectCollection,
+  type ProjectCollectionRefreshMap,
   type RefreshCollectionOptions,
-} from '../../store/projectCollectionRefresh';
+} from '../projects/collectionRefresh';
 import type { Outline } from '../../types';
 
-const outlineRefreshPromises = new Map<string, Promise<Outline[]>>();
+const outlineRefreshPromises: ProjectCollectionRefreshMap<Outline> = new Map();
 
 export async function loadProjectOutlines(projectId?: string, options: RefreshCollectionOptions = {}) {
   return loadProjectCollection<Outline>({
@@ -23,8 +24,11 @@ export async function loadProjectOutlines(projectId?: string, options: RefreshCo
 }
 
 export function useOutlineQueries() {
-  const refreshOutlines = useCallback(async (projectId?: string) => {
-    return loadProjectOutlines(projectId);
+  const refreshOutlines = useCallback(async (
+    projectId?: string,
+    options: RefreshCollectionOptions = {},
+  ) => {
+    return loadProjectOutlines(projectId, options);
   }, []);
 
   return {

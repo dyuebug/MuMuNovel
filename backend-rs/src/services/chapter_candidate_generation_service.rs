@@ -14,7 +14,8 @@ pub(crate) use self::generation_owner::{
 };
 #[cfg(test)]
 use self::generation_owner::{
-    candidate_retry_payload_view, ChapterCandidateGenerationDependencies,
+    candidate_retry_payload_view, generate_candidate_pool_workflow_with_dependencies,
+    ChapterCandidateGenerationWorkflowDependencies,
 };
 
 pub(crate) fn build_chapter_candidate_generation_owner_contract() -> Value {
@@ -132,8 +133,9 @@ mod tests {
     use super::{
         build_chapter_candidate_generation_owner_contract, build_default_generation_dependencies,
         candidate_retry_payload_view, generate_candidate_pool_workflow,
-        ChapterCandidateGenerationDependencies, ChapterCandidateGenerationRequest,
-        ChapterCandidateOutputCollectInput, ChapterCandidateRecordBuildInput,
+        generate_candidate_pool_workflow_with_dependencies, ChapterCandidateGenerationRequest,
+        ChapterCandidateGenerationWorkflowDependencies, ChapterCandidateOutputCollectInput,
+        ChapterCandidateRecordBuildInput,
     };
     use crate::services::chapter_candidate_output_service::ChapterCandidateOutput;
     use crate::services::chapter_candidate_record_service::{
@@ -221,7 +223,7 @@ mod tests {
     async fn should_generate_initial_candidate_like_python_workflow() {
         let mut request = base_request(1);
         let mut collect_calls = Vec::<ChapterCandidateOutputCollectInput>::new();
-        let mut dependencies = ChapterCandidateGenerationDependencies {
+        let mut dependencies = ChapterCandidateGenerationWorkflowDependencies {
             collect_generation_candidate_output_fn: |input: ChapterCandidateOutputCollectInput| {
                 collect_calls.push(input.clone());
                 async move {
@@ -244,9 +246,10 @@ mod tests {
             select_best_generation_candidate_fn: |_candidates| None,
         };
 
-        let result = generate_candidate_pool_workflow(&mut request, &mut dependencies)
-            .await
-            .expect("candidate generation result");
+        let result =
+            generate_candidate_pool_workflow_with_dependencies(&mut request, &mut dependencies)
+                .await
+                .expect("candidate generation result");
 
         assert_eq!(result.candidate_count(), 1);
         assert_eq!(result.selected_candidate["full_content"], "candidate-1");
@@ -274,7 +277,7 @@ mod tests {
     async fn should_generate_retry_candidate_with_prompt_suffix_and_temperature() {
         let mut request = base_request(2);
         let mut collect_calls = Vec::<ChapterCandidateOutputCollectInput>::new();
-        let mut dependencies = ChapterCandidateGenerationDependencies {
+        let mut dependencies = ChapterCandidateGenerationWorkflowDependencies {
             collect_generation_candidate_output_fn: |input: ChapterCandidateOutputCollectInput| {
                 collect_calls.push(input.clone());
                 async move {
@@ -303,9 +306,10 @@ mod tests {
             },
         };
 
-        let result = generate_candidate_pool_workflow(&mut request, &mut dependencies)
-            .await
-            .expect("candidate generation result");
+        let result =
+            generate_candidate_pool_workflow_with_dependencies(&mut request, &mut dependencies)
+                .await
+                .expect("candidate generation result");
 
         assert_eq!(result.candidate_count(), 2);
         assert_eq!(result.selected_candidate["candidate_index"], 2);
@@ -391,7 +395,6 @@ mod tests {
         let result = generate_candidate_pool_workflow(&mut request, &mut dependencies)
             .await
             .expect("default generation result");
-        drop(dependencies);
 
         assert_eq!(result.candidate_count(), 2);
         assert_eq!(result.selected_candidate["candidate_index"], 2);
@@ -432,7 +435,7 @@ mod tests {
     async fn should_stop_when_retry_suffix_is_empty() {
         let mut request = base_request(3);
         let mut collect_count = 0usize;
-        let mut dependencies = ChapterCandidateGenerationDependencies {
+        let mut dependencies = ChapterCandidateGenerationWorkflowDependencies {
             collect_generation_candidate_output_fn: |input: ChapterCandidateOutputCollectInput| {
                 collect_count += 1;
                 async move {
@@ -451,9 +454,10 @@ mod tests {
             select_best_generation_candidate_fn: |_candidates| None,
         };
 
-        let result = generate_candidate_pool_workflow(&mut request, &mut dependencies)
-            .await
-            .expect("candidate generation result");
+        let result =
+            generate_candidate_pool_workflow_with_dependencies(&mut request, &mut dependencies)
+                .await
+                .expect("candidate generation result");
 
         assert_eq!(collect_count, 1);
         assert_eq!(result.candidate_count(), 1);
@@ -463,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn should_normalize_max_candidates_to_one() {
         let mut request = base_request(0);
-        let mut dependencies = ChapterCandidateGenerationDependencies {
+        let mut dependencies = ChapterCandidateGenerationWorkflowDependencies {
             collect_generation_candidate_output_fn: |input: ChapterCandidateOutputCollectInput| async move {
                 Ok(ChapterCandidateOutput {
                     full_content: format!("candidate-{}", input.candidate_index),
@@ -479,9 +483,10 @@ mod tests {
             select_best_generation_candidate_fn: |_candidates| None,
         };
 
-        let result = generate_candidate_pool_workflow(&mut request, &mut dependencies)
-            .await
-            .expect("candidate generation result");
+        let result =
+            generate_candidate_pool_workflow_with_dependencies(&mut request, &mut dependencies)
+                .await
+                .expect("candidate generation result");
 
         assert_eq!(result.candidate_count(), 1);
         assert_eq!(
@@ -508,7 +513,7 @@ mod tests {
                 "quality_gate": metrics["quality_gate"].clone()
             })
         };
-        let mut dependencies = ChapterCandidateGenerationDependencies {
+        let mut dependencies = ChapterCandidateGenerationWorkflowDependencies {
             collect_generation_candidate_output_fn: |input: ChapterCandidateOutputCollectInput| async move {
                 Ok(ChapterCandidateOutput {
                     full_content: format!("候选正文{}。", input.candidate_index),
@@ -541,9 +546,10 @@ mod tests {
             select_best_generation_candidate_fn: |_candidates| None,
         };
 
-        let result = generate_candidate_pool_workflow(&mut request, &mut dependencies)
-            .await
-            .expect("candidate generation result");
+        let result =
+            generate_candidate_pool_workflow_with_dependencies(&mut request, &mut dependencies)
+                .await
+                .expect("candidate generation result");
 
         assert_eq!(result.candidate_count(), 1);
         assert_eq!(result.selected_candidate["candidate_index"], 1);

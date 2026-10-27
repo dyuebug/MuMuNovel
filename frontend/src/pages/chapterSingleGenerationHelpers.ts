@@ -1,9 +1,8 @@
 import { message, type FormInstance } from 'antd';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
-import { chapterApi } from '../services/modularApi';
+import { trackPendingChapterAnalysisTask } from '../features/chapters/analysisTaskTracking';
 import type {
   AnalysisTask,
-  ApiError,
   CreativeMode,
   PlotStage,
   QualityPreset,
@@ -16,8 +15,9 @@ import type {
 } from '../utils/storyCreationDraft';
 import type {
   GenerateChapterContentStreamResult,
-} from '../store/chapterGenerationWorkflow';
+} from '../features/chapters/workflows/generationRuntime';
 import { useChapterGenerationUiStore } from '../store/chapterGenerationUi';
+import { getApiErrorMessage } from '../utils/httpError';
 
 export type GenerateChapterContentStream = (
   chapterId: string,
@@ -204,21 +204,17 @@ export function trackSingleChapterGenerationResult({
       });
 
       if (finalResult?.analysis_task_id) {
-        const taskId = finalResult.analysis_task_id;
-        const pendingTask: AnalysisTask = {
-          has_task: true,
-          task_id: taskId,
-          chapter_id: chapterId,
-          status: 'pending',
-          progress: 0,
-        };
+        const pendingTask = trackPendingChapterAnalysisTask({
+          taskId: finalResult.analysis_task_id,
+          chapterId,
+          projectId: currentProjectId,
+        });
 
         updateAnalysisTasksMap((prev) => ({
           ...prev,
           [chapterId]: pendingTask,
         }));
 
-        chapterApi.upsertChapterAnalysisTaskToStore(pendingTask, currentProjectId, 'chapter-analysis-task');
         if (isPageActiveRef.current) {
           startPollingTask(chapterId);
         }
@@ -233,11 +229,10 @@ export function trackSingleChapterGenerationResult({
         return;
       }
 
-      const completionError = error as ApiError;
       message.open({
         key: progressMessageKey,
         type: 'error',
-        content: 'Chapter generation failed: ' + (completionError.response?.data?.detail || completionError.message || 'Unknown error'),
+        content: `Chapter generation failed: ${getApiErrorMessage(error, 'Unknown error')}`,
         duration: 4,
       });
     })
@@ -432,8 +427,7 @@ export async function startSingleChapterGenerationWorkflow({
 
     message.success('Chapter generation completed.');
   } catch (error) {
-    const apiError = error as ApiError;
-    message.error('Chapter generation failed: ' + (apiError.response?.data?.detail || apiError.message || 'Unknown error'));
+    message.error(`Chapter generation failed: ${getApiErrorMessage(error, 'Unknown error')}`);
   } finally {
     setIsContinuing(false);
     if (!completionTracked && shouldApplyGenerationUi()) {

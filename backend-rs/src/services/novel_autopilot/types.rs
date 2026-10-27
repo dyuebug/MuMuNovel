@@ -76,10 +76,6 @@ impl NovelAutopilotRunStatus {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
-    pub const fn is_active(self) -> bool {
-        !self.is_terminal()
-    }
-
     pub const fn can_schedule(self) -> bool {
         matches!(self, Self::Queued | Self::Running)
     }
@@ -143,6 +139,17 @@ string_enum! {
         EveryNChapters => "every_n_chapters",
         EveryVolume => "every_volume",
         EveryChapter => "every_chapter",
+    }
+}
+
+string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NovelAutopilotHumanDecision {
+        Accept => "accept",
+        Retry => "retry",
+        Repair => "repair",
+        Stop => "stop",
     }
 }
 

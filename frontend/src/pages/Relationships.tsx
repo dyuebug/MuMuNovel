@@ -1,38 +1,65 @@
 import { Suspense, lazy, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Card, Tag, Button, Space, message, Modal, Form, Select, Slider, Input, Tabs, AutoComplete, theme, Typography, Row, Col, Divider } from 'antd';
-import { PlusOutlined, UserOutlined, EditOutlined } from '@ant-design/icons';
+import { Card, Tag, Button, Space, message, Modal, Form, Select, Slider, Input, Tabs, AutoComplete, theme, Typography, Row, Col, Divider, Popconfirm } from 'antd';
+import { PlusOutlined, UserOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../store';
-import { useCharacterSync } from '../store/hooks';
-import axios from 'axios';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
+import { useCharacterQueries } from '../features/characters/queries';
+import { createCompletedTaskRefreshRegistration } from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
 import { useDeferredMount } from '../hooks/useDeferredMount';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { designDisplayFont } from '../theme/themeConfig';
+import { silentRequestConfig } from '../services/core/httpClient';
+import {
+  relationshipApi,
+  type Relationship,
+  type RelationshipCreate,
+  type RelationshipType,
+  type RelationshipUpdate,
+} from '../services/modules/relationships';
+import { createKeyedLatestRequestFence } from '../utils/keyedLatestRequestFence';
+import { createKeyedMutationCoordinator } from '../utils/keyedMutationCoordinator';
+import {
+  createKeyedPendingOperationTracker,
+  createPendingOperationTracker,
+} from '../utils/pendingOperationTracker';
 
 const { TextArea } = Input;
 const { Title, Paragraph, Text } = Typography;
+const RELATIONSHIP_AUTOPILOT_REFRESH_KEY_PREFIX = 'background-task-refresh:relationships-autopilot:';
+const RELATIONSHIP_AUTOPILOT_REFRESH_RETRY_DELAY_MS = 2_000;
+const relationshipAutopilotRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+  RELATIONSHIP_AUTOPILOT_REFRESH_KEY_PREFIX,
+  (task) => isNovelAutopilotDataTaskType(task.taskType),
+);
 
 const LazyDeferredAntdTable = lazy(() => import('../components/DeferredAntdTable'));
 
-interface Relationship {
-  id: string;
+interface RelationshipFormValues {
   character_from_id: string;
   character_to_id: string;
   relationship_name: string;
   intimacy_level: number;
-  status: string;
+  status?: string;
   description?: string;
-  source: string;
 }
 
-interface RelationshipType {
-  id: number;
-  name: string;
-  category: string;
-  reverse_name?: string;
-  icon?: string;
-}
+const relationshipCreateMutationKey = (projectId: string) => `${projectId}:relationship:create`;
+const relationshipMutationKey = (projectId: string, relationshipId: string) => (
+  `${projectId}:relationship:${relationshipId}`
+);
+
+const upsertRelationship = (
+  relationships: Relationship[],
+  updatedRelationship: Relationship,
+) => relationships.some((relationship) => relationship.id === updatedRelationship.id)
+  ? relationships.map((relationship) => (
+    relationship.id === updatedRelationship.id ? updatedRelationship : relationship
+  ))
+  : [...relationships, updatedRelationship];
 
 const categoryLabels: Record<string, string> = {
   family: '家族关系',
@@ -41,30 +68,67 @@ const categoryLabels: Record<string, string> = {
   hostile: '敌对关系'
 };
 
+const selectCompletedRelationshipAutopilotRefreshSignature = relationshipAutopilotRefreshRegistration.selectSignature;
+
 export default function Relationships() {
   const { projectId } = useParams<{ projectId: string }>();
   const currentProject = useStore((state) => state.currentProject);
   const projectCharacters = useStore(
     useShallow((state) => state.characters.filter((character) => character.project_id === projectId)),
   );
-  const { refreshCharacters } = useCharacterSync();
+  const { refreshCharacters } = useCharacterQueries();
+  const completedAutopilotRefreshSignature = useBackgroundTaskStore(
+    (state) => selectCompletedRelationshipAutopilotRefreshSignature(state.tasks, projectId),
+  );
   const navigate = useNavigate();
   const [relationships, setRelationships] = useState<Relationship[]>([]);
   const [relationshipTypes, setRelationshipTypes] = useState<RelationshipType[]>([]);
   const [loading, setLoading] = useState(false);
+  const [creatingRelationship, setCreatingRelationship] = useState(false);
+  const [pendingRelationshipIds, setPendingRelationshipIds] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditMode, setIsEditMode] = useState(false);
   const [editingRelationship, setEditingRelationship] = useState<Relationship | null>(null);
   const [form] = Form.useForm();
-  const [modal, contextHolder] = Modal.useModal();
   const { token } = theme.useToken();
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 768);
   const [pageSize, setPageSize] = useState(10);
   const [currentPage, setCurrentPage] = useState(1);
   const [activeTabKey, setActiveTabKey] = useState('list');
+  const mountedRef = useRef(true);
   const activeProjectIdRef = useRef<string | null>(projectId ?? null);
-  const relationshipRequestIdRef = useRef(0);
+  activeProjectIdRef.current = projectId ?? null;
+  const relationshipRequestFence = useMemo(
+    () => createKeyedLatestRequestFence<string>(),
+    [],
+  );
+  const relationshipMutationCoordinator = useMemo(
+    () => createKeyedMutationCoordinator<string>(),
+    [],
+  );
+  const createPendingTracker = useMemo(
+    () => createPendingOperationTracker((pending) => {
+      if (mountedRef.current) {
+        setCreatingRelationship(pending);
+      }
+    }),
+    [],
+  );
+  const relationshipPendingTracker = useMemo(
+    () => createKeyedPendingOperationTracker<string>((pendingKeys) => {
+      if (mountedRef.current) {
+        setPendingRelationshipIds(pendingKeys);
+      }
+    }),
+    [],
+  );
   const relationshipListReady = useDeferredMount(activeTabKey === 'list');
+  const editingRelationshipPending = editingRelationship
+    ? pendingRelationshipIds.has(editingRelationship.id)
+    : false;
+  const modalPending = isEditMode ? editingRelationshipPending : creatingRelationship;
 
   useEffect(() => {
     const handleResize = () => {
@@ -76,73 +140,163 @@ export default function Relationships() {
   }, []);
 
   useEffect(() => {
-    activeProjectIdRef.current = projectId ?? null;
-  }, [projectId]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      relationshipRequestFence.invalidateAll();
+      createPendingTracker.invalidateAll();
+      relationshipPendingTracker.invalidateAll();
+    };
+  }, [createPendingTracker, relationshipPendingTracker, relationshipRequestFence]);
 
-  const loadData = useCallback(async () => {
-    if (!projectId) {
-      return;
+  const loadData = useCallback(async (
+    notifyError = true,
+    skipCharacterRefresh = false,
+  ): Promise<boolean> => {
+    if (!projectId || !mountedRef.current) {
+      return true;
     }
 
-    const requestId = ++relationshipRequestIdRef.current;
     const targetProjectId = projectId;
+    const ticket = relationshipRequestFence.begin(
+      targetProjectId,
+      () => (
+        mountedRef.current
+        && activeProjectIdRef.current === targetProjectId
+      ),
+    );
     setLoading(true);
     try {
       const { currentProject: cachedProject, characters: cachedCharacters } = useStore.getState();
-      const shouldRefreshCharacters = cachedProject?.id !== projectId || cachedCharacters.length === 0;
+      const hasProjectCharacters = cachedCharacters.some(
+        (character) => character.project_id === targetProjectId,
+      );
+      const shouldRefreshCharacters = !skipCharacterRefresh && (
+        cachedProject?.id !== targetProjectId
+        || !hasProjectCharacters
+      );
       const charactersPromise = shouldRefreshCharacters
-        ? refreshCharacters(projectId).catch((error) => {
+        ? refreshCharacters(targetProjectId).catch((error) => {
           console.error('刷新角色缓存失败:', error);
           return cachedCharacters;
         })
         : Promise.resolve(cachedCharacters);
 
-      const [relsRes, typesRes] = await Promise.all([
-        axios.get(`/api/relationships/project/${projectId}`),
-        axios.get('/api/relationships/types'),
+      const [loadedRelationships, loadedRelationshipTypes] = await Promise.all([
+        relationshipApi.getProjectRelationships(
+          targetProjectId,
+          silentRequestConfig(),
+        ),
+        relationshipApi.getRelationshipTypes(silentRequestConfig()),
+        charactersPromise,
       ]);
 
-      if (activeProjectIdRef.current !== targetProjectId || relationshipRequestIdRef.current !== requestId) {
-        return;
+      if (!ticket.isCurrent()) {
+        return true;
       }
 
-      setRelationships(relsRes.data);
-      setRelationshipTypes(typesRes.data);
-      void charactersPromise;
+      setRelationships(loadedRelationships);
+      setRelationshipTypes(loadedRelationshipTypes);
+      return true;
     } catch (error) {
-      message.error('加载数据失败');
-      console.error(error);
+      if (!ticket.isCurrent()) {
+        return true;
+      }
+      console.error('加载关系数据失败:', error);
+      if (notifyError) {
+        message.error('加载数据失败');
+      }
+      return false;
     } finally {
-      if (relationshipRequestIdRef.current === requestId) {
+      if (ticket.isCurrent()) {
         setLoading(false);
       }
     }
-  }, [projectId, refreshCharacters]);
+  }, [projectId, refreshCharacters, relationshipRequestFence]);
+
+  useCompletedTaskRefresh({
+    enabled: Boolean(projectId),
+    marker: relationshipAutopilotRefreshRegistration.marker,
+    signature: completedAutopilotRefreshSignature,
+    retryDelayMs: RELATIONSHIP_AUTOPILOT_REFRESH_RETRY_DELAY_MS,
+    refresh: async () => {
+      if (!await loadData(false, true)) {
+        throw new Error('Failed to refresh relationship data after autopilot update');
+      }
+    },
+    onError: (error) => console.error('刷新自动创作关系数据失败:', error),
+  });
 
   useEffect(() => {
+    relationshipRequestFence.invalidateAll();
+    createPendingTracker.invalidateAll();
+    relationshipPendingTracker.invalidateAll();
+    setRelationships([]);
+    setRelationshipTypes([]);
+    setLoading(false);
+    setCurrentPage(1);
+    setIsModalOpen(false);
+    setIsEditMode(false);
+    setEditingRelationship(null);
+    form.resetFields();
     void loadData();
-  }, [loadData]);
+  }, [
+    createPendingTracker,
+    form,
+    loadData,
+    projectId,
+    relationshipPendingTracker,
+    relationshipRequestFence,
+  ]);
 
-  const handleCreateRelationship = async (values: {
-    character_from_id: string;
-    character_to_id: string;
-    relationship_name: string;
-    intimacy_level: number;
-    status: string;
-    description?: string;
-  }) => {
+  const isTargetProjectActive = useCallback((targetProjectId: string) => (
+    mountedRef.current && activeProjectIdRef.current === targetProjectId
+  ), []);
+
+  const handleCreateRelationship = async (values: RelationshipFormValues) => {
+    if (!projectId) return;
+
+    const targetProjectId = projectId;
+    const finishPending = createPendingTracker.begin();
     try {
-      await axios.post('/api/relationships/', {
-        project_id: projectId,
-        ...values
-      });
-      message.success('关系创建成功');
+      const refreshed = await relationshipMutationCoordinator.run(
+        relationshipCreateMutationKey(targetProjectId),
+        async () => {
+          const payload: RelationshipCreate = {
+            project_id: targetProjectId,
+            character_from_id: values.character_from_id,
+            character_to_id: values.character_to_id,
+            relationship_name: values.relationship_name,
+            intimacy_level: values.intimacy_level,
+            description: values.description,
+          };
+          const createdRelationship = await relationshipApi.createRelationship(
+            payload,
+            silentRequestConfig(),
+          );
+          relationshipRequestFence.invalidate(targetProjectId);
+          if (isTargetProjectActive(targetProjectId)) {
+            setRelationships((current) => upsertRelationship(current, createdRelationship));
+            return loadData(false);
+          }
+          return true;
+        },
+      );
+      if (!isTargetProjectActive(targetProjectId)) return;
+
+      if (refreshed) {
+        message.success('关系创建成功');
+      } else {
+        message.warning('关系已创建，但关系列表刷新失败，请手动刷新');
+      }
       setIsModalOpen(false);
       form.resetFields();
-      await loadData();
     } catch (error) {
+      if (!isTargetProjectActive(targetProjectId)) return;
+      console.error('创建关系失败:', error);
       message.error('创建关系失败');
-      console.error(error);
+    } finally {
+      finishPending();
     }
   };
 
@@ -160,55 +314,115 @@ export default function Relationships() {
     setIsModalOpen(true);
   }, [form]);
 
-  const handleUpdateRelationship = async (values: {
-    character_from_id: string;
-    character_to_id: string;
-    relationship_name: string;
-    intimacy_level: number;
-    status: string;
-    description?: string;
-  }) => {
-    if (!editingRelationship) return;
+  const handleUpdateRelationship = async (values: RelationshipFormValues) => {
+    if (!editingRelationship || !projectId) return;
 
+    const targetRelationship = editingRelationship;
+    const targetProjectId = projectId;
+    const finishPending = relationshipPendingTracker.begin(targetRelationship.id);
     try {
-      await axios.put(`/api/relationships/${editingRelationship.id}`, {
-        relationship_name: values.relationship_name,
-        intimacy_level: values.intimacy_level,
-        status: values.status,
-        description: values.description,
-      });
-      message.success('关系更新成功');
+      const refreshed = await relationshipMutationCoordinator.run(
+        relationshipMutationKey(targetProjectId, targetRelationship.id),
+        async () => {
+          const payload: RelationshipUpdate = {
+            relationship_name: values.relationship_name,
+            intimacy_level: values.intimacy_level,
+            status: values.status ?? targetRelationship.status,
+            description: values.description,
+          };
+          const updatedRelationship = await relationshipApi.updateRelationship(
+            targetRelationship.id,
+            payload,
+            silentRequestConfig(),
+          );
+          relationshipRequestFence.invalidate(targetProjectId);
+          if (isTargetProjectActive(targetProjectId)) {
+            setRelationships((current) => upsertRelationship(current, updatedRelationship));
+            return loadData(false);
+          }
+          return true;
+        },
+      );
+      if (!isTargetProjectActive(targetProjectId)) return;
+
+      if (refreshed) {
+        message.success('关系更新成功');
+      } else {
+        message.warning('关系已更新，但关系列表刷新失败，请手动刷新');
+      }
       setIsModalOpen(false);
       setIsEditMode(false);
       setEditingRelationship(null);
       form.resetFields();
-      await loadData();
     } catch (error) {
+      if (!isTargetProjectActive(targetProjectId)) return;
+      console.error('更新关系失败:', error);
       message.error('更新关系失败');
-      console.error(error);
+    } finally {
+      finishPending();
     }
   };
 
-  const handleDeleteRelationship = useCallback((id: string) => {
-    modal.confirm({
-      title: '确认删除',
-      content: '确定要删除这条关系吗？',
-      centered: true,
-      okText: '删除',
-      okType: 'danger',
-      cancelText: '取消',
-      onOk: async () => {
-        try {
-          await axios.delete(`/api/relationships/${id}`);
-          message.success('关系删除成功');
-          await loadData();
-        } catch (error) {
-          message.error('删除失败');
-          console.error(error);
-        }
+  const handleDeleteRelationship = useCallback(async (relationship: Relationship) => {
+    if (!projectId) return;
+
+    const targetProjectId = projectId;
+    const finishPending = relationshipPendingTracker.begin(relationship.id);
+    try {
+      const refreshed = await relationshipMutationCoordinator.run(
+        relationshipMutationKey(targetProjectId, relationship.id),
+        async () => {
+          await relationshipApi.deleteRelationship(
+            relationship.id,
+            silentRequestConfig(),
+          );
+          relationshipRequestFence.invalidate(targetProjectId);
+          if (isTargetProjectActive(targetProjectId)) {
+            setRelationships((current) => current.filter(
+              (item) => item.id !== relationship.id,
+            ));
+            return loadData(false);
+          }
+          return true;
+        },
+      );
+      if (!isTargetProjectActive(targetProjectId)) return;
+
+      if (refreshed) {
+        message.success('关系删除成功');
+      } else {
+        message.warning('关系已删除，但关系列表刷新失败，请手动刷新');
       }
-    });
-  }, [loadData, modal]);
+    } catch (error) {
+      if (!isTargetProjectActive(targetProjectId)) return;
+      console.error('删除关系失败:', error);
+      message.error('删除关系失败');
+    } finally {
+      finishPending();
+    }
+  }, [
+    isTargetProjectActive,
+    loadData,
+    projectId,
+    relationshipMutationCoordinator,
+    relationshipPendingTracker,
+    relationshipRequestFence,
+  ]);
+
+  const openCreateRelationship = useCallback(() => {
+    setIsEditMode(false);
+    setEditingRelationship(null);
+    form.resetFields();
+    setIsModalOpen(true);
+  }, [form]);
+
+  const closeRelationshipModal = useCallback(() => {
+    if (modalPending) return;
+    setIsModalOpen(false);
+    setIsEditMode(false);
+    setEditingRelationship(null);
+    form.resetFields();
+  }, [form, modalPending]);
 
   const characterNameMap = useMemo(() => new Map(projectCharacters.map((character) => [character.id, character.name])), [projectCharacters]);
 
@@ -267,7 +481,7 @@ export default function Relationships() {
       title: '关系',
       dataIndex: 'relationship_name',
       key: 'relationship',
-      render: (name: string) => <strong>{name}</strong>,
+      render: (name: string | null) => <strong>{name || '未命名关系'}</strong>,
       width: 120,
     },
     {
@@ -311,30 +525,56 @@ export default function Relationships() {
     {
       title: '操作',
       key: 'action',
-      render: (_: unknown, record: Relationship) => (
-        <Space size="small">
-          <Button
-            type="link"
-            size="small"
-            icon={<EditOutlined />}
-            onClick={() => handleEditRelationship(record)}
-          >
-            编辑
-          </Button>
-          <Button
-            type="link"
-            danger
-            size="small"
-            onClick={() => handleDeleteRelationship(record.id)}
-          >
-            删除
-          </Button>
-        </Space>
-      ),
+      render: (_: unknown, record: Relationship) => {
+        const relationshipPending = pendingRelationshipIds.has(record.id);
+        const relationshipLabel = record.relationship_name || '未命名关系';
+        return (
+          <Space size="small">
+            <Button
+              type="link"
+              size="small"
+              icon={<EditOutlined />}
+              aria-label={`编辑关系 ${relationshipLabel}`}
+              disabled={relationshipPending}
+              onClick={() => handleEditRelationship(record)}
+            >
+              编辑
+            </Button>
+            <Popconfirm
+              title="确定要删除这条关系吗？"
+              okText="删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              disabled={relationshipPending}
+              onConfirm={() => {
+                void handleDeleteRelationship(record);
+              }}
+            >
+              <Button
+                type="link"
+                danger
+                size="small"
+                icon={<DeleteOutlined />}
+                aria-label={`删除关系 ${relationshipLabel}`}
+                loading={relationshipPending}
+                disabled={relationshipPending}
+              >
+                删除
+              </Button>
+            </Popconfirm>
+          </Space>
+        );
+      },
       width: 140,
       fixed: isMobile ? ('right' as const) : undefined,
     },
-  ], [getCharacterName, handleDeleteRelationship, handleEditRelationship, isMobile]);
+  ], [
+    getCharacterName,
+    handleDeleteRelationship,
+    handleEditRelationship,
+    isMobile,
+    pendingRelationshipIds,
+  ]);
 
   const groupedTypes = useMemo(() => relationshipTypes.reduce((acc, type) => {
     if (!acc[type.category]) {
@@ -354,7 +594,11 @@ export default function Relationships() {
   const panelBorder = `1px solid color-mix(in srgb, ${token.colorBorderSecondary} 88%, white 12%)`;
   const modalSurfaceStyles = {
     header: { padding: '22px 24px 0', borderBottom: 'none' },
-    body: { padding: '0 24px 24px' },
+    body: {
+      padding: '0 24px 24px',
+      maxHeight: 'calc(100vh - 132px)',
+      overflowY: 'auto',
+    },
     footer: { padding: '0 24px 24px', borderTop: 'none' },
   } as const;
   const activeRelationships = relationships.filter((relationship) => relationship.status === 'active').length;
@@ -376,7 +620,6 @@ export default function Relationships() {
 
   return (
     <>
-      {contextHolder}
       <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100%', gap: 16, overflow: 'visible', paddingBottom: 24 }}>
         <Card
           variant="borderless"
@@ -466,7 +709,7 @@ export default function Relationships() {
             <Button
               type="primary"
               icon={<PlusOutlined />}
-              onClick={() => setIsModalOpen(true)}
+              onClick={openCreateRelationship}
               style={{ borderRadius: 999, paddingInline: 16 }}
             >
               {isMobile ? '添加关系' : '添加新关系'}
@@ -661,12 +904,10 @@ export default function Relationships() {
           </Space>
         )}
         open={isModalOpen}
-        onCancel={() => {
-          setIsModalOpen(false);
-          setIsEditMode(false);
-          setEditingRelationship(null);
-          form.resetFields();
-        }}
+        onCancel={closeRelationshipModal}
+        maskClosable={!modalPending}
+        keyboard={!modalPending}
+        closable={!modalPending}
         footer={null}
         centered={!isMobile}
         width={isMobile ? '100%' : 600}
@@ -685,6 +926,7 @@ export default function Relationships() {
         <Form
           form={form}
           layout="vertical"
+          disabled={modalPending}
           onFinish={isEditMode ? handleUpdateRelationship : handleCreateRelationship}
         >
           <Form.Item
@@ -751,18 +993,20 @@ export default function Relationships() {
             />
           </Form.Item>
 
-          <Form.Item
-            name="status"
-            label="状态"
-            initialValue="active"
-          >
-            <Select>
-              <Select.Option value="active">活跃</Select.Option>
-              <Select.Option value="broken">破裂</Select.Option>
-              <Select.Option value="past">过去</Select.Option>
-              <Select.Option value="complicated">复杂</Select.Option>
-            </Select>
-          </Form.Item>
+          {isEditMode && (
+            <Form.Item
+              name="status"
+              label="状态"
+              rules={[{ required: true, message: '请选择状态' }]}
+            >
+              <Select>
+                <Select.Option value="active">活跃</Select.Option>
+                <Select.Option value="broken">破裂</Select.Option>
+                <Select.Option value="past">过去</Select.Option>
+                <Select.Option value="complicated">复杂</Select.Option>
+              </Select>
+            </Form.Item>
+          )}
 
           <Form.Item name="description" label="关系描述">
             <TextArea rows={3} placeholder="描述这段关系的细节..." />
@@ -770,13 +1014,13 @@ export default function Relationships() {
 
           <Form.Item>
             <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
-              <Button onClick={() => {
-                setIsModalOpen(false);
-                setIsEditMode(false);
-                setEditingRelationship(null);
-                form.resetFields();
-              }}>取消</Button>
-              <Button type="primary" htmlType="submit">
+              <Button disabled={modalPending} onClick={closeRelationshipModal}>取消</Button>
+              <Button
+                type="primary"
+                htmlType="submit"
+                loading={modalPending}
+                disabled={modalPending}
+              >
                 {isEditMode ? '更新' : '创建'}
               </Button>
             </Space>

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Card,
   Button,
@@ -30,14 +30,26 @@ import {
   QuestionCircleOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
-import { mcpPluginApi, settingsApi } from '../services/modularApi';
+import { mcpPluginApi } from '../services/modules/mcpPlugins';
+import { settingsApi } from '../services/modules/settings';
 import type { MCPPlugin, MCPTool } from '../types';
 import { designDisplayFont } from '../theme/themeConfig';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
+import { createKeyedLatestRequestFence } from '../utils/keyedLatestRequestFence';
+import { createKeyedMutationCoordinator } from '../utils/keyedMutationCoordinator';
+import { createPendingOperationTracker } from '../utils/pendingOperationTracker';
+import { getApiErrorMessage } from '../utils/httpError';
 
 const { Paragraph, Text, Title } = Typography;
 const { TextArea } = Input;
 type ModelSupportStatus = 'unknown' | 'supported' | 'unsupported';
+
+const MCP_INIT_REQUEST_SCOPE = Symbol('mcp-init');
+const MCP_PLUGIN_LIST_REQUEST_SCOPE = Symbol('mcp-plugin-list');
+const MCP_PLUGIN_TEST_PRESENTATION_SCOPE = Symbol('mcp-plugin-test-presentation');
+const MCP_TOOLS_REQUEST_SCOPE = Symbol('mcp-tools');
+const MCP_FUNCTION_CALLING_REQUEST_SCOPE = Symbol('mcp-function-calling');
+const MCP_SUBMIT_REQUEST_SCOPE = Symbol('mcp-submit');
 
 const resolveFunctionCallingStatus = (result: { success: boolean; supported?: boolean | null }): ModelSupportStatus => {
   if (!result.success || result.supported === null || result.supported === undefined) {
@@ -252,55 +264,74 @@ export default function MCPPluginsPage() {
   const [plugins, setPlugins] = useState<MCPPlugin[]>([]);
   const [modalVisible, setModalVisible] = useState(false);
   const [editingPlugin, setEditingPlugin] = useState<MCPPlugin | null>(null);
-  const [testingPluginId, setTestingPluginId] = useState<string | null>(null);
+  const [testingPluginIds, setTestingPluginIds] = useState<Set<string>>(() => new Set());
   const [viewingTools, setViewingTools] = useState<{ pluginId: string; tools: MCPTool[] } | null>(null);
   const [checkingFunctionCalling, setCheckingFunctionCalling] = useState(false);
   const [modelSupportStatus, setModelSupportStatus] = useState<ModelSupportStatus>('unknown');
   const mountedRef = useRef(true);
-  const initRequestIdRef = useRef(0);
-  const pluginListRequestIdRef = useRef(0);
-  const testPluginRequestIdRef = useRef(0);
-  const toolsRequestIdRef = useRef(0);
-  const functionCallingRequestIdRef = useRef(0);
-  const submitRequestIdRef = useRef(0);
+  const requestFence = useMemo(
+    () => createKeyedLatestRequestFence<string | symbol>(),
+    [],
+  );
+  const mutationCoordinator = useMemo(
+    () => createKeyedMutationCoordinator<string>(),
+    [],
+  );
+  const loadingTracker = useMemo(
+    () => createPendingOperationTracker((pending) => {
+      if (mountedRef.current) {
+        setLoading(pending);
+      }
+    }),
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      initRequestIdRef.current += 1;
-      pluginListRequestIdRef.current += 1;
-      testPluginRequestIdRef.current += 1;
-      toolsRequestIdRef.current += 1;
-      functionCallingRequestIdRef.current += 1;
-      submitRequestIdRef.current += 1;
+      requestFence.invalidateAll();
+      loadingTracker.invalidateAll();
     };
-  }, []);
+  }, [loadingTracker, requestFence]);
 
-  const beginTrackedRequest = useCallback((ref: React.MutableRefObject<number>) => {
-    ref.current += 1;
-    return ref.current;
-  }, []);
-
-  const isTrackedRequestActive = useCallback((ref: React.MutableRefObject<number>, requestId: number) => {
-    return mountedRef.current && ref.current === requestId;
-  }, []);
+  const loadPlugins = useCallback(async (notifyError = true) => {
+    const ticket = requestFence.begin(
+      MCP_PLUGIN_LIST_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
+    try {
+      const data = await mcpPluginApi.getPlugins();
+      if (!ticket.isCurrent()) {
+        return null;
+      }
+      setPlugins(data);
+      return data;
+    } catch (error) {
+      if (!ticket.isCurrent()) {
+        return null;
+      }
+      console.error('Load plugins failed:', error);
+      if (notifyError) {
+        message.error('加载插件列表失败');
+      }
+      return null;
+    }
+  }, [requestFence]);
 
   useEffect(() => {
     const initPage = async () => {
-      const requestId = beginTrackedRequest(initRequestIdRef);
-      setLoading(true);
+      const ticket = requestFence.begin(MCP_INIT_REQUEST_SCOPE, () => mountedRef.current);
+      const finishLoading = loadingTracker.begin();
       try {
         // 1. 并行获取插件列表和当前设置
         const [pluginsData, settings] = await Promise.all([
-          mcpPluginApi.getPlugins(),
+          loadPlugins(false),
           settingsApi.getSettings()
         ]);
-        if (!isTrackedRequestActive(initRequestIdRef, requestId)) {
+        if (!ticket.isCurrent() || !pluginsData) {
           return;
         }
-        
-        setPlugins(pluginsData);
 
         // 2. 检查配置一致性
         const verifiedConfigStr = localStorage.getItem('mcp_verified_config');
@@ -320,7 +351,7 @@ export default function MCPPluginsPage() {
             const isConfigChanged = JSON.stringify(cachedConfig) !== JSON.stringify(currentConfig);
 
             if (isConfigChanged) {
-              if (!isTrackedRequestActive(initRequestIdRef, requestId)) {
+              if (!ticket.isCurrent()) {
                 return;
               }
               // 配置已变更
@@ -331,19 +362,23 @@ export default function MCPPluginsPage() {
               if (activePlugins.length > 0) {
                 // 自动禁用所有插件
                 message.loading({ content: '检测到模型配置变更，正在为了安全自动禁用插件...', key: 'auto_disable' });
-                
-                await Promise.all(activePlugins.map(p => mcpPluginApi.togglePlugin(p.id, false)));
-                if (!isTrackedRequestActive(initRequestIdRef, requestId)) {
+
+                await mutationCoordinator.runExclusive(async () => {
+                  if (!ticket.isCurrent()) {
+                    return;
+                  }
+                  await Promise.all(activePlugins.map(p => mcpPluginApi.togglePlugin(p.id, false)));
+                });
+                if (!ticket.isCurrent()) {
                   return;
                 }
-                
+
                 // 重新加载插件列表状态
-                const updatedPlugins = await mcpPluginApi.getPlugins();
-                if (!isTrackedRequestActive(initRequestIdRef, requestId)) {
+                const updatedPlugins = await loadPlugins(false);
+                if (!ticket.isCurrent() || !updatedPlugins) {
                   return;
                 }
-                setPlugins(updatedPlugins);
-                
+
                 message.success({ content: '已自动禁用所有插件，请重新检测模型能力', key: 'auto_disable' });
                 
                 modal.warning({
@@ -376,38 +411,17 @@ export default function MCPPluginsPage() {
           }
         }
       } catch (error) {
-        if (!isTrackedRequestActive(initRequestIdRef, requestId)) {
+        if (!ticket.isCurrent()) {
           return;
         }
         console.error('Init page failed:', error);
         message.error('页面初始化失败');
       } finally {
-        if (isTrackedRequestActive(initRequestIdRef, requestId)) {
-          setLoading(false);
-        }
+        finishLoading();
       }
     };
     initPage();
-  }, [beginTrackedRequest, isTrackedRequestActive, modal]);
-
-  const loadPlugins = useCallback(async () => {
-    const requestId = beginTrackedRequest(pluginListRequestIdRef);
-    try {
-      const data = await mcpPluginApi.getPlugins();
-      if (!isTrackedRequestActive(pluginListRequestIdRef, requestId)) {
-        return null;
-      }
-      setPlugins(data);
-      return data;
-    } catch (error) {
-      if (!isTrackedRequestActive(pluginListRequestIdRef, requestId)) {
-        return null;
-      }
-      console.error('Load plugins failed:', error);
-      message.error('加载插件列表失败');
-      return null;
-    }
-  }, [beginTrackedRequest, isTrackedRequestActive]);
+  }, [loadPlugins, loadingTracker, modal, mutationCoordinator, requestFence]);
 
   const handleCreate = () => {
     if (modelSupportStatus !== 'supported') {
@@ -478,11 +492,17 @@ export default function MCPPluginsPage() {
       cancelText: '取消',
       okType: 'danger',
       onOk: async () => {
+        const ticket = requestFence.begin(`plugin-mutation:${plugin.id}`, () => mountedRef.current);
         try {
-          await mcpPluginApi.deletePlugin(plugin.id);
-          message.success('插件已删除');
+          await mutationCoordinator.run(plugin.id, () => mcpPluginApi.deletePlugin(plugin.id));
+          if (ticket.isCurrent()) {
+            message.success('插件已删除');
+          }
           await loadPlugins();
         } catch (error) {
+          if (!ticket.isCurrent()) {
+            return;
+          }
           console.error('Delete plugin failed:', error);
           message.error('删除插件失败');
         }
@@ -491,28 +511,41 @@ export default function MCPPluginsPage() {
   };
 
   const handleToggle = async (plugin: MCPPlugin, enabled: boolean) => {
+    const ticket = requestFence.begin(`plugin-mutation:${plugin.id}`, () => mountedRef.current);
     try {
-      await mcpPluginApi.togglePlugin(plugin.id, enabled);
-      message.success(enabled ? '插件已启用' : '插件已禁用');
+      await mutationCoordinator.run(plugin.id, () => mcpPluginApi.togglePlugin(plugin.id, enabled));
+      if (ticket.isCurrent()) {
+        message.success(enabled ? '插件已启用' : '插件已禁用');
+      }
       await loadPlugins();
     } catch (error) {
+      if (!ticket.isCurrent()) {
+        return;
+      }
       console.error('Toggle plugin failed:', error);
       message.error('切换插件状态失败');
     }
   };
 
   const handleTest = async (pluginId: string) => {
-    const requestId = beginTrackedRequest(testPluginRequestIdRef);
-    setTestingPluginId(pluginId);
+    const resourceTicket = requestFence.begin(
+      `plugin-test:${pluginId}`,
+      () => mountedRef.current,
+    );
+    const presentationTicket = requestFence.begin(
+      MCP_PLUGIN_TEST_PRESENTATION_SCOPE,
+      () => mountedRef.current,
+    );
+    setTestingPluginIds((current) => new Set(current).add(pluginId));
     try {
-      const result = await mcpPluginApi.testPlugin(pluginId);
-      if (!isTrackedRequestActive(testPluginRequestIdRef, requestId)) {
-        return;
-      }
+      const result = await mutationCoordinator.run(
+        pluginId,
+        () => mcpPluginApi.testPlugin(pluginId),
+      );
 
       // 测试完成后，无论成功失败都刷新插件列表以更新状态
       await loadPlugins();
-      if (!isTrackedRequestActive(testPluginRequestIdRef, requestId)) {
+      if (!presentationTicket.isCurrent()) {
         return;
       }
 
@@ -633,27 +666,31 @@ export default function MCPPluginsPage() {
         });
       }
     } catch {
-      if (!isTrackedRequestActive(testPluginRequestIdRef, requestId)) {
+      if (!presentationTicket.isCurrent()) {
         return;
       }
       message.error('测试插件失败');
     } finally {
-      if (isTrackedRequestActive(testPluginRequestIdRef, requestId)) {
-        setTestingPluginId(null);
+      if (resourceTicket.isCurrent()) {
+        setTestingPluginIds((current) => {
+          const next = new Set(current);
+          next.delete(pluginId);
+          return next;
+        });
       }
     }
   };
 
   const handleViewTools = async (pluginId: string) => {
-    const requestId = beginTrackedRequest(toolsRequestIdRef);
+    const ticket = requestFence.begin(MCP_TOOLS_REQUEST_SCOPE, () => mountedRef.current);
     try {
       const result = await mcpPluginApi.getPluginTools(pluginId);
-      if (!isTrackedRequestActive(toolsRequestIdRef, requestId)) {
+      if (!ticket.isCurrent()) {
         return;
       }
       setViewingTools({ pluginId, tools: result.tools });
     } catch (error) {
-      if (!isTrackedRequestActive(toolsRequestIdRef, requestId)) {
+      if (!ticket.isCurrent()) {
         return;
       }
       console.error('Get tools failed:', error);
@@ -663,14 +700,17 @@ export default function MCPPluginsPage() {
 
   const handleCheckFunctionCalling = async () => {
     // 从设置中获取当前配置
-    const requestId = beginTrackedRequest(functionCallingRequestIdRef);
+    const ticket = requestFence.begin(
+      MCP_FUNCTION_CALLING_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     setCheckingFunctionCalling(true);
     try {
       const { settings, storedApiKey } = await settingsApi.getSettingsWithStoredApiKey();
-      if (!isTrackedRequestActive(functionCallingRequestIdRef, requestId)) {
+      if (!ticket.isCurrent()) {
         return;
       }
-      
+
       if (!storedApiKey || !settings.llm_model) {
         message.warning('请先在设置页面配置 API Key 和模型');
         return;
@@ -684,7 +724,7 @@ export default function MCPPluginsPage() {
         api_backup_urls: normalizeBackupUrls(settings.api_backup_urls),
         fallback_strategy: settings.fallback_strategy || 'auto',
       });
-      if (!isTrackedRequestActive(functionCallingRequestIdRef, requestId)) {
+      if (!ticket.isCurrent()) {
         return;
       }
 
@@ -892,27 +932,27 @@ export default function MCPPluginsPage() {
         });
       }
     } catch (error) {
-      if (!isTrackedRequestActive(functionCallingRequestIdRef, requestId)) {
+      if (!ticket.isCurrent()) {
         return;
       }
       console.error('Check function calling failed:', error);
       message.error('检测失败，请稍后重试');
     } finally {
-      if (isTrackedRequestActive(functionCallingRequestIdRef, requestId)) {
+      if (ticket.isCurrent()) {
         setCheckingFunctionCalling(false);
       }
     }
   };
 
   const handleSubmit = async (values: { config_json: string; enabled: boolean; category?: string }) => {
-    const requestId = beginTrackedRequest(submitRequestIdRef);
-    setLoading(true);
+    const ticket = requestFence.begin(MCP_SUBMIT_REQUEST_SCOPE, () => mountedRef.current);
+    const finishLoading = loadingTracker.begin();
     try {
       // 验证JSON格式
       try {
         JSON.parse(values.config_json);
       } catch {
-        if (!isTrackedRequestActive(submitRequestIdRef, requestId)) {
+        if (!ticket.isCurrent()) {
           return;
         }
         message.error('配置JSON格式错误，请检查');
@@ -926,26 +966,29 @@ export default function MCPPluginsPage() {
       };
 
       // 统一使用简化API，后端会自动判断是创建还是更新
-      await mcpPluginApi.createPluginSimple(data);
-      if (!isTrackedRequestActive(submitRequestIdRef, requestId)) {
+      const submitted = await mutationCoordinator.runExclusive(async () => {
+        if (!ticket.isCurrent()) {
+          return false;
+        }
+        await mcpPluginApi.createPluginSimple(data);
+        return true;
+      });
+      if (!submitted) {
         return;
       }
-      message.success(editingPlugin ? '插件已更新' : '插件已创建');
-
-      setModalVisible(false);
-      form.resetFields();
+      if (ticket.isCurrent()) {
+        message.success(editingPlugin ? '插件已更新' : '插件已创建');
+        setModalVisible(false);
+        form.resetFields();
+      }
       await loadPlugins();
     } catch (error: unknown) {
-      if (!isTrackedRequestActive(submitRequestIdRef, requestId)) {
+      if (!ticket.isCurrent()) {
         return;
       }
-      const err = error as { response?: { data?: { detail?: string } } };
-      const errorMsg = err?.response?.data?.detail || '操作失败';
-      message.error(errorMsg);
+      message.error(getApiErrorMessage(error, '操作失败'));
     } finally {
-      if (isTrackedRequestActive(submitRequestIdRef, requestId)) {
-        setLoading(false);
-      }
+      finishLoading();
     }
   };
 
@@ -1273,6 +1316,7 @@ export default function MCPPluginsPage() {
                   {plugins.map((plugin) => (
                     <Card
                       key={plugin.id}
+                      data-testid={`mcp-plugin-${plugin.id}`}
                       size="small"
                       style={{
                         borderRadius: 16,
@@ -1306,6 +1350,7 @@ export default function MCPPluginsPage() {
                               </div>
                               {isMobile && (
                                 <Switch
+                                  aria-label={`${plugin.display_name || plugin.plugin_name}启用状态`}
                                   title={modelSupportStatus !== 'supported' ? '请先完成模型能力检查' : (plugin.enabled ? '禁用插件' : '启用插件')}
                                   checked={plugin.enabled}
                                   onChange={(checked) => handleToggle(plugin, checked)}
@@ -1432,6 +1477,7 @@ export default function MCPPluginsPage() {
                         }}>
                           {!isMobile && (
                             <Switch
+                              aria-label={`${plugin.display_name || plugin.plugin_name}启用状态`}
                               title={modelSupportStatus !== 'supported' ? '请先完成模型能力检查' : (plugin.enabled ? '禁用插件' : '启用插件')}
                               checked={plugin.enabled}
                               onChange={(checked) => handleToggle(plugin, checked)}
@@ -1441,10 +1487,11 @@ export default function MCPPluginsPage() {
                             />
                           )}
                           <Button
+                            aria-label={`${plugin.display_name || plugin.plugin_name}测试连接`}
                             title={modelSupportStatus !== 'supported' ? '请先完成模型能力检查' : '测试连接'}
                             icon={<ThunderboltOutlined />}
                             onClick={() => handleTest(plugin.id)}
-                            loading={testingPluginId === plugin.id}
+                            loading={testingPluginIds.has(plugin.id)}
                             disabled={modelSupportStatus !== 'supported'}
                             size={isMobile ? 'small' : 'middle'}
                           >

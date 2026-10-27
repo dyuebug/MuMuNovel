@@ -1177,9 +1177,9 @@ fn normalize_candidate_quality_gate(
     gate
 }
 
-fn active_story_repair_payload_object_from_plan<'a>(
-    plan: Option<&'a Map<String, Value>>,
-) -> Option<&'a Map<String, Value>> {
+fn active_story_repair_payload_object_from_plan(
+    plan: Option<&Map<String, Value>>,
+) -> Option<&Map<String, Value>> {
     plan.and_then(|plan| {
         plan.get("active_story_repair_payload")
             .and_then(Value::as_object)
@@ -1844,7 +1844,7 @@ fn build_continuity_repair_lines(
         has_pressure = normalize_items(payload.get("focus_areas"), 4)
             .into_iter()
             .chain(normalize_items(payload.get("repair_targets"), 4))
-            .chain(safe_text(payload.get("summary")).into_iter())
+            .chain(safe_text(payload.get("summary")))
             .any(|item| is_continuity_focus_area(&item));
     }
     if !has_pressure {
@@ -2392,10 +2392,7 @@ mod tests {
         });
 
         assert!(should_apply_word_budget_repair(selected.clone()));
-        assert_eq!(
-            resolve_word_budget_repair_max_tokens(800, 1300, false),
-            414_i64.max(520)
-        );
+        assert_eq!(resolve_word_budget_repair_max_tokens(800, 1300, false), 520);
         assert!(resolve_word_budget_repair_char_limit(800, false).unwrap() > 900);
         assert!(should_keep_word_budget_repair_candidate(
             selected.clone(),

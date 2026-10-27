@@ -17,7 +17,8 @@ import {
 import type { MenuProps } from 'antd';
 
 import { requestBackgroundTaskCenterOpen } from '../../../constants/backgroundTaskEvents';
-import { backgroundTaskApi, projectApi } from '../../../services/modularApi';
+import { trackedBackgroundTaskApi as backgroundTaskApi } from '../../background-tasks/trackedClient';
+import { projectApi } from '../../../services/modules/projects';
 import type {
   AutopilotInvocationAuditHistoryItem,
   AutopilotInvocationAuditStatus,
@@ -30,6 +31,7 @@ import {
   requiresNovelWorkflowTransitionConfirmation,
 } from './presentation';
 import { useProjectWorkflowState } from './useProjectWorkflowState';
+import { getApiErrorMessage } from '../../../utils/httpError';
 
 const { Text } = Typography;
 const { TextArea } = Input;
@@ -190,11 +192,7 @@ const ProjectWorkflowStatePanel = ({
       setAutopilotReason('');
       requestBackgroundTaskCenterOpen();
     } catch (launchError: unknown) {
-      const apiError = launchError as {
-        response?: { data?: { detail?: string } };
-        message?: string;
-      };
-      messageApi.error(apiError.response?.data?.detail || apiError.message || '创建后台受控切换任务失败');
+      messageApi.error(getApiErrorMessage(launchError, '创建后台受控切换任务失败'));
     } finally {
       setAutopilotLaunching(false);
     }

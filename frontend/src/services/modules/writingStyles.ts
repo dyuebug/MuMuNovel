@@ -5,6 +5,7 @@ import type {
   WritingStyleListResponse,
   WritingStyleUpdate,
 } from '../../types';
+import { runProjectWritingStyleMutation } from '../projectWritingStyleCache';
 import { api } from '../core/httpClient';
 
 export const writingStyleApi = {
@@ -18,17 +19,35 @@ export const writingStyleApi = {
     api.get<unknown, WritingStyleListResponse>(`/writing-styles/project/${projectId}`),
 
   createStyle: (data: WritingStyleCreate) =>
-    api.post<unknown, WritingStyle>('/writing-styles', data),
+    runProjectWritingStyleMutation(() => (
+      api.post<unknown, WritingStyle>('/writing-styles', data)
+    )),
 
   updateStyle: (styleId: number, data: WritingStyleUpdate) =>
-    api.put<unknown, WritingStyle>(`/writing-styles/${styleId}`, data),
+    runProjectWritingStyleMutation(() => (
+      api.put<unknown, WritingStyle>(`/writing-styles/${styleId}`, data)
+    )),
 
   deleteStyle: (styleId: number) =>
-    api.delete<unknown, { message: string }>(`/writing-styles/${styleId}`),
+    runProjectWritingStyleMutation(() => (
+      api.delete<unknown, { message: string }>(`/writing-styles/${styleId}`)
+    )),
 
   setDefaultStyle: (styleId: number, projectId: string) =>
-    api.post<unknown, WritingStyle>(`/writing-styles/${styleId}/set-default`, { project_id: projectId }),
+    runProjectWritingStyleMutation(
+      () => api.post<unknown, WritingStyle>(
+        `/writing-styles/${styleId}/set-default`,
+        { project_id: projectId },
+      ),
+      projectId,
+    ),
 
   initializeDefaultStyles: (projectId: string) =>
-    api.post<unknown, WritingStyleListResponse>(`/writing-styles/project/${projectId}/initialize`, {}),
+    runProjectWritingStyleMutation(
+      () => api.post<unknown, WritingStyleListResponse>(
+        `/writing-styles/project/${projectId}/initialize`,
+        {},
+      ),
+      projectId,
+    ),
 };

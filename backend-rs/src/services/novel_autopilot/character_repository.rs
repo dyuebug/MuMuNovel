@@ -3,8 +3,8 @@ use std::fmt;
 
 use chrono::Utc;
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    Set, TransactionTrait,
+    sea_query::Expr, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    TransactionTrait,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,9 +16,10 @@ use crate::models::{
 
 use super::{
     repository::{
-        ClaimedNovelAutopilotStep, NovelAutopilotRepository, NovelAutopilotRepositoryError,
+        insert_character_organization_graph, ClaimedNovelAutopilotStep, NovelAutopilotRepository,
+        NovelAutopilotRepositoryError,
     },
-    types::{NovelAutopilotRunStatus, NovelAutopilotStepStatus},
+    types::{NovelAutopilotRunStatus, NovelAutopilotStepStatus, NovelAutopilotStepType},
 };
 
 /// Internal CAS snapshot for the character-design step.  It is deliberately a
@@ -172,27 +173,17 @@ impl NovelAutopilotRepository {
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
         validate_character_commit(&character_commit)?;
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = Self::find_owned(db, &step.run_id, user_id).await?;
-        if run.version != expected_run_version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
+        let (run, _step) = Self::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::CharacterDesign,
+        )
+        .await?;
 
         let now = Utc::now().naive_utc();
         let txn = db.begin().await.map_err(database_error)?;
@@ -268,11 +259,6 @@ impl NovelAutopilotRepository {
                 }
             })
             .collect::<Vec<_>>();
-        character::Entity::insert_many(character_models)
-            .exec(&txn)
-            .await
-            .map_err(database_error)?;
-
         let mut organization_ids = HashMap::new();
         let mut organization_character_models =
             Vec::with_capacity(character_commit.organizations.len());
@@ -342,70 +328,60 @@ impl NovelAutopilotRepository {
                 updated_at: Set(Some(now)),
             });
         }
-        if !organization_character_models.is_empty() {
-            character::Entity::insert_many(organization_character_models)
-                .exec(&txn)
-                .await
-                .map_err(database_error)?;
-            organization::Entity::insert_many(organization_models)
-                .exec(&txn)
-                .await
-                .map_err(database_error)?;
-        }
+        let relationships = character_commit
+            .relationships
+            .iter()
+            .map(|item| relationship::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                project_id: Set(run.project_id.clone()),
+                character_from_id: Set(character_ids[&item.source_character_name].clone()),
+                character_to_id: Set(character_ids[&item.target_character_name].clone()),
+                relationship_type_id: Set(None),
+                relationship_name: Set(Some(item.relationship_type.clone())),
+                intimacy_level: Set(item.intimacy_level),
+                status: Set("active".to_string()),
+                description: Set(Some(item.description.clone())),
+                started_at: Set(item.started_at.clone()),
+                ended_at: Set(None),
+                source: Set("novel_autopilot".to_string()),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            })
+            .collect::<Vec<_>>();
 
-        if !character_commit.relationships.is_empty() {
-            let relationships = character_commit
-                .relationships
-                .iter()
-                .map(|item| relationship::ActiveModel {
-                    id: Set(Uuid::new_v4().to_string()),
-                    project_id: Set(run.project_id.clone()),
-                    character_from_id: Set(character_ids[&item.source_character_name].clone()),
-                    character_to_id: Set(character_ids[&item.target_character_name].clone()),
-                    relationship_type_id: Set(None),
-                    relationship_name: Set(Some(item.relationship_type.clone())),
-                    intimacy_level: Set(item.intimacy_level),
-                    status: Set("active".to_string()),
-                    description: Set(Some(item.description.clone())),
-                    started_at: Set(item.started_at.clone()),
-                    ended_at: Set(None),
-                    source: Set("novel_autopilot".to_string()),
-                    created_at: Set(now),
-                    updated_at: Set(Some(now)),
-                })
-                .collect::<Vec<_>>();
-            relationship::Entity::insert_many(relationships)
-                .exec(&txn)
-                .await
-                .map_err(database_error)?;
-        }
+        let memberships = character_commit
+            .organization_memberships
+            .iter()
+            .map(|item| organization_member::ActiveModel {
+                id: Set(Uuid::new_v4().to_string()),
+                organization_id: Set(organization_ids[&item.organization_name].clone()),
+                character_id: Set(character_ids[&item.character_name].clone()),
+                position: Set(item.position.clone()),
+                rank: Set(item.rank),
+                status: Set("active".to_string()),
+                joined_at: Set(None),
+                left_at: Set(None),
+                loyalty: Set(item.loyalty),
+                contribution: Set(0),
+                source: Set("novel_autopilot".to_string()),
+                notes: Set(None),
+                created_at: Set(now),
+                updated_at: Set(Some(now)),
+            })
+            .collect::<Vec<_>>();
 
-        if !character_commit.organization_memberships.is_empty() {
-            let memberships = character_commit
-                .organization_memberships
-                .iter()
-                .map(|item| organization_member::ActiveModel {
-                    id: Set(Uuid::new_v4().to_string()),
-                    organization_id: Set(organization_ids[&item.organization_name].clone()),
-                    character_id: Set(character_ids[&item.character_name].clone()),
-                    position: Set(item.position.clone()),
-                    rank: Set(item.rank),
-                    status: Set("active".to_string()),
-                    joined_at: Set(None),
-                    left_at: Set(None),
-                    loyalty: Set(item.loyalty),
-                    contribution: Set(0),
-                    source: Set("novel_autopilot".to_string()),
-                    notes: Set(None),
-                    created_at: Set(now),
-                    updated_at: Set(Some(now)),
-                })
-                .collect::<Vec<_>>();
-            organization_member::Entity::insert_many(memberships)
-                .exec(&txn)
-                .await
-                .map_err(database_error)?;
-        }
+        insert_character_organization_graph(
+            &txn,
+            character_models
+                .into_iter()
+                .chain(organization_character_models)
+                .collect(),
+            organization_models,
+            memberships,
+            relationships,
+        )
+        .await
+        .map_err(database_error)?;
 
         let run_update = novel_autopilot_run::Entity::update_many()
             .col_expr(
@@ -678,7 +654,7 @@ fn resolve_career_assignments(
         .map(|assignment| {
             let main = by_name
                 .get(assignment.main_career.as_str())
-                .ok_or_else(|| NovelAutopilotRepositoryError::BusinessDataChanged)?;
+                .ok_or(NovelAutopilotRepositoryError::BusinessDataChanged)?;
             if main.career_type != "main" || assignment.main_stage > main.max_stage {
                 return invalid("career_assignments", "invalid_main_career");
             }
@@ -688,7 +664,7 @@ fn resolve_career_assignments(
                 .map(|sub| {
                     let career = by_name
                         .get(sub.career.as_str())
-                        .ok_or_else(|| NovelAutopilotRepositoryError::BusinessDataChanged)?;
+                        .ok_or(NovelAutopilotRepositoryError::BusinessDataChanged)?;
                     if career.career_type != "sub" || sub.stage > career.max_stage {
                         return invalid("career_assignments", "invalid_sub_career");
                     }

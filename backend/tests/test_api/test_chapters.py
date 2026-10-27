@@ -2,7 +2,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -94,7 +94,6 @@ from tests.test_api.chapters_test_support import (
     reset_chapters_runtime_caches,
 )
 
-pytestmark = pytest.mark.asyncio
 
 
 def _assert_story_packet_like(value: Any) -> None:
@@ -217,7 +216,7 @@ async def test_should_delegate_project_chapter_list_query(
 ):
     project = await create_project(chapters_session_factory, user_id=mock_user.user_id)
     captured = {}
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
 
     async def fake_load_project_chapter_list_payload(**kwargs):
         captured.update(kwargs)
@@ -264,7 +263,7 @@ async def test_should_delegate_create_chapter_workflow(
 ):
     project = await create_project(chapters_session_factory, user_id=mock_user.user_id)
     captured = {}
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
 
     async def fake_create_chapter_record(**kwargs):
         captured.update(kwargs)
@@ -327,7 +326,7 @@ async def test_should_delegate_update_chapter_workflow(
         status='draft',
     )
     captured = {}
-    now = datetime.utcnow()
+    now = datetime.now(UTC).replace(tzinfo=None)
 
     async def fake_update_chapter_record(**kwargs):
         captured.update(kwargs)
@@ -1779,7 +1778,7 @@ async def test_should_auto_fill_story_repair_payload_from_chapter_quality_histor
                 prompt="chapter_generation",
                 generated_content=chapters_api._build_generation_history_payload("generated body", quality_metrics),
                 model="chapter_generator_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=3),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=3),
             )
         )
         await session.commit()
@@ -1860,7 +1859,7 @@ async def test_should_merge_manual_story_repair_summary_with_history_fallback_fo
                 prompt="chapter_generation",
                 generated_content=chapters_api._build_generation_history_payload("generated body", quality_metrics),
                 model="chapter_generator_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=2),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=2),
             )
         )
         await session.commit()
@@ -1963,7 +1962,7 @@ async def test_should_auto_fill_story_repair_payload_from_previous_chapter_histo
                 prompt="chapter_generation",
                 generated_content=chapters_api._build_generation_history_payload("generated body", quality_metrics),
                 model="chapter_generator_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=4),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=4),
             )
         )
         await session.commit()
@@ -2278,7 +2277,7 @@ async def test_should_merge_quality_gate_snapshot_into_regeneration_prompt_conte
                 prompt="chapter_generation",
                 generated_content=chapters_api._build_generation_history_payload("generated body", quality_metrics),
                 model="chapter_generator_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=2),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=2),
             )
         )
         await session.commit()
@@ -2556,7 +2555,7 @@ async def test_should_return_analysis_checker_and_auto_revision_payloads(
         word_count=len(chapter.content or ""),
         dialogue_ratio=0.22,
         description_ratio=0.41,
-        created_at=datetime.utcnow() - timedelta(minutes=1),
+        created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1),
     )
     checker_result = {
         "overall_assessment": "存在关键断裂",
@@ -2689,7 +2688,7 @@ async def test_should_return_analysis_checker_and_auto_revision_payloads(
                 prompt="chapter_generation",
                 generated_content=chapters_api._build_generation_history_payload("generated body", quality_metrics),
                 model="chapter_generator_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=3),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=3),
             )
         )
         session.add(
@@ -2699,7 +2698,7 @@ async def test_should_return_analysis_checker_and_auto_revision_payloads(
                 prompt="checker",
                 generated_content=chapters_api._build_checker_history_payload(checker_result),
                 model="chapter_text_checker_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=2),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=2),
             )
         )
         session.add(
@@ -2709,7 +2708,7 @@ async def test_should_return_analysis_checker_and_auto_revision_payloads(
                 prompt="reviser",
                 generated_content=chapters_api._build_reviser_history_payload(reviser_result),
                 model="chapter_text_reviser_v1",
-                created_at=datetime.utcnow() - timedelta(minutes=1),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1),
             )
         )
         session.add(
@@ -2731,7 +2730,7 @@ async def test_should_return_analysis_checker_and_auto_revision_payloads(
                     "candidate_full_content": candidate_content,
                     "content_complete": True,
                 },
-                created_at=datetime.utcnow() - timedelta(seconds=30),
+                created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=30),
             )
         )
         await session.commit()

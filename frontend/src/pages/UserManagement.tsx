@@ -33,12 +33,18 @@ import {
   SearchOutlined,
   MoreOutlined,
 } from '@ant-design/icons';
-import { adminApi } from '../services/modularApi';
+import { adminApi } from '../services/modules/admin';
 import type { User } from '../types';
 import UserMenu from '../components/UserMenu';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { useDeferredMount } from '../hooks/useDeferredMount';
 import { designDisplayFont } from '../theme/themeConfig';
+import { createKeyedLatestRequestFence } from '../utils/keyedLatestRequestFence';
+import { createKeyedMutationCoordinator } from '../utils/keyedMutationCoordinator';
+import {
+  createKeyedPendingOperationTracker,
+  createPendingOperationTracker,
+} from '../utils/pendingOperationTracker';
 
 const { Title, Text } = Typography;
 
@@ -59,6 +65,10 @@ type SortField =
 
 type SortOrder = 'ascend' | 'descend' | null;
 
+const USER_LIST_REQUEST_SCOPE = Symbol('user-list');
+const USER_CREATE_MUTATION_SCOPE = Symbol('user-create');
+const userMutationKey = (userId: string) => `user:${userId}`;
+
 export default function UserManagement() {
   const navigate = useNavigate();
   const [users, setUsers] = useState<UserWithStatus[]>([]);
@@ -73,6 +83,8 @@ export default function UserManagement() {
   const [searchText, setSearchText] = useState('');
   const [sortField, setSortField] = useState<SortField | null>('created_at');
   const [sortOrder, setSortOrder] = useState<SortOrder>('descend');
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [pendingUserIds, setPendingUserIds] = useState<ReadonlySet<string>>(new Set());
 
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
@@ -86,35 +98,40 @@ export default function UserManagement() {
   const quietPanelBackground = `linear-gradient(180deg, color-mix(in srgb, ${token.colorBgContainer} 94%, ${token.colorFillAlter} 6%) 0%, color-mix(in srgb, ${token.colorBgContainer} 86%, ${token.colorFillAlter} 14%) 100%)`;
   const panelBorder = alphaColor(token.colorPrimary, 0.12);
   const mountedRef = useRef(true);
-  const userListRequestIdRef = useRef(0);
-  const userActionRequestIdRef = useRef(0);
+  const userListRequestFence = useMemo(
+    () => createKeyedLatestRequestFence<symbol>(),
+    [],
+  );
+  const userMutationCoordinator = useMemo(
+    () => createKeyedMutationCoordinator<string | symbol>(),
+    [],
+  );
+  const createPendingTracker = useMemo(
+    () => createPendingOperationTracker((pending) => {
+      if (mountedRef.current) {
+        setCreatingUser(pending);
+      }
+    }),
+    [],
+  );
+  const userPendingTracker = useMemo(
+    () => createKeyedPendingOperationTracker<string>((pendingKeys) => {
+      if (mountedRef.current) {
+        setPendingUserIds(pendingKeys);
+      }
+    }),
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      userListRequestIdRef.current += 1;
-      userActionRequestIdRef.current += 1;
+      userListRequestFence.invalidateAll();
+      createPendingTracker.invalidateAll();
+      userPendingTracker.invalidateAll();
     };
-  }, []);
-
-  const beginUserListRequest = useCallback(() => {
-    userListRequestIdRef.current += 1;
-    return userListRequestIdRef.current;
-  }, []);
-
-  const isUserListRequestActive = useCallback((requestId: number) => {
-    return mountedRef.current && userListRequestIdRef.current === requestId;
-  }, []);
-
-  const beginUserActionRequest = useCallback(() => {
-    userActionRequestIdRef.current += 1;
-    return userActionRequestIdRef.current;
-  }, []);
-
-  const isUserActionRequestActive = useCallback((requestId: number) => {
-    return mountedRef.current && userActionRequestIdRef.current === requestId;
-  }, []);
+  }, [createPendingTracker, userListRequestFence, userPendingTracker]);
 
   // 过滤用户列表
   const filteredUsers = users.filter(user => {
@@ -183,27 +200,37 @@ export default function UserManagement() {
   }, [filteredUsers, sortField, sortOrder]);
 
   // 加载用户列表
-  const loadUsers = useCallback(async () => {
-    const requestId = beginUserListRequest();
+  const loadUsers = useCallback(async (notifyError = true): Promise<boolean> => {
+    if (!mountedRef.current) {
+      return true;
+    }
+    const ticket = userListRequestFence.begin(
+      USER_LIST_REQUEST_SCOPE,
+      () => mountedRef.current,
+    );
     setLoading(true);
     try {
       const res = await adminApi.getUsers();
-      if (!isUserListRequestActive(requestId)) {
-        return;
+      if (!ticket.isCurrent()) {
+        return true;
       }
       setUsers(res.users);
+      return true;
     } catch (error) {
-      if (!isUserListRequestActive(requestId)) {
-        return;
+      if (!ticket.isCurrent()) {
+        return true;
       }
       console.error('加载用户列表失败:', error);
-      message.error('加载用户列表失败');
+      if (notifyError) {
+        message.error('加载用户列表失败');
+      }
+      return false;
     } finally {
-      if (isUserListRequestActive(requestId)) {
+      if (ticket.isCurrent()) {
         setLoading(false);
       }
     }
-  }, [beginUserListRequest, isUserListRequestActive]);
+  }, [userListRequestFence]);
 
   useEffect(() => {
     void loadUsers();
@@ -220,22 +247,45 @@ export default function UserManagement() {
   }
 
   const handleCreate = async (values: CreateUserValues) => {
-    const requestId = beginUserActionRequest();
+    const finishPending = createPendingTracker.begin();
     try {
-      const res = await adminApi.createUser(values);
-      if (!isUserActionRequestActive(requestId)) {
+      const { response, refreshed } = await userMutationCoordinator.run(
+        USER_CREATE_MUTATION_SCOPE,
+        async () => {
+          const response = await adminApi.createUser(values);
+          userListRequestFence.invalidate(USER_LIST_REQUEST_SCOPE);
+          if (mountedRef.current) {
+            setUsers((current) => (
+              current.some((user) => user.user_id === response.user.user_id)
+                ? current.map((user) => (
+                  user.user_id === response.user.user_id
+                    ? { ...user, ...response.user }
+                    : user
+                ))
+                : [...current, response.user]
+            ));
+          }
+          const refreshed = await loadUsers(false);
+          return { response, refreshed };
+        },
+      );
+      if (!mountedRef.current) {
         return;
       }
-      message.success('用户创建成功');
+      if (refreshed) {
+        message.success('用户创建成功');
+      } else {
+        message.warning('用户已创建，但用户列表刷新失败，请手动刷新');
+      }
 
       // 如果有默认密码，显示给管理员
-      if (res.default_password) {
+      if (response.default_password) {
         modal.info({
           title: '用户创建成功',
           content: (
             <div>
               <p>用户名：<Text strong>{values.username}</Text></p>
-              <p>初始密码：<Text strong copyable>{res.default_password}</Text></p>
+              <p>初始密码：<Text strong copyable>{response.default_password}</Text></p>
               <p style={{ color: token.colorError, marginTop: 16 }}>
                 ⚠️ 请复制密码并告知用户，此密码仅显示一次！
               </p>
@@ -248,13 +298,14 @@ export default function UserManagement() {
 
       setModalVisible(false);
       form.resetFields();
-      await loadUsers();
     } catch (error) {
-      if (!isUserActionRequestActive(requestId)) {
+      if (!mountedRef.current) {
         return;
       }
       console.error('创建用户失败:', error);
       message.error('创建用户失败');
+    } finally {
+      finishPending();
     }
   };
 
@@ -280,22 +331,42 @@ export default function UserManagement() {
   const handleUpdate = async (values: UpdateUserValues) => {
     if (!currentUser) return;
 
-    const requestId = beginUserActionRequest();
+    const targetUser = currentUser;
+    const finishPending = userPendingTracker.begin(targetUser.user_id);
     try {
-      await adminApi.updateUser(currentUser.user_id, values);
-      if (!isUserActionRequestActive(requestId)) {
+      const refreshed = await userMutationCoordinator.run(
+        userMutationKey(targetUser.user_id),
+        async () => {
+          const response = await adminApi.updateUser(targetUser.user_id, values);
+          userListRequestFence.invalidate(USER_LIST_REQUEST_SCOPE);
+          if (mountedRef.current) {
+            setUsers((current) => current.map((user) => (
+              user.user_id === targetUser.user_id
+                ? { ...user, ...response.user }
+                : user
+            )));
+          }
+          return loadUsers(false);
+        },
+      );
+      if (!mountedRef.current) {
         return;
       }
-      message.success('用户信息更新成功');
+      if (refreshed) {
+        message.success('用户信息更新成功');
+      } else {
+        message.warning('用户信息已更新，但用户列表刷新失败，请手动刷新');
+      }
       setEditModalVisible(false);
       editForm.resetFields();
-      await loadUsers();
     } catch (error) {
-      if (!isUserActionRequestActive(requestId)) {
+      if (!mountedRef.current) {
         return;
       }
       console.error('更新用户失败:', error);
       message.error('更新用户失败');
+    } finally {
+      finishPending();
     }
   };
 
@@ -304,20 +375,39 @@ export default function UserManagement() {
     const isActive = user.is_active !== false;
     const action = isActive ? '禁用' : '启用';
 
-    const requestId = beginUserActionRequest();
+    const finishPending = userPendingTracker.begin(user.user_id);
     try {
-      await adminApi.toggleUserStatus(user.user_id, !isActive);
-      if (!isUserActionRequestActive(requestId)) {
+      const refreshed = await userMutationCoordinator.run(
+        userMutationKey(user.user_id),
+        async () => {
+          const response = await adminApi.toggleUserStatus(user.user_id, !isActive);
+          userListRequestFence.invalidate(USER_LIST_REQUEST_SCOPE);
+          if (mountedRef.current) {
+            setUsers((current) => current.map((item) => (
+              item.user_id === user.user_id
+                ? { ...item, is_active: response.is_active }
+                : item
+            )));
+          }
+          return loadUsers(false);
+        },
+      );
+      if (!mountedRef.current) {
         return;
       }
-      message.success(`用户已${action}`);
-      await loadUsers();
+      if (refreshed) {
+        message.success(`用户已${action}`);
+      } else {
+        message.warning(`用户已${action}，但用户列表刷新失败，请手动刷新`);
+      }
     } catch (error) {
-      if (!isUserActionRequestActive(requestId)) {
+      if (!mountedRef.current) {
         return;
       }
       console.error(`${action}用户失败:`, error);
       message.error(`${action}用户失败`);
+    } finally {
+      finishPending();
     }
   };
 
@@ -331,13 +421,18 @@ export default function UserManagement() {
   const handleResetPasswordConfirm = async () => {
     if (!currentUser) return;
 
-    const requestId = beginUserActionRequest();
+    const targetUser = currentUser;
+    const requestedPassword = newPassword || undefined;
+    const finishPending = userPendingTracker.begin(targetUser.user_id);
     try {
-      const res = await adminApi.resetPassword(
-        currentUser.user_id,
-        newPassword || undefined
+      const res = await userMutationCoordinator.run(
+        userMutationKey(targetUser.user_id),
+        () => adminApi.resetPassword(
+          targetUser.user_id,
+          requestedPassword,
+        ),
       );
-      if (!isUserActionRequestActive(requestId)) {
+      if (!mountedRef.current) {
         return;
       }
 
@@ -345,7 +440,7 @@ export default function UserManagement() {
         title: '密码重置成功',
         content: (
           <div>
-            <p>用户：<Text strong>{currentUser.username}</Text></p>
+            <p>用户：<Text strong>{targetUser.username}</Text></p>
             <p>新密码：<Text strong copyable>{res.new_password}</Text></p>
             <p style={{ color: token.colorError, marginTop: 16 }}>
               ⚠️ 请复制密码并告知用户！
@@ -359,34 +454,54 @@ export default function UserManagement() {
       setResetPasswordModalVisible(false);
       setNewPassword('');
     } catch (error) {
-      if (!isUserActionRequestActive(requestId)) {
+      if (!mountedRef.current) {
         return;
       }
       console.error('重置密码失败:', error);
       message.error('重置密码失败');
+    } finally {
+      finishPending();
     }
   };
 
   // 删除用户
   const handleDelete = async (user: UserWithStatus) => {
-    const requestId = beginUserActionRequest();
+    const finishPending = userPendingTracker.begin(user.user_id);
     try {
-      await adminApi.deleteUser(user.user_id);
-      if (!isUserActionRequestActive(requestId)) {
+      const refreshed = await userMutationCoordinator.run(
+        userMutationKey(user.user_id),
+        async () => {
+          await adminApi.deleteUser(user.user_id);
+          userListRequestFence.invalidate(USER_LIST_REQUEST_SCOPE);
+          if (mountedRef.current) {
+            setUsers((current) => current.filter((item) => item.user_id !== user.user_id));
+          }
+          return loadUsers(false);
+        },
+      );
+      if (!mountedRef.current) {
         return;
       }
-      message.success('用户已删除');
-      await loadUsers();
+      if (refreshed) {
+        message.success('用户已删除');
+      } else {
+        message.warning('用户已删除，但用户列表刷新失败，请手动刷新');
+      }
     } catch (error) {
-      if (!isUserActionRequestActive(requestId)) {
+      if (!mountedRef.current) {
         return;
       }
       console.error('删除用户失败:', error);
       message.error('删除用户失败');
+    } finally {
+      finishPending();
     }
   };
 
   const isMobile = window.innerWidth <= 768;
+  const currentUserActionPending = currentUser
+    ? pendingUserIds.has(currentUser.user_id)
+    : false;
   const adminCount = users.filter((user) => user.is_admin).length;
   const activeCount = users.filter((user) => user.is_active !== false).length;
   const disabledCount = users.filter((user) => user.is_active === false).length;
@@ -485,6 +600,7 @@ export default function UserManagement() {
       fixed: 'right' as const,
       render: (_: unknown, record: UserWithStatus) => {
         const isActive = record.is_active !== false;
+        const isPending = pendingUserIds.has(record.user_id);
 
         // 移动端：使用下拉菜单
         if (isMobile) {
@@ -493,12 +609,14 @@ export default function UserManagement() {
               key: 'edit',
               label: '编辑用户',
               icon: <EditOutlined />,
+              disabled: isPending,
               onClick: () => handleEdit(record),
             },
             {
               key: 'reset',
               label: '重置密码',
               icon: <KeyOutlined />,
+              disabled: isPending,
               onClick: () => handleResetPassword(record),
             },
             {
@@ -506,6 +624,7 @@ export default function UserManagement() {
               label: isActive ? '禁用用户' : '启用用户',
               icon: isActive ? <StopOutlined /> : <CheckCircleOutlined />,
               danger: isActive,
+              disabled: isPending,
               onClick: () => {
                 modal.confirm({
                   title: `确定${isActive ? '禁用' : '启用'}该用户吗？`,
@@ -520,6 +639,7 @@ export default function UserManagement() {
               label: '删除用户',
               icon: <DeleteOutlined />,
               danger: true,
+              disabled: isPending,
               onClick: () => {
                 modal.confirm({
                   title: '确定删除该用户吗？此操作不可恢复！',
@@ -533,8 +653,13 @@ export default function UserManagement() {
           ];
 
           return (
-            <Dropdown menu={{ items: menuItems }} trigger={['click']}>
-              <Button type="text" icon={<MoreOutlined />} />
+            <Dropdown menu={{ items: menuItems }} trigger={['click']} disabled={isPending}>
+              <Button
+                type="text"
+                icon={<MoreOutlined />}
+                loading={isPending}
+                aria-label={`${record.username}用户操作`}
+              />
             </Dropdown>
           );
         }
@@ -546,6 +671,7 @@ export default function UserManagement() {
               type="link"
               size="small"
               icon={<EditOutlined />}
+              disabled={isPending}
               onClick={() => handleEdit(record)}
             >
               编辑
@@ -555,6 +681,7 @@ export default function UserManagement() {
               type="link"
               size="small"
               icon={<KeyOutlined />}
+              disabled={isPending}
               onClick={() => handleResetPassword(record)}
             >
               重置密码
@@ -571,6 +698,9 @@ export default function UserManagement() {
                 size="small"
                 danger={isActive}
                 icon={isActive ? <StopOutlined /> : <CheckCircleOutlined />}
+                loading={isPending}
+                disabled={isPending}
+                aria-label={`${record.username}${isActive ? '禁用' : '启用'}`}
               >
                 {isActive ? '禁用' : '启用'}
               </Button>
@@ -589,6 +719,8 @@ export default function UserManagement() {
                   size="small"
                   danger
                   icon={<DeleteOutlined />}
+                  disabled={isPending}
+                  aria-label={`${record.username}删除`}
                 >
                   删除
                 </Button>
@@ -916,6 +1048,9 @@ export default function UserManagement() {
           form.resetFields();
         }}
         onOk={() => form.submit()}
+        confirmLoading={creatingUser}
+        cancelButtonProps={{ disabled: creatingUser }}
+        maskClosable={!creatingUser}
         width={isMobile ? '90%' : 600}
         centered
         okText="创建"
@@ -1003,6 +1138,9 @@ export default function UserManagement() {
           editForm.resetFields();
         }}
         onOk={() => editForm.submit()}
+        confirmLoading={currentUserActionPending}
+        cancelButtonProps={{ disabled: currentUserActionPending }}
+        maskClosable={!currentUserActionPending}
         width={isMobile ? '90%' : 600}
         centered
         okText="保存"
@@ -1065,6 +1203,9 @@ export default function UserManagement() {
           setNewPassword('');
         }}
         onOk={handleResetPasswordConfirm}
+        confirmLoading={currentUserActionPending}
+        cancelButtonProps={{ disabled: currentUserActionPending }}
+        maskClosable={!currentUserActionPending}
         width={isMobile ? '90%' : 500}
         centered
         okText="确认重置"

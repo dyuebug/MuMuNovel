@@ -7,7 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from migrator_app.models.project import Project
 from tests.test_support import api_common_test_support as common_api
 
-pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture

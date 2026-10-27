@@ -7,7 +7,6 @@ from fastapi import HTTPException
 from tests.test_support.background_task_manager_test_support import BackgroundTaskManager
 from tests.test_support.utils.exception_message import extract_exception_message
 
-pytestmark = pytest.mark.asyncio
 
 
 def _build_persistence_path() -> str:

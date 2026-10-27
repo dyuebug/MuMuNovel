@@ -125,8 +125,8 @@
                 "chapter_candidate_output_service"
               ],
               "runtime_owner_chain": {
-                "route_gateway": "execute_chapter_candidate_route_gateway",
-                "production_adapter": "execute_chapter_candidate_production_adapter",
+                "route_gateway": "execute_chapter_candidate_route_gateway_with_executor",
+                "production_adapter": "execute_chapter_candidate_production_adapter_with_executor",
                 "default_dependency": "generate_best_ranked_candidate_with_default_dependency_wiring",
                 "generation": "generate_candidate_pool_workflow",
                 "word_budget_repair": "maybe_apply_word_budget_repair_workflow",
@@ -295,7 +295,7 @@
                 "stream_lifecycle": "SingleGenerationStreamLifecyclePlan::from_runtime_launch_with_gateway_config",
                 "background_lifecycle": "SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config",
                 "runtime_generation": "SingleGenerationRuntimeLaunchInput::execute_generation_with_gateway_config",
-                "candidate_gateway": "generate_and_persist_chapter_content_with_candidate_route_gateway",
+                "candidate_gateway": "generate_and_persist_single_chapter_content_with_candidate_route_gateway",
                 "candidate_request": "build_single_generation_candidate_executor_request",
                 "candidate_metadata": "build_single_generation_candidate_gateway_metadata"
               },

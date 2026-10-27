@@ -11,7 +11,8 @@ use crate::ai::execution_trace::{
     TrackedAIResponse, TrackedAIStream,
 };
 use crate::ai::types::{
-    AIRequestError, AIResponse, AIStreamChunk, ChatMessage, ToolChoice, ToolDef,
+    AIRequestError, AIResponse, AIStreamChunk, ChatMessage, CompletionRequestRef,
+    OwnedCompletionRequest, ToolChoice, ToolDef,
 };
 use crate::services::settings_service::default_model_for_provider;
 
@@ -81,41 +82,52 @@ impl AIService {
         }
     }
 
-    async fn call_client_with_model(
+    fn completion_request<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools: Option<&'a [ToolDef]>,
+        tool_choice: Option<&'a ToolChoice>,
+    ) -> CompletionRequestRef<'a> {
+        CompletionRequestRef {
+            messages,
+            model: &self.config.model,
+            temperature: self.config.temperature,
+            max_tokens: self.config.max_tokens,
+            system_prompt: self.config.system_prompt.as_deref(),
+            tools,
+            tool_choice,
+        }
+    }
+
+    fn owned_completion_request(
         &self,
-        messages: &[ChatMessage],
-        tools: Option<&[ToolDef]>,
-        tool_choice: Option<&ToolChoice>,
-        model: &str,
+        messages: Vec<ChatMessage>,
+        tools: Option<Vec<ToolDef>>,
+        tool_choice: Option<ToolChoice>,
+    ) -> OwnedCompletionRequest {
+        OwnedCompletionRequest {
+            messages,
+            model: self.config.model.clone(),
+            temperature: self.config.temperature,
+            max_tokens: self.config.max_tokens,
+            system_prompt: self.config.system_prompt.clone(),
+            tools,
+            tool_choice,
+        }
+    }
+
+    async fn execute_completion_request(
+        &self,
+        request: CompletionRequestRef<'_>,
     ) -> Result<AIResponse, String> {
         match self.config.provider.as_str() {
             "anthropic" => {
                 let client = AnthropicClient::new(&self.config.api_key, &self.config.base_url);
-                client
-                    .chat_completion(
-                        messages,
-                        model,
-                        self.config.temperature,
-                        self.config.max_tokens,
-                        self.config.system_prompt.as_deref(),
-                        tools,
-                        tool_choice,
-                    )
-                    .await
+                client.chat_completion_request(request).await
             }
             "gemini" => {
                 let client = GeminiClient::new(&self.config.api_key, &self.config.base_url);
-                client
-                    .chat_completion(
-                        messages,
-                        model,
-                        self.config.temperature,
-                        self.config.max_tokens,
-                        self.config.system_prompt.as_deref(),
-                        tools,
-                        tool_choice,
-                    )
-                    .await
+                client.chat_completion_request(request).await
             }
             _ => {
                 let client = OpenAIClient::new(
@@ -126,13 +138,8 @@ impl AIService {
                     Some(&self.config.provider),
                 );
                 client
-                    .chat_completion(
-                        messages,
-                        model,
-                        self.config.temperature,
-                        self.config.max_tokens,
-                        tools,
-                        tool_choice,
+                    .chat_completion_request(
+                        request,
                         self.config.prefer_normalized_v1_candidate,
                         self.config.transport_max_retries,
                     )
@@ -141,41 +148,18 @@ impl AIService {
         }
     }
 
-    async fn call_client_with_model_detailed(
+    async fn execute_completion_request_detailed(
         &self,
-        messages: &[ChatMessage],
-        tools: Option<&[ToolDef]>,
-        tool_choice: Option<&ToolChoice>,
-        model: &str,
+        request: CompletionRequestRef<'_>,
     ) -> Result<AIResponse, AIRequestError> {
         match self.config.provider.as_str() {
             "anthropic" => {
                 let client = AnthropicClient::new(&self.config.api_key, &self.config.base_url);
-                client
-                    .chat_completion_detailed(
-                        messages,
-                        model,
-                        self.config.temperature,
-                        self.config.max_tokens,
-                        self.config.system_prompt.as_deref(),
-                        tools,
-                        tool_choice,
-                    )
-                    .await
+                client.chat_completion_request_detailed(request).await
             }
             "gemini" => {
                 let client = GeminiClient::new(&self.config.api_key, &self.config.base_url);
-                client
-                    .chat_completion_detailed(
-                        messages,
-                        model,
-                        self.config.temperature,
-                        self.config.max_tokens,
-                        self.config.system_prompt.as_deref(),
-                        tools,
-                        tool_choice,
-                    )
-                    .await
+                client.chat_completion_request_detailed(request).await
             }
             _ => {
                 let client = OpenAIClient::new(
@@ -186,13 +170,8 @@ impl AIService {
                     Some(&self.config.provider),
                 );
                 client
-                    .chat_completion_detailed(
-                        messages,
-                        model,
-                        self.config.temperature,
-                        self.config.max_tokens,
-                        tools,
-                        tool_choice,
+                    .chat_completion_request_detailed(
+                        request,
                         self.config.prefer_normalized_v1_candidate,
                         self.config.transport_max_retries,
                     )
@@ -237,19 +216,6 @@ impl AIService {
             .await
     }
 
-    pub async fn generate_text_with_tool_choice_tracked_detailed(
-        &self,
-        prompt: &str,
-        system_prompt: Option<&str>,
-        tools: Option<&[ToolDef]>,
-        tool_choice: Option<&ToolChoice>,
-        allow_model_fallback: bool,
-    ) -> Result<TrackedAIResponse, TrackedAIRequestError> {
-        let messages = Self::build_messages(system_prompt, prompt);
-        self.call_client_tracked_detailed(&messages, tools, tool_choice, allow_model_fallback)
-            .await
-    }
-
     pub async fn generate_text_with_tool_choice_detailed(
         &self,
         prompt: &str,
@@ -289,10 +255,8 @@ impl AIService {
         tools: Option<&[ToolDef]>,
         tool_choice: Option<&ToolChoice>,
     ) -> Result<AIResponse, String> {
-        match self
-            .call_client_with_model(messages, tools, tool_choice, &self.config.model)
-            .await
-        {
+        let request = self.completion_request(messages, tools, tool_choice);
+        match self.execute_completion_request(request).await {
             Ok(response) => Ok(response),
             Err(error) => {
                 if Self::should_retry_with_fallback_model(&error) {
@@ -305,7 +269,7 @@ impl AIService {
                     .await
                     {
                         return self
-                            .call_client_with_model(messages, tools, tool_choice, &fallback_model)
+                            .execute_completion_request(request.with_model(&fallback_model))
                             .await
                             .map_err(|fallback_error| {
                                 format!(
@@ -340,10 +304,8 @@ impl AIService {
         allow_model_fallback: bool,
     ) -> Result<TrackedAIResponse, TrackedAIRequestError> {
         let requested_model = self.config.model.clone();
-        match self
-            .call_client_with_model_detailed(messages, tools, tool_choice, &requested_model)
-            .await
-        {
+        let request = self.completion_request(messages, tools, tool_choice);
+        match self.execute_completion_request_detailed(request).await {
             Ok(response) => {
                 let execution = build_ai_execution_trace(
                     &self.config.provider,
@@ -371,11 +333,8 @@ impl AIService {
                         .await
                         {
                             return match self
-                                .call_client_with_model_detailed(
-                                    messages,
-                                    tools,
-                                    tool_choice,
-                                    &fallback_model,
+                                .execute_completion_request_detailed(
+                                    request.with_model(&fallback_model),
                                 )
                                 .await
                             {
@@ -471,30 +430,15 @@ impl AIService {
         tools: Option<Vec<ToolDef>>,
         allow_model_fallback: bool,
     ) -> TrackedAIStream {
+        let request = self.owned_completion_request(messages, tools, None);
         let primary_stream = match self.config.provider.as_str() {
             "anthropic" => {
                 let client = AnthropicClient::new(&self.config.api_key, &self.config.base_url);
-                client.chat_completion_stream(
-                    messages.clone(),
-                    self.config.model.clone(),
-                    self.config.temperature,
-                    self.config.max_tokens,
-                    self.config.system_prompt.clone(),
-                    tools.clone(),
-                    None,
-                )
+                client.chat_completion_stream_request(request.clone())
             }
             "gemini" => {
                 let client = GeminiClient::new(&self.config.api_key, &self.config.base_url);
-                client.chat_completion_stream(
-                    messages.clone(),
-                    self.config.model.clone(),
-                    self.config.temperature,
-                    self.config.max_tokens,
-                    self.config.system_prompt.clone(),
-                    tools.clone(),
-                    None,
-                )
+                client.chat_completion_stream_request(request.clone())
             }
             _ => {
                 let client = OpenAIClient::new(
@@ -504,14 +448,7 @@ impl AIService {
                     self.config.read_timeout_secs,
                     Some(&self.config.provider),
                 );
-                client.chat_completion_stream(
-                    messages.clone(),
-                    self.config.model.clone(),
-                    self.config.temperature,
-                    self.config.max_tokens,
-                    tools.clone(),
-                    None,
-                )
+                client.chat_completion_stream_request(request.clone())
             }
         };
 
@@ -519,9 +456,6 @@ impl AIService {
         let api_key = self.config.api_key.clone();
         let base_url = self.config.base_url.clone();
         let requested_model = self.config.model.clone();
-        let max_tokens = self.config.max_tokens;
-        let temperature = self.config.temperature;
-        let system_prompt = self.config.system_prompt.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AIStreamChunk, AIRequestError>>(32);
         let (completion_tx, completion_rx) = oneshot::channel::<AIExecutionTraceV1>();
 
@@ -612,30 +546,15 @@ impl AIService {
                         return;
                     };
 
+                    let fallback_request = request.with_model(fallback_model.clone());
                     let fallback_stream = match provider.as_str() {
                         "anthropic" => {
                             let client = AnthropicClient::new(&api_key, &base_url);
-                            client.chat_completion_stream(
-                                messages.clone(),
-                                fallback_model.clone(),
-                                temperature,
-                                max_tokens,
-                                system_prompt.clone(),
-                                tools.clone(),
-                                None,
-                            )
+                            client.chat_completion_stream_request(fallback_request)
                         }
                         "gemini" => {
                             let client = GeminiClient::new(&api_key, &base_url);
-                            client.chat_completion_stream(
-                                messages.clone(),
-                                fallback_model.clone(),
-                                temperature,
-                                max_tokens,
-                                system_prompt.clone(),
-                                tools.clone(),
-                                None,
-                            )
+                            client.chat_completion_stream_request(fallback_request)
                         }
                         _ => {
                             let client = OpenAIClient::new(
@@ -645,14 +564,7 @@ impl AIService {
                                 None,
                                 Some(&provider),
                             );
-                            client.chat_completion_stream(
-                                messages.clone(),
-                                fallback_model.clone(),
-                                temperature,
-                                max_tokens,
-                                tools.clone(),
-                                None,
-                            )
+                            client.chat_completion_stream_request(fallback_request)
                         }
                     };
 
@@ -744,7 +656,7 @@ impl AIService {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use axum::extract::State;
     use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
@@ -758,6 +670,7 @@ mod tests {
     use super::AIService;
     use crate::ai::config::AIConfig;
     use crate::ai::execution_trace::{AIExecutionFallbackKind, AIExecutionOutcome};
+    use crate::ai::types::{ToolDef, ToolFunction};
 
     #[derive(Clone, Copy)]
     enum TestMode {
@@ -772,6 +685,7 @@ mod tests {
     struct TestServerState {
         mode: TestMode,
         model_list_calls: Arc<AtomicUsize>,
+        request_bodies: Arc<Mutex<Vec<Value>>>,
     }
 
     struct TestServerHandle {
@@ -793,6 +707,11 @@ mod tests {
         State(state): State<TestServerState>,
         Json(body): Json<Value>,
     ) -> Response {
+        state
+            .request_bodies
+            .lock()
+            .expect("request body lock")
+            .push(body.clone());
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -854,11 +773,20 @@ mod tests {
         response
     }
 
-    async fn spawn_openai_server(mode: TestMode) -> (String, Arc<AtomicUsize>, TestServerHandle) {
+    async fn spawn_openai_server(
+        mode: TestMode,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<Value>>>,
+        TestServerHandle,
+    ) {
         let model_list_calls = Arc::new(AtomicUsize::new(0));
+        let request_bodies = Arc::new(Mutex::new(Vec::new()));
         let state = TestServerState {
             mode,
             model_list_calls: Arc::clone(&model_list_calls),
+            request_bodies: Arc::clone(&request_bodies),
         };
         let app = Router::new()
             .route("/v1/models", get(models_handler))
@@ -875,6 +803,7 @@ mod tests {
         (
             format!("http://{address}/v1"),
             model_list_calls,
+            request_bodies,
             TestServerHandle { handle },
         )
     }
@@ -893,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_non_stream_primary_success_records_actual_execution() {
-        let (base_url, model_list_calls, _server) =
+        let (base_url, model_list_calls, _request_bodies, _server) =
             spawn_openai_server(TestMode::PrimarySuccess).await;
         let service = AIService::new(test_ai_config(base_url));
 
@@ -921,7 +850,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_non_stream_disables_model_fallback_when_policy_closes_it() {
-        let (base_url, model_list_calls, _server) =
+        let (base_url, model_list_calls, _request_bodies, _server) =
             spawn_openai_server(TestMode::FallbackSuccess).await;
         let service = AIService::new(test_ai_config(base_url));
 
@@ -938,12 +867,20 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_non_stream_records_model_fallback_success() {
-        let (base_url, model_list_calls, _server) =
+        let (base_url, model_list_calls, request_bodies, _server) =
             spawn_openai_server(TestMode::FallbackSuccess).await;
         let service = AIService::new(test_ai_config(base_url));
+        let tools = [ToolDef {
+            tool_type: "function".to_string(),
+            function: ToolFunction {
+                name: "lookup_context".to_string(),
+                description: "Lookup context".to_string(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
 
         let tracked = service
-            .generate_text_tracked("secret prompt", None, None, true)
+            .generate_text_tracked("secret prompt", Some("system contract"), Some(&tools), true)
             .await
             .expect("fallback request should succeed");
 
@@ -958,11 +895,18 @@ mod tests {
         );
         assert_eq!(tracked.execution.fallbacks[0].reason, "model_not_found");
         assert_eq!(model_list_calls.load(Ordering::SeqCst), 1);
+        let bodies = request_bodies.lock().expect("request bodies");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["model"], "primary-model");
+        assert_eq!(bodies[1]["model"], "fallback-model");
+        let mut normalized_fallback = bodies[1].clone();
+        normalized_fallback["model"] = bodies[0]["model"].clone();
+        assert_eq!(normalized_fallback, bodies[0]);
     }
 
     #[tokio::test]
     async fn tracked_non_stream_records_model_fallback_failure_without_raw_error_in_trace() {
-        let (base_url, model_list_calls, _server) =
+        let (base_url, model_list_calls, _request_bodies, _server) =
             spawn_openai_server(TestMode::FallbackFailure).await;
         let service = AIService::new(test_ai_config(base_url));
 
@@ -986,7 +930,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_non_stream_prefers_fallback_retry_after_hint() {
-        let (base_url, _model_list_calls, _server) =
+        let (base_url, _model_list_calls, _request_bodies, _server) =
             spawn_openai_server(TestMode::FallbackFailureWithBothRetryHints).await;
         let service = AIService::new(test_ai_config(base_url));
 
@@ -1001,7 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_non_stream_uses_primary_retry_after_when_fallback_has_none() {
-        let (base_url, _model_list_calls, _server) =
+        let (base_url, _model_list_calls, _request_bodies, _server) =
             spawn_openai_server(TestMode::FallbackFailureWithPrimaryRetryHint).await;
         let service = AIService::new(test_ai_config(base_url));
 
@@ -1016,7 +960,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_stream_completes_trace_after_model_fallback_success() {
-        let (base_url, model_list_calls, _server) =
+        let (base_url, model_list_calls, request_bodies, _server) =
             spawn_openai_server(TestMode::FallbackSuccess).await;
         let service = AIService::new(test_ai_config(base_url));
         let tracked = service.generate_text_stream_tracked(
@@ -1044,11 +988,18 @@ mod tests {
             AIExecutionFallbackKind::ModelFallback
         );
         assert_eq!(model_list_calls.load(Ordering::SeqCst), 1);
+        let bodies = request_bodies.lock().expect("request bodies");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["model"], "primary-model");
+        assert_eq!(bodies[1]["model"], "fallback-model");
+        let mut normalized_fallback = bodies[1].clone();
+        normalized_fallback["model"] = bodies[0]["model"].clone();
+        assert_eq!(normalized_fallback, bodies[0]);
     }
 
     #[tokio::test]
     async fn legacy_non_stream_and_stream_methods_keep_existing_return_shapes() {
-        let (base_url, _model_list_calls, _server) =
+        let (base_url, _model_list_calls, _request_bodies, _server) =
             spawn_openai_server(TestMode::PrimarySuccess).await;
         let service = AIService::new(test_ai_config(base_url));
 

@@ -59,7 +59,7 @@ pub(crate) fn build_batch_generation_request_contract_owner_contract() -> Value 
                 "build_batch_generation_create_workflow_request_from_route_payload",
                 "BatchGenerationCreateWorkflowRequest::from_route_request",
                 "BatchGenerationCreateWorkflowRequest::compat_options_with_web_research_default",
-                "BatchGenerationCreateWorkflowRequest::into_request_runtime_state",
+                "BatchGenerationCreateWorkflowRequest::request_runtime_state",
                 "BatchGenerationCreateWorkflowRequest::validate_request_bounds"
             ],
             "request_contract_fields": [
@@ -152,7 +152,7 @@ impl BatchGenerationCreateWorkflowRequest {
         }
     }
 
-    pub(crate) fn into_request_runtime_state(
+    pub(crate) fn request_runtime_state(
         &self,
         web_research_default: bool,
     ) -> BatchGenerationRequestRuntimeState {

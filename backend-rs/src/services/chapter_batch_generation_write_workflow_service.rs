@@ -24,10 +24,10 @@ pub(crate) use self::write_workflow_owner::{
 pub(crate) use self::create_launch_owner::{
     build_batch_generation_runtime_state_payload_from_parts,
     build_batch_generation_runtime_state_payload_from_parts_with_explicit_payload,
-    build_batch_generation_task_active_model, select_batch_generation_create_effective_style_id,
-    BatchGenerationCreateLaunchPersistencePlan, BatchGenerationCreateRuntimeSeed,
-    BatchGenerationCreateStartupRuntimeState, BatchGenerationCreateStartupSeedSource,
-    BatchGenerationTaskPersistenceSeed, PreparedBatchGenerationCreateWorkflowLaunch,
+    select_batch_generation_create_effective_style_id, BatchGenerationCreateLaunchPersistencePlan,
+    BatchGenerationCreateRuntimeSeed, BatchGenerationCreateStartupRuntimeState,
+    BatchGenerationCreateStartupSeedSource, BatchGenerationTaskPersistenceSeed,
+    PreparedBatchGenerationCreateWorkflowLaunch,
 };
 
 #[cfg(test)]
@@ -250,7 +250,7 @@ mod tests {
         );
         assert_eq!(
             contract["behavior_contract"]["runtime_seed_dependencies"][3],
-            "prepare_generation_execution_config"
+            "prepare_role_aware_generation_execution_config"
         );
         assert_eq!(
             contract["startup_seed_owner_contract"]["python_source_map"]
@@ -789,7 +789,7 @@ mod tests {
             },
         );
 
-        let runtime_state = request.into_request_runtime_state(false);
+        let runtime_state = request.request_runtime_state(false);
         let payload = batch_generation_request_runtime_state_payload(&runtime_state);
         let compat_payload = &payload["batch_request_runtime_state"]["compat_options"];
 
@@ -808,7 +808,7 @@ mod tests {
 
     #[test]
     fn should_project_batch_generation_create_targets_directly() {
-        let chapters_to_generate = vec![
+        let chapters_to_generate = [
             build_chapter_target("chapter-1", 1, "First"),
             build_chapter_target("chapter-2", 2, "Second"),
         ];
@@ -823,7 +823,6 @@ mod tests {
             chapters_to_generate
                 .iter()
                 .map(|target| target.id.clone())
-                .into_iter()
                 .map(|chapter_id| json!(chapter_id))
                 .collect(),
         );
@@ -1391,7 +1390,7 @@ mod tests {
 
     #[test]
     fn should_build_batch_generation_create_response_payload() {
-        let chapters = vec![
+        let chapters = [
             build_chapter_target("chapter-1", 1, "First"),
             build_chapter_target("chapter-2", 2, "Second"),
         ];
@@ -1959,7 +1958,7 @@ mod tests {
         }
         assert_eq!(
             read_generation_contract_runtime_snapshot(&merged_runtime_state),
-            GenerationContractSnapshotRead::Valid(snapshot)
+            GenerationContractSnapshotRead::Valid(Box::new(snapshot))
         );
     }
 
@@ -3006,7 +3005,7 @@ mod tests {
 
     #[test]
     fn should_project_batch_generation_create_chapter_ids_in_order() {
-        let chapters_to_generate = vec![
+        let chapters_to_generate = [
             build_chapter_target("chapter-5", 5, "Chapter 5"),
             build_chapter_target("chapter-6", 6, "Chapter 6"),
         ];
@@ -3023,7 +3022,7 @@ mod tests {
 
     #[test]
     fn should_build_batch_generation_task_chapter_id_payload_from_create_parts() {
-        let chapters_to_generate = vec![
+        let chapters_to_generate = [
             build_chapter_target("chapter-5", 5, "Chapter 5"),
             build_chapter_target("chapter-6", 6, "Chapter 6"),
         ];
@@ -3031,7 +3030,6 @@ mod tests {
             chapters_to_generate
                 .iter()
                 .map(|target| target.id.clone())
-                .into_iter()
                 .map(|chapter_id| json!(chapter_id))
                 .collect(),
         );
@@ -3041,7 +3039,7 @@ mod tests {
 
     #[test]
     fn should_build_batch_generation_create_response_chapters_to_generate_payload() {
-        let chapters_to_generate = vec![
+        let chapters_to_generate = [
             build_chapter_target("chapter-5", 5, "Chapter 5"),
             build_chapter_target("chapter-6", 6, "Chapter 6"),
         ];

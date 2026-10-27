@@ -3,12 +3,11 @@ pub(crate) use self::candidate_runtime_owner::build_single_generation_direct_fal
 pub(crate) use self::candidate_runtime_owner::{
     build_single_generation_candidate_executor_request,
     build_single_generation_candidate_gateway_metadata,
-    execute_single_generation_candidate_runtime,
-    execute_single_generation_candidate_runtime_tracked,
     execute_single_generation_candidate_runtime_tracked_with_guidance,
     execute_single_generation_candidate_runtime_tracked_with_guidance_typed,
     execute_single_generation_candidate_runtime_with_guidance,
     single_generation_candidate_gateway_content, ChapterCandidateRuntimeError,
+    SingleGenerationCandidateRuntimeRequest,
 };
 use self::context_compaction_owner::build_generation_context_compaction_owner_contract;
 use self::quality_runtime_context_owner::build_generation_quality_runtime_owner_contract;
@@ -16,8 +15,8 @@ pub(crate) use self::runtime_execution_owner::{
     build_batch_generation_contract_snapshot,
     build_single_generation_runtime_execution_owner_contract,
     generate_and_persist_batch_chapter_content_with_candidate_route_gateway,
-    generate_and_persist_chapter_content_with_candidate_route_gateway,
     generate_and_persist_single_chapter_content_with_candidate_route_gateway,
+    ChapterGenerationRuntimeRequest,
 };
 pub(crate) use self::single_generation_candidate_quality_owner::build_chapter_single_generation_candidate_quality_owner_contract;
 use self::snapshot_persistence_owner::build_chapter_generation_snapshot_owner_contract;
@@ -428,9 +427,11 @@ mod tests {
 
     #[test]
     fn should_build_single_generation_candidate_executor_request_for_active_route_gateway() {
-        let mut ai_config = crate::ai::AIConfig::default();
-        ai_config.temperature = 0.72;
-        ai_config.max_tokens = 4096;
+        let ai_config = crate::ai::AIConfig {
+            temperature: 0.72,
+            max_tokens: 4096,
+            ..Default::default()
+        };
 
         let request =
             build_single_generation_candidate_executor_request("请生成章节正文", 2400, &ai_config);
@@ -529,8 +530,8 @@ mod tests {
             .expect("generated retry candidate result");
 
         assert_eq!(result.quality_gate_action.as_deref(), Some("retry"));
-        assert_eq!(result.content_applied, false);
-        assert_eq!(result.provisional_draft_saved, true);
+        assert!(!result.content_applied);
+        assert!(result.provisional_draft_saved);
         assert_eq!(result.attempt_state, "retry");
         assert_eq!(result.chapter_status, "draft");
         assert_eq!(
@@ -564,8 +565,8 @@ mod tests {
             .expect("generated manual-review candidate result");
 
         assert_eq!(result.quality_gate_action.as_deref(), Some("manual_review"));
-        assert_eq!(result.content_applied, true);
-        assert_eq!(result.provisional_draft_saved, false);
+        assert!(result.content_applied);
+        assert!(!result.provisional_draft_saved);
         assert_eq!(result.attempt_state, "applied");
         assert_eq!(result.chapter_status, "completed");
         assert!(result.candidate_draft.is_none());
@@ -804,7 +805,7 @@ mod tests {
         );
         assert_eq!(
             contract["candidate_route_gateway_owner_contract"]["behavior_contract"]
-                ["gateway_entrypoints"][1],
+                ["gateway_entrypoints"][0],
             "execute_chapter_candidate_route_gateway_with_executor"
         );
         assert_eq!(
@@ -1180,7 +1181,7 @@ mod tests {
 
         let view = persisted_history_payload_view(Some(&payload.to_string()));
 
-        assert_eq!(view.content_applied, false);
+        assert!(!view.content_applied);
         assert_eq!(view.attempt_state.as_deref(), Some("manual_review"));
         assert_eq!(
             view.candidate_gateway_metadata

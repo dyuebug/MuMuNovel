@@ -11,7 +11,6 @@ from tests.test_support.prompt_template_access_test_support import (
 from tests.test_support.prompt_template_render_test_support import prepare_template_content
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def _prepare_prompt_template_table(test_db):

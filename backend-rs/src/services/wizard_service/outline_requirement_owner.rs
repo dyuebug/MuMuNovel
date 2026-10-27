@@ -1663,21 +1663,80 @@ fn build_continue_outline_constraints_block(chapter_count: usize) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutlineNarrativePreferences<'a> {
+    pub(crate) creative_mode: Option<&'a str>,
+    pub(crate) story_focus: Option<&'a str>,
+    pub(crate) plot_stage: Option<&'a str>,
+    pub(crate) story_creation_brief: Option<&'a str>,
+    pub(crate) quality_preset: Option<&'a str>,
+    pub(crate) quality_notes: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutlineQualityGuidance<'a> {
+    pub(crate) repair_guidance: Option<&'a str>,
+    pub(crate) trend_guidance: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WizardOutlineRequirementInput<'a> {
+    pub(crate) base_requirements: Option<&'a str>,
+    pub(crate) outline_count: usize,
+    pub(crate) narrative: OutlineNarrativePreferences<'a>,
+    pub(crate) project_long_term_goal: Option<&'a str>,
+    pub(crate) target_word_count: Option<usize>,
+    pub(crate) quality: OutlineQualityGuidance<'a>,
+    pub(crate) compact_mode: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContinueOutlineContinuity<'a> {
+    pub(crate) focus_names: Option<&'a [String]>,
+    pub(crate) foreshadow_payoff_plan: Option<&'a [String]>,
+    pub(crate) foreshadow_state_ledger: Option<&'a [String]>,
+    pub(crate) character_state_ledger: Option<&'a [String]>,
+    pub(crate) relationship_state_ledger: Option<&'a [String]>,
+    pub(crate) organization_state_ledger: Option<&'a [String]>,
+    pub(crate) career_state_ledger: Option<&'a [String]>,
+    pub(crate) memory_guidance: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContinueOutlineRequirementInput<'a> {
+    pub(crate) base_requirements: Option<&'a str>,
+    pub(crate) chapter_count: usize,
+    pub(crate) narrative: OutlineNarrativePreferences<'a>,
+    pub(crate) project_long_term_goal: Option<&'a str>,
+    pub(crate) continuity: ContinueOutlineContinuity<'a>,
+    pub(crate) quality: OutlineQualityGuidance<'a>,
+    pub(crate) compact_mode: bool,
+}
+
 pub(crate) fn build_wizard_outline_requirements(
-    base_requirements: Option<&str>,
-    outline_count: usize,
-    creative_mode: Option<&str>,
-    story_focus: Option<&str>,
-    plot_stage: Option<&str>,
-    story_creation_brief: Option<&str>,
-    quality_preset: Option<&str>,
-    quality_notes: Option<&str>,
-    project_long_term_goal: Option<&str>,
-    target_word_count: Option<usize>,
-    quality_repair_guidance: Option<&str>,
-    quality_trend_guidance: Option<&str>,
-    compact_mode: bool,
+    input: WizardOutlineRequirementInput<'_>,
 ) -> String {
+    let WizardOutlineRequirementInput {
+        base_requirements,
+        outline_count,
+        narrative,
+        project_long_term_goal,
+        target_word_count,
+        quality,
+        compact_mode,
+    } = input;
+    let OutlineNarrativePreferences {
+        creative_mode,
+        story_focus,
+        plot_stage,
+        story_creation_brief,
+        quality_preset,
+        quality_notes,
+    } = narrative;
+    let OutlineQualityGuidance {
+        repair_guidance: quality_repair_guidance,
+        trend_guidance: quality_trend_guidance,
+    } = quality;
     let mut block_specs = Vec::new();
 
     block_specs.push((
@@ -1782,27 +1841,39 @@ pub(crate) fn build_wizard_outline_requirements(
 }
 
 pub(crate) fn build_continue_outline_requirements(
-    base_requirements: Option<&str>,
-    chapter_count: usize,
-    creative_mode: Option<&str>,
-    story_focus: Option<&str>,
-    plot_stage: Option<&str>,
-    story_creation_brief: Option<&str>,
-    quality_preset: Option<&str>,
-    quality_notes: Option<&str>,
-    project_long_term_goal: Option<&str>,
-    focus_names: Option<&[String]>,
-    foreshadow_payoff_plan: Option<&[String]>,
-    foreshadow_state_ledger: Option<&[String]>,
-    character_state_ledger: Option<&[String]>,
-    relationship_state_ledger: Option<&[String]>,
-    organization_state_ledger: Option<&[String]>,
-    career_state_ledger: Option<&[String]>,
-    memory_guidance: Option<&str>,
-    quality_repair_guidance: Option<&str>,
-    quality_trend_guidance: Option<&str>,
-    compact_mode: bool,
+    input: ContinueOutlineRequirementInput<'_>,
 ) -> String {
+    let ContinueOutlineRequirementInput {
+        base_requirements,
+        chapter_count,
+        narrative,
+        project_long_term_goal,
+        continuity,
+        quality,
+        compact_mode,
+    } = input;
+    let OutlineNarrativePreferences {
+        creative_mode,
+        story_focus,
+        plot_stage,
+        story_creation_brief,
+        quality_preset,
+        quality_notes,
+    } = narrative;
+    let ContinueOutlineContinuity {
+        focus_names,
+        foreshadow_payoff_plan,
+        foreshadow_state_ledger,
+        character_state_ledger,
+        relationship_state_ledger,
+        organization_state_ledger,
+        career_state_ledger,
+        memory_guidance,
+    } = continuity;
+    let OutlineQualityGuidance {
+        repair_guidance: quality_repair_guidance,
+        trend_guidance: quality_trend_guidance,
+    } = quality;
     let mut block_specs = Vec::new();
 
     block_specs.push((
@@ -1934,25 +2005,33 @@ pub(crate) fn build_continue_outline_requirements(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_continue_outline_requirements, build_wizard_outline_requirements};
+    use super::{
+        build_continue_outline_requirements, build_wizard_outline_requirements,
+        ContinueOutlineContinuity, ContinueOutlineRequirementInput, OutlineNarrativePreferences,
+        OutlineQualityGuidance, WizardOutlineRequirementInput,
+    };
 
     #[test]
     fn should_merge_wizard_outline_requirements_with_runtime_preferences_and_quality_guidance() {
-        let merged = build_wizard_outline_requirements(
-            Some("保留双线并进"),
-            3,
-            Some("hook"),
-            Some("advance_plot"),
-            Some("development"),
-            Some("突出代价和抉择"),
-            Some("plot_drive"),
-            Some("减少说明句"),
-            Some("主线主题：守住城门后的真相。"),
-            Some(2600),
-            Some("【诊断优先级卡】\n- 当前最弱项：章尾牵引（当前值：61）"),
-            Some("【大纲近期质量趋势】\n- 后续章节要优先回收旧承诺"),
-            false,
-        );
+        let merged = build_wizard_outline_requirements(WizardOutlineRequirementInput {
+            base_requirements: Some("保留双线并进"),
+            outline_count: 3,
+            narrative: OutlineNarrativePreferences {
+                creative_mode: Some("hook"),
+                story_focus: Some("advance_plot"),
+                plot_stage: Some("development"),
+                story_creation_brief: Some("突出代价和抉择"),
+                quality_preset: Some("plot_drive"),
+                quality_notes: Some("减少说明句"),
+            },
+            project_long_term_goal: Some("主线主题：守住城门后的真相。"),
+            target_word_count: Some(2600),
+            quality: OutlineQualityGuidance {
+                repair_guidance: Some("【诊断优先级卡】\n- 当前最弱项：章尾牵引（当前值：61）"),
+                trend_guidance: Some("【大纲近期质量趋势】\n- 后续章节要优先回收旧承诺"),
+            },
+            compact_mode: false,
+        });
 
         assert!(merged.contains("保留双线并进"));
         assert!(merged.contains("钩子优先"));
@@ -1971,28 +2050,38 @@ mod tests {
 
     #[test]
     fn should_merge_continue_outline_requirements_with_runtime_preferences_and_quality_guidance() {
-        let merged = build_continue_outline_requirements(
-            Some("保持追杀线持续升温"),
-            4,
-            Some("payoff"),
-            Some("relationship_shift"),
-            Some("climax"),
-            Some("优先兑现上一章暴露的背叛线索"),
-            Some("immersive"),
-            Some("减少背景解释"),
-            Some("主线主题：逼出夜巡司内部叛徒。"),
-            Some(&["沈砚".to_string(), "苏槿".to_string()]),
-            Some(&["第1章《夜巡异响》：怀表异响尚未回收".to_string()]),
-            Some(&["怀表异响: 怀表异响尚未回收; status=planted".to_string()]),
-            Some(&["沈砚: 刚压下旧伤，必须带队追查叛徒。".to_string()]),
-            Some(&["沈砚/苏槿: 盟友; 彼此试探".to_string()]),
-            Some(&["夜巡司: power=82; location=北城门".to_string()]),
-            Some(&["沈砚/夜巡人: stage 2; 晋升受阻".to_string()]),
-            Some("【连载记忆与伏笔约束】\n【未完结伏笔】\n1. 怀表异响尚未回收"),
-            Some("【诊断优先级卡】\n- 当前最弱项：冲突升级"),
-            Some("【大纲近期质量趋势】\n- 最近三章的规则代价描写在下降"),
-            false,
-        );
+        let merged = build_continue_outline_requirements(ContinueOutlineRequirementInput {
+            base_requirements: Some("保持追杀线持续升温"),
+            chapter_count: 4,
+            narrative: OutlineNarrativePreferences {
+                creative_mode: Some("payoff"),
+                story_focus: Some("relationship_shift"),
+                plot_stage: Some("climax"),
+                story_creation_brief: Some("优先兑现上一章暴露的背叛线索"),
+                quality_preset: Some("immersive"),
+                quality_notes: Some("减少背景解释"),
+            },
+            project_long_term_goal: Some("主线主题：逼出夜巡司内部叛徒。"),
+            continuity: ContinueOutlineContinuity {
+                focus_names: Some(&["沈砚".to_string(), "苏槿".to_string()]),
+                foreshadow_payoff_plan: Some(&["第1章《夜巡异响》：怀表异响尚未回收".to_string()]),
+                foreshadow_state_ledger: Some(&[
+                    "怀表异响: 怀表异响尚未回收; status=planted".to_string()
+                ]),
+                character_state_ledger: Some(&["沈砚: 刚压下旧伤，必须带队追查叛徒。".to_string()]),
+                relationship_state_ledger: Some(&["沈砚/苏槿: 盟友; 彼此试探".to_string()]),
+                organization_state_ledger: Some(&["夜巡司: power=82; location=北城门".to_string()]),
+                career_state_ledger: Some(&["沈砚/夜巡人: stage 2; 晋升受阻".to_string()]),
+                memory_guidance: Some(
+                    "【连载记忆与伏笔约束】\n【未完结伏笔】\n1. 怀表异响尚未回收",
+                ),
+            },
+            quality: OutlineQualityGuidance {
+                repair_guidance: Some("【诊断优先级卡】\n- 当前最弱项：冲突升级"),
+                trend_guidance: Some("【大纲近期质量趋势】\n- 最近三章的规则代价描写在下降"),
+            },
+            compact_mode: false,
+        });
 
         assert!(merged.contains("保持追杀线持续升温"));
         assert!(merged.contains("爽点推进"));
@@ -2035,33 +2124,55 @@ mod tests {
 
     #[test]
     fn should_apply_compact_mode_budget_for_outline_requirements() {
-        let merged = build_continue_outline_requirements(
-            Some("基础要求".repeat(120).as_str()),
-            6,
-            Some("payoff"),
-            Some("relationship_shift"),
-            Some("climax"),
-            Some("本轮需要先压缩旧信息，再把背叛线和组织冲突一起推高，所有章节都要带出新的选择后果与回收。"),
-            Some("emotion_drama"),
-            Some("减少说明句，增加动作反馈"),
-            Some("主线主题：逼出夜巡司内部叛徒，并让代价真实落到角色身上。"),
-            Some(&["沈砚".to_string(), "苏槿".to_string(), "顾寒舟".to_string()]),
-            Some(&[
-                "第1章《夜巡异响》：怀表异响尚未回收，需要在续写里形成新的代价反馈。".to_string(),
-                "第2章《暗门试探》：城门内应线索必须进入可验证阶段。".to_string(),
-            ]),
-            Some(&["怀表异响: 怀表异响尚未回收; status=planted; payoff_window=chapters 6-8".to_string()]),
-            Some(&["沈砚: 旧伤反复发作，但必须维持队伍控制力并压住内部分裂。".to_string()]),
-            Some(&["沈砚/苏槿: 盟友; 彼此试探并开始交换真实筹码。".to_string()]),
-            Some(&["夜巡司: power=82; location=北城门; pressure=high; trust=fragile".to_string()]),
-            Some(&["沈砚/夜巡人: stage 2; 晋升受阻，必须靠结果换取话语权。".to_string()]),
-            Some(
-                "【连载记忆与伏笔约束】\n【未完结伏笔】\n1. 怀表异响尚未回收\n2. 北城门押送线还未与内应名单合流\n3. 苏槿尚未交出她真正隐藏的交换条件\n4. 组织内部清洗压力持续升高",
+        let merged = build_continue_outline_requirements(ContinueOutlineRequirementInput {
+            base_requirements: Some("基础要求".repeat(120).as_str()),
+            chapter_count: 6,
+            narrative: OutlineNarrativePreferences {
+                creative_mode: Some("payoff"),
+                story_focus: Some("relationship_shift"),
+                plot_stage: Some("climax"),
+                story_creation_brief: Some("本轮需要先压缩旧信息，再把背叛线和组织冲突一起推高，所有章节都要带出新的选择后果与回收。"),
+                quality_preset: Some("emotion_drama"),
+                quality_notes: Some("减少说明句，增加动作反馈"),
+            },
+            project_long_term_goal: Some(
+                "主线主题：逼出夜巡司内部叛徒，并让代价真实落到角色身上。",
             ),
-            Some("【诊断优先级卡】\n- 当前最弱项：冲突升级\n- 需要减少解释性复述，增强结果推进。"),
-            Some("【大纲近期质量趋势】\n- 最近三章的规则代价描写在下降，续写时必须把代价直接落在行动结果上。"),
-            true,
-        );
+            continuity: ContinueOutlineContinuity {
+                focus_names: Some(&[
+                    "沈砚".to_string(),
+                    "苏槿".to_string(),
+                    "顾寒舟".to_string(),
+                ]),
+                foreshadow_payoff_plan: Some(&[
+                    "第1章《夜巡异响》：怀表异响尚未回收，需要在续写里形成新的代价反馈。".to_string(),
+                    "第2章《暗门试探》：城门内应线索必须进入可验证阶段。".to_string(),
+                ]),
+                foreshadow_state_ledger: Some(&[
+                    "怀表异响: 怀表异响尚未回收; status=planted; payoff_window=chapters 6-8".to_string()
+                ]),
+                character_state_ledger: Some(&[
+                    "沈砚: 旧伤反复发作，但必须维持队伍控制力并压住内部分裂。".to_string()
+                ]),
+                relationship_state_ledger: Some(&[
+                    "沈砚/苏槿: 盟友; 彼此试探并开始交换真实筹码。".to_string()
+                ]),
+                organization_state_ledger: Some(&[
+                    "夜巡司: power=82; location=北城门; pressure=high; trust=fragile".to_string()
+                ]),
+                career_state_ledger: Some(&[
+                    "沈砚/夜巡人: stage 2; 晋升受阻，必须靠结果换取话语权。".to_string()
+                ]),
+                memory_guidance: Some(
+                    "【连载记忆与伏笔约束】\n【未完结伏笔】\n1. 怀表异响尚未回收\n2. 北城门押送线还未与内应名单合流\n3. 苏槿尚未交出她真正隐藏的交换条件\n4. 组织内部清洗压力持续升高",
+                ),
+            },
+            quality: OutlineQualityGuidance {
+                repair_guidance: Some("【诊断优先级卡】\n- 当前最弱项：冲突升级\n- 需要减少解释性复述，增强结果推进。"),
+                trend_guidance: Some("【大纲近期质量趋势】\n- 最近三章的规则代价描写在下降，续写时必须把代价直接落在行动结果上。"),
+            },
+            compact_mode: true,
+        });
 
         assert!(merged.contains("【本轮创作总控】"));
         assert!(merged.contains("【质量预设】"));

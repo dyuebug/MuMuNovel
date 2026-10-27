@@ -1,8 +1,11 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
+#[cfg(test)]
 use crate::ai::types::{ToolDef, ToolFunction};
 use crate::services::novel_workflow_service::{NovelWorkflowPhase, NovelWorkflowTransitionReceipt};
 
@@ -10,6 +13,7 @@ pub const AUTOPILOT_TOOL_CONTRACT_SCHEMA_VERSION: &str = "autopilot-tool-contrac
 
 // 这是 provider 可见 schema 的稳定公共枚举；tests 会与 workflow owner 的 canonical enum 对齐，
 // 但不会在此复制 workflow transition matrix 或持久化规则。
+#[cfg(test)]
 const PUBLIC_WORKFLOW_PHASE_VALUES: [&str; 9] = [
     "inspiration",
     "foundation",
@@ -149,6 +153,7 @@ pub fn parse_transition_project_workflow_args(
     Ok(args)
 }
 
+#[cfg(test)]
 pub fn autopilot_tool_definitions() -> Vec<ToolDef> {
     vec![ToolDef {
         tool_type: "function".to_string(),
@@ -162,6 +167,7 @@ pub fn autopilot_tool_definitions() -> Vec<ToolDef> {
     }]
 }
 
+#[cfg(test)]
 fn transition_project_workflow_input_schema() -> Value {
     let phase_values = PUBLIC_WORKFLOW_PHASE_VALUES.to_vec();
 

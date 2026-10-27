@@ -214,7 +214,7 @@ pub(crate) fn build_batch_generation_request_prepare_owner_contract() -> Value {
                 "build_batch_generation_create_workflow_request_from_route_payload",
                 "BatchGenerationCreateWorkflowRequest::from_route_request",
                 "BatchGenerationCreateWorkflowRequest::compat_options_with_web_research_default",
-                "BatchGenerationCreateWorkflowRequest::into_request_runtime_state"
+                "BatchGenerationCreateWorkflowRequest::request_runtime_state"
             ],
             "prepare_entrypoints": [
                 "BatchGenerationCreateWorkflowRequest::validate_request_bounds",

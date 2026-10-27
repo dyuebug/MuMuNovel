@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Button, Input, Dropdown, message } from 'antd';
 import { DownloadOutlined, DownOutlined, LoadingOutlined } from '@ant-design/icons';
 import type { MenuProps } from 'antd';
-import { settingsApi } from '../services/modularApi';
+import { settingsApi } from '../services/modules/settings';
 
 interface FetchedModel {
   id: string;

@@ -9,7 +9,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::contract_prepare_owner::{
-    prepare_outline_expand_contract, OutlineExpandContractInput, OutlineExpandContractMode,
+    prepare_outline_expand_contract, OutlineExpandContractInput, ResolvedOutlineExpandParameters,
 };
 use crate::ai::service::AIService;
 use crate::models::{chapter, character, outline, project};
@@ -17,6 +17,7 @@ use crate::services::generation_contract_service::GenerationIntentKind;
 use crate::services::generation_execution_audit_service::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
 };
+use crate::services::outline_expansion_generation_service::default_outline_plan_ending_type;
 use crate::services::outline_service::OutlineService;
 use crate::services::prompt_template_service::PromptTemplateService;
 use crate::services::role_model_policy_service::ResolvedRoleModelPolicyV1;
@@ -30,11 +31,12 @@ pub(super) fn outline_expand_execution_intent_kind() -> GenerationIntentKind {
 
 fn truncate_text(text: &str, limit: usize) -> String {
     let normalized = text.trim();
-    if normalized.len() <= limit {
-        normalized.to_string()
-    } else {
-        normalized[..limit].trim_end().to_string()
-    }
+    normalized
+        .chars()
+        .take(limit)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 fn value_to_string_list(value: Option<&Value>) -> Vec<String> {
@@ -49,22 +51,6 @@ fn value_to_string_list(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn infer_ending_type(narrative_goal: &str, index: usize) -> String {
-    if narrative_goal.contains("?") && narrative_goal.contains("?") {
-        "??".to_string()
-    } else if narrative_goal.contains("?") && narrative_goal.contains("?") {
-        "??".to_string()
-    } else if narrative_goal.contains("??") || narrative_goal.contains("??") {
-        "????".to_string()
-    } else if narrative_goal.contains("??") {
-        "????".to_string()
-    } else if narrative_goal.contains("??") || narrative_goal.contains("??") {
-        "????".to_string()
-    } else {
-        format!("????-{}", index)
-    }
 }
 
 fn normalize_plan_value(mut plan: Map<String, Value>, outline_id: &str, index: usize) -> Value {
@@ -113,7 +99,7 @@ fn normalize_plan_value(mut plan: Map<String, Value>, outline_id: &str, index: u
         .and_then(|value| value.as_str())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| infer_ending_type(&narrative_goal, index));
+        .unwrap_or_else(|| default_outline_plan_ending_type(&narrative_goal, index));
 
     let estimated_words = plan
         .get("estimated_words")
@@ -267,17 +253,30 @@ async fn build_outline_context(
     })
 }
 
-fn build_prompt_fields(
-    project_model: &project::Model,
-    outline_model: &outline::Model,
-    characters_info: &str,
-    context_info: &str,
-    expansion_strategy: &str,
+struct OutlinePromptFields<'a> {
+    project_model: &'a project::Model,
+    outline_model: &'a outline::Model,
+    characters_info: &'a str,
+    context_info: &'a str,
+    expansion_strategy: &'a str,
     target_chapter_count: usize,
-    previous_context: Option<&str>,
+    previous_context: Option<&'a str>,
     start_index: Option<usize>,
     end_index: Option<usize>,
-) -> HashMap<String, String> {
+}
+
+fn build_prompt_fields(input: OutlinePromptFields<'_>) -> HashMap<String, String> {
+    let OutlinePromptFields {
+        project_model,
+        outline_model,
+        characters_info,
+        context_info,
+        expansion_strategy,
+        target_chapter_count,
+        previous_context,
+        start_index,
+        end_index,
+    } = input;
     let mut params = HashMap::new();
     params.insert("project_title".into(), project_model.title.clone());
     params.insert(
@@ -385,6 +384,36 @@ fn parse_string_array(value: Option<&Value>) -> Vec<String> {
     value_to_string_list(value)
 }
 
+fn build_previous_plan_summary(plan: &Value) -> String {
+    let title = plan
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("未命名章节");
+    let summary = plan
+        .get("plot_summary")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let key_events = parse_string_array(plan.get("key_events"));
+    let ending_type = plan
+        .get("ending_type")
+        .and_then(Value::as_str)
+        .unwrap_or("未知");
+    let key_events = if key_events.is_empty() {
+        "暂无".to_string()
+    } else {
+        key_events[..key_events.len().min(3)].join("、")
+    };
+
+    format!(
+        "第{}章《{}》：\n  - 情节摘要：{}\n  - 关键事件：{}\n  - 结尾类型：{}",
+        plan.get("sub_index").and_then(Value::as_i64).unwrap_or(0),
+        title,
+        truncate_text(summary, 150),
+        key_events,
+        ending_type,
+    )
+}
+
 fn attach_generation_execution_audit(
     mut result: Value,
     generation_execution_audit: Vec<GenerationExecutionAuditV1>,
@@ -435,6 +464,13 @@ fn build_outline_execution_audit_owner_contract() -> Value {
 pub(super) struct OutlineExecutionAuditContext {
     pub(super) resolved_policy: ResolvedRoleModelPolicyV1,
     pub(super) allow_model_fallback: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BatchOutlineExpandInput<'a> {
+    pub(super) project_id: &'a str,
+    pub(super) outline_ids: Option<&'a [String]>,
+    pub(super) contract: OutlineExpandContractInput<'a>,
 }
 
 pub(super) struct PlotExpansionService<'a> {
@@ -494,25 +530,20 @@ impl<'a> PlotExpansionService<'a> {
         db: &DatabaseConnection,
         outline_model: &outline::Model,
         project_model: &project::Model,
-        target_chapter_count: usize,
-        expansion_strategy: &str,
-        enable_scene_analysis: bool,
-        _provider: Option<&str>,
-        _model: Option<&str>,
-        batch_size: usize,
+        resolved: &ResolvedOutlineExpandParameters,
         generation_execution_audit: &mut Vec<GenerationExecutionAuditV1>,
     ) -> Result<Vec<Value>, String> {
+        let target_chapter_count = resolved.target_chapter_count;
+        let expansion_strategy = resolved.expansion_strategy.as_str();
+        let enable_scene_analysis = resolved.enable_scene_analysis;
+        let batch_size = resolved.batch_size;
         let characters = self.load_characters(db, &project_model.id).await?;
         let characters_info = build_characters_info(&characters);
         let context_info = build_outline_context(db, outline_model).await?;
         let mut chapter_plans = Vec::new();
 
         let single_batch = target_chapter_count <= batch_size;
-        let total_batches = if single_batch {
-            1
-        } else {
-            (target_chapter_count + batch_size - 1) / batch_size
-        };
+        let total_batches = target_chapter_count.div_ceil(batch_size);
 
         let mut used_key_events: Vec<String> = Vec::new();
 
@@ -530,35 +561,7 @@ impl<'a> PlotExpansionService<'a> {
             } else {
                 let previous_summaries: Vec<String> = chapter_plans
                     .iter()
-                    .map(|plan: &Value| {
-                        let title = plan
-                            .get("title")
-                            .and_then(|value: &Value| value.as_str())
-                            .unwrap_or("?????");
-                        let summary = plan
-                            .get("plot_summary")
-                            .and_then(|value: &Value| value.as_str())
-                            .unwrap_or("");
-                        let key_events = parse_string_array(plan.get("key_events"));
-                        let ending_type = plan
-                            .get("ending_type")
-                            .and_then(|value: &Value| value.as_str())
-                            .unwrap_or("??");
-                        format!(
-                            "?{}??{}?:\n  - ???{}\n  - ?????{}\n  - ?????{}",
-                            plan.get("sub_index")
-                                .and_then(|value: &Value| value.as_i64())
-                                .unwrap_or(0),
-                            title,
-                            truncate_text(summary, 150),
-                            if key_events.is_empty() {
-                                "?".to_string()
-                            } else {
-                                key_events[..key_events.len().min(3)].join("?")
-                            },
-                            ending_type,
-                        )
-                    })
+                    .map(build_previous_plan_summary)
                     .collect();
                 let used_events = if used_key_events.is_empty() {
                     "暂无".to_string()
@@ -585,21 +588,21 @@ impl<'a> PlotExpansionService<'a> {
                 )
             };
 
-            let mut params = build_prompt_fields(
+            let mut params = build_prompt_fields(OutlinePromptFields {
                 project_model,
                 outline_model,
-                &characters_info,
-                &context_info,
+                characters_info: &characters_info,
+                context_info: &context_info,
                 expansion_strategy,
-                current_batch_size,
-                if previous_context.is_empty() {
+                target_chapter_count: current_batch_size,
+                previous_context: if previous_context.is_empty() {
                     None
                 } else {
                     Some(previous_context.as_str())
                 },
-                Some(current_start_index),
-                Some(current_end_index),
-            );
+                start_index: Some(current_start_index),
+                end_index: Some(current_end_index),
+            });
             let template_key = if single_batch && total_batches == 1 {
                 "OUTLINE_EXPAND_SINGLE"
             } else {
@@ -839,30 +842,13 @@ impl<'a> PlotExpansionService<'a> {
         db: &DatabaseConnection,
         user_id: &str,
         outline_id: &str,
-        target_chapter_count: usize,
-        expansion_strategy: &str,
-        auto_create_chapters: bool,
-        enable_scene_analysis: bool,
-        provider: Option<&str>,
-        model: Option<&str>,
-        batch_size: usize,
+        contract: OutlineExpandContractInput<'_>,
     ) -> Result<Value, String> {
         let (outline_model, project_model) = self
             .load_outline_and_project(db, user_id, outline_id)
             .await?;
-        let prepared = prepare_outline_expand_contract(
-            &project_model,
-            &outline_model,
-            OutlineExpandContractInput {
-                mode: OutlineExpandContractMode::Single,
-                target_chapter_count,
-                expansion_strategy,
-                auto_create_chapters,
-                enable_scene_analysis,
-                batch_size,
-            },
-        )
-        .map_err(|error| format!("准备大纲展开契约失败: {}", error))?;
+        let prepared = prepare_outline_expand_contract(&project_model, &outline_model, contract)
+            .map_err(|error| format!("准备大纲展开契约失败: {}", error))?;
         debug!(
             project_id = %project_model.id,
             outline_id = %outline_model.id,
@@ -877,12 +863,7 @@ impl<'a> PlotExpansionService<'a> {
                 db,
                 &outline_model,
                 &project_model,
-                resolved.target_chapter_count,
-                &resolved.expansion_strategy,
-                resolved.enable_scene_analysis,
-                provider,
-                model,
-                resolved.batch_size,
+                &resolved,
                 &mut generation_execution_audit,
             )
             .await?;
@@ -943,15 +924,17 @@ impl<'a> PlotExpansionService<'a> {
         &self,
         db: &DatabaseConnection,
         user_id: &str,
-        project_id: &str,
-        chapters_per_outline: usize,
-        expansion_strategy: &str,
-        auto_create_chapters: bool,
-        enable_scene_analysis: bool,
-        outline_ids: Option<&[String]>,
-        provider: Option<&str>,
-        model: Option<&str>,
+        input: BatchOutlineExpandInput<'_>,
     ) -> Result<Value, String> {
+        let BatchOutlineExpandInput {
+            project_id,
+            outline_ids,
+            contract,
+        } = input;
+        let chapters_per_outline = contract.target_chapter_count;
+        let expansion_strategy = contract.expansion_strategy;
+        let auto_create_chapters = contract.auto_create_chapters;
+        let enable_scene_analysis = contract.enable_scene_analysis;
         let project_model = project::Entity::find_by_id(project_id)
             .one(db)
             .await
@@ -1016,36 +999,26 @@ impl<'a> PlotExpansionService<'a> {
             }
 
             let mut generation_execution_audit = Vec::new();
-            let prepared = match prepare_outline_expand_contract(
-                &project_model,
-                &outline_model,
-                OutlineExpandContractInput {
-                    mode: OutlineExpandContractMode::Batch,
-                    target_chapter_count: chapters_per_outline,
-                    expansion_strategy,
-                    auto_create_chapters,
-                    enable_scene_analysis,
-                    batch_size: 5,
-                },
-            ) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    expansion_results.push(attach_generation_execution_audit(
-                        json!({
-                            "outline_id": outline_model.id,
-                            "outline_title": outline_model.title,
-                            "target_chapter_count": chapters_per_outline,
-                            "actual_chapter_count": 0,
-                            "expansion_strategy": expansion_strategy,
-                            "chapter_plans": [],
-                            "created_chapters": Value::Null,
-                            "error": format!("准备大纲展开契约失败: {}", error),
-                        }),
-                        generation_execution_audit,
-                    )?);
-                    continue;
-                }
-            };
+            let prepared =
+                match prepare_outline_expand_contract(&project_model, &outline_model, contract) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        expansion_results.push(attach_generation_execution_audit(
+                            json!({
+                                "outline_id": outline_model.id,
+                                "outline_title": outline_model.title,
+                                "target_chapter_count": chapters_per_outline,
+                                "actual_chapter_count": 0,
+                                "expansion_strategy": expansion_strategy,
+                                "chapter_plans": [],
+                                "created_chapters": Value::Null,
+                                "error": format!("准备大纲展开契约失败: {}", error),
+                            }),
+                            generation_execution_audit,
+                        )?);
+                        continue;
+                    }
+                };
             debug!(
                 project_id = %project_model.id,
                 outline_id = %outline_model.id,
@@ -1059,12 +1032,7 @@ impl<'a> PlotExpansionService<'a> {
                     db,
                     &outline_model,
                     &project_model,
-                    resolved.target_chapter_count,
-                    &resolved.expansion_strategy,
-                    resolved.enable_scene_analysis,
-                    provider,
-                    model,
-                    resolved.batch_size,
+                    &resolved,
                     &mut generation_execution_audit,
                 )
                 .await
@@ -1176,7 +1144,7 @@ mod tests {
 
     use super::{
         attach_generation_execution_audit, build_characters_info,
-        build_outline_execution_audit_owner_contract, fallback_plan, infer_ending_type,
+        build_outline_execution_audit_owner_contract, build_previous_plan_summary, fallback_plan,
         normalize_plan_value, outline_expand_execution_intent_kind, parse_chapter_plans,
         truncate_text, value_to_string_list, DEFAULT_ESTIMATED_WORDS,
     };
@@ -1425,6 +1393,7 @@ mod tests {
     fn truncate_text_trims_and_respects_limit() {
         assert_eq!(truncate_text("  hello  ", 10), "hello");
         assert_eq!(truncate_text("abcdef", 4), "abcd");
+        assert_eq!(truncate_text(" 你好世界 ", 3), "你好世");
     }
 
     #[test]
@@ -1434,8 +1403,19 @@ mod tests {
     }
 
     #[test]
-    fn infer_ending_type_returns_fallback_label() {
-        assert_eq!(infer_ending_type("普通结尾", 3), "????-3");
+    fn previous_plan_summary_preserves_structured_chinese_context() {
+        let summary = build_previous_plan_summary(&json!({
+            "sub_index": 2,
+            "title": "迷雾来信",
+            "plot_summary": "主角发现被删除的城市档案",
+            "key_events": ["发现档案", "遭遇追踪"],
+            "ending_type": "悬念推进"
+        }));
+
+        assert_eq!(
+            summary,
+            "第2章《迷雾来信》：\n  - 情节摘要：主角发现被删除的城市档案\n  - 关键事件：发现档案、遭遇追踪\n  - 结尾类型：悬念推进"
+        );
     }
 
     #[test]
@@ -1456,8 +1436,23 @@ mod tests {
         assert_eq!(normalized["title"], "第一章");
         assert_eq!(normalized["plot_summary"], "摘要");
         assert_eq!(normalized["character_focus"][0], "主角");
+        assert_eq!(normalized["ending_type"], "章节收束-2");
         assert_eq!(normalized["estimated_words"], 0);
         assert!(normalized.get("scenes").is_some());
+    }
+
+    #[test]
+    fn normalize_plan_value_uses_shared_ending_type_for_present_narrative_goal() {
+        let plan = json!({
+            "title": "第一章",
+            "plot_summary": "摘要",
+            "narrative_goal": "推进主线冲突"
+        });
+
+        let normalized =
+            normalize_plan_value(plan.as_object().cloned().expect("object"), "outline-1", 1);
+
+        assert_eq!(normalized["ending_type"], "悬念推进");
     }
 
     #[test]

@@ -6,7 +6,6 @@ from fastapi.testclient import TestClient
 from tests.test_support.app_runtime import main as app_main
 
 
-pytestmark = pytest.mark.asyncio
 
 
 def test_should_register_health_probe_routes():

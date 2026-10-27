@@ -1,3 +1,5 @@
+import type { TrackedBackgroundTask } from '../store/backgroundTaskModel';
+
 const routeOwnedBackgroundTaskTypes = new Set<string>([
   'book_import_apply',
   'book_import_retry_failed_steps',
@@ -70,8 +72,9 @@ export const getBackgroundTaskDestination = (
       return `/project/${projectId}/careers`;
     case 'character_generate':
     case 'wizard_characters':
-    case 'organization_generate':
       return `/project/${projectId}/characters`;
+    case 'organization_generate':
+      return `/project/${projectId}/organizations`;
     case 'world_regenerate':
     case 'wizard_world_building':
       return `/project/${projectId}/world-setting`;
@@ -96,6 +99,14 @@ export const getBackgroundTaskDestination = (
       return `/project/${projectId}`;
   }
 };
+
+export const getTaskDestination = (
+  task: Pick<TrackedBackgroundTask, 'taskId' | 'taskType' | 'projectId'>,
+): string | null => getBackgroundTaskDestination(
+  task.taskType,
+  task.projectId,
+  task.taskId,
+);
 
 export const getBackgroundTaskCategory = (taskType: string): BackgroundTaskCategory => {
   if (taskType.startsWith('polish_')) return 'other';

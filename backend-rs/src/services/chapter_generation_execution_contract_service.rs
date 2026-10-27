@@ -3,8 +3,7 @@ pub(crate) mod request_runtime_state_owner;
 pub(crate) mod single_generation_contract_owner;
 
 pub(crate) use self::execution_config_owner::{
-    build_generation_execution_config_owner_contract, prepare_generation_execution_config,
-    prepare_generation_execution_config_with_provider_payload,
+    build_generation_execution_config_owner_contract,
     prepare_role_aware_generation_execution_config,
     prepare_role_aware_generation_execution_config_with_provider_payload,
     PreparedGenerationExecutionConfig, PreparedRoleModelPolicyContext,
@@ -67,11 +66,11 @@ mod tests {
         );
         assert_eq!(
             contract["rust_owner_functions"][0],
-            "prepare_generation_execution_config"
+            "prepare_role_aware_generation_execution_config"
         );
         assert_eq!(
             contract["behavior_contract"]["ai_config_owner"],
-            "SettingsService::build_ai_config"
+            "SettingsService::build_role_aware_ai_config"
         );
         assert_eq!(
             contract["behavior_contract"]["model_override_forwarded"],
@@ -115,7 +114,7 @@ mod tests {
         );
         assert_eq!(
             contract["service_runtime_closeout_status"]["execution_config_owner"],
-            "prepare_generation_execution_config_with_provider_payload"
+            "prepare_role_aware_generation_execution_config_with_provider_payload"
         );
         assert_eq!(
             contract["service_runtime_closeout_status"]["source_map_closeout_ready"],

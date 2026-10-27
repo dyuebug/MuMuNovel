@@ -224,13 +224,18 @@ fn extract_query_focus_lines(value: &str, limit: usize, max_length: usize) -> Ve
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct SingleChapterMemoryQueryContext<'a> {
+    characters_info: Option<&'a str>,
+    chapter_careers: Option<&'a str>,
+    character_arc_snapshot: Option<&'a str>,
+    foreshadow_reminders: Option<&'a str>,
+}
+
 fn compose_single_chapter_generation_memory_query(
     chapter_target: &SingleChapterGenerationTarget,
     compat_options: &SingleChapterGenerationCompatOptions,
-    characters_info: Option<&str>,
-    chapter_careers: Option<&str>,
-    character_arc_snapshot: Option<&str>,
-    foreshadow_reminders: Option<&str>,
+    context: SingleChapterMemoryQueryContext<'_>,
 ) -> String {
     let mut parts = vec![format!(
         "本章标题：第{}章《{}》",
@@ -252,28 +257,32 @@ fn compose_single_chapter_generation_memory_query(
         parts.push(format!("剧情阶段：{}", plot_stage));
     }
 
-    let character_hints = characters_info
+    let character_hints = context
+        .characters_info
         .map(|value| extract_query_focus_lines(value, 3, 80))
         .unwrap_or_default();
     if !character_hints.is_empty() {
         parts.push(format!("角色状态：{}", character_hints.join("；")));
     }
 
-    let career_hints = chapter_careers
+    let career_hints = context
+        .chapter_careers
         .map(|value| extract_query_focus_lines(value, 2, 80))
         .unwrap_or_default();
     if !career_hints.is_empty() {
         parts.push(format!("职业线索：{}", career_hints.join("；")));
     }
 
-    let arc_hints = character_arc_snapshot
+    let arc_hints = context
+        .character_arc_snapshot
         .map(|value| extract_query_focus_lines(value, 3, 80))
         .unwrap_or_default();
     if !arc_hints.is_empty() {
         parts.push(format!("角色弧光：{}", arc_hints.join("；")));
     }
 
-    let foreshadow_hints = foreshadow_reminders
+    let foreshadow_hints = context
+        .foreshadow_reminders
         .map(|value| extract_query_focus_lines(value, 3, 80))
         .unwrap_or_default();
     if !foreshadow_hints.is_empty() {
@@ -1082,19 +1091,10 @@ async fn build_single_chapter_relevant_memories_payload(
     user_id: &str,
     chapter_target: &SingleChapterGenerationTarget,
     compat_options: &SingleChapterGenerationCompatOptions,
-    characters_info: Option<&str>,
-    chapter_careers: Option<&str>,
-    character_arc_snapshot: Option<&str>,
-    foreshadow_reminders: Option<&str>,
+    context: SingleChapterMemoryQueryContext<'_>,
 ) -> Result<Option<String>, String> {
-    let query = compose_single_chapter_generation_memory_query(
-        chapter_target,
-        compat_options,
-        characters_info,
-        chapter_careers,
-        character_arc_snapshot,
-        foreshadow_reminders,
-    );
+    let query =
+        compose_single_chapter_generation_memory_query(chapter_target, compat_options, context);
     if query.trim().is_empty() {
         return Ok(None);
     }
@@ -1165,7 +1165,7 @@ async fn build_single_chapter_relevant_memories_payload(
     } else {
         None
     };
-    let merged = [memory_block.as_deref(), character_arc_snapshot]
+    let merged = [memory_block.as_deref(), context.character_arc_snapshot]
         .into_iter()
         .flatten()
         .map(str::trim)
@@ -1708,15 +1708,17 @@ pub(crate) async fn build_single_chapter_research_provider_payload(
         user_id,
         chapter_target,
         compat_options,
-        Some(payload.characters_info.as_str())
-            .filter(|value| !value.trim().is_empty() && *value != "[]"),
-        Some(payload.chapter_careers.as_str())
-            .filter(|value| !value.trim().is_empty() && *value != "[]"),
-        character_arc_snapshot
-            .as_deref()
-            .filter(|value| !value.trim().is_empty()),
-        Some(payload.foreshadow_reminders.as_str())
-            .filter(|value| !value.trim().is_empty() && *value != "[]"),
+        SingleChapterMemoryQueryContext {
+            characters_info: Some(payload.characters_info.as_str())
+                .filter(|value| !value.trim().is_empty() && *value != "[]"),
+            chapter_careers: Some(payload.chapter_careers.as_str())
+                .filter(|value| !value.trim().is_empty() && *value != "[]"),
+            character_arc_snapshot: character_arc_snapshot
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+            foreshadow_reminders: Some(payload.foreshadow_reminders.as_str())
+                .filter(|value| !value.trim().is_empty() && *value != "[]"),
+        },
     )
     .await?
     {
@@ -1833,7 +1835,7 @@ mod tests {
         build_memory_prompt_line, build_single_chapter_research_payload_owner_contract,
         compose_single_chapter_generation_memory_query, compose_single_chapter_grok_query,
         compose_single_chapter_research_query, normalize_research_text, ExaSearchResult,
-        RESEARCH_MEMORY_TYPE,
+        SingleChapterMemoryQueryContext, RESEARCH_MEMORY_TYPE,
     };
     use crate::models::{career, character, foreshadow, story_memory};
     use crate::services::chapter_single_generation_prepare_service::{
@@ -1913,10 +1915,12 @@ mod tests {
                 plot_stage: Some("development".to_string()),
                 ..SingleChapterGenerationCompatOptions::default()
             },
-            Some("- 沈夜 (角色, 主角)；当前状态: 怀疑账册失踪和内鬼有关"),
-            Some("账房 (main职业)；描述: 精于账目、税卡和帮会账册往来"),
-            Some("【角色弧光快照】\n- 沈夜：当前状态「怀疑账册失踪和内鬼有关」；近期轨迹=第1章账册失踪"),
-            Some("【🎯 本章必须回收的伏笔】\n- 丢失账册的暗记"),
+            SingleChapterMemoryQueryContext {
+                characters_info: Some("- 沈夜 (角色, 主角)；当前状态: 怀疑账册失踪和内鬼有关"),
+                chapter_careers: Some("账房 (main职业)；描述: 精于账目、税卡和帮会账册往来"),
+                character_arc_snapshot: Some("【角色弧光快照】\n- 沈夜：当前状态「怀疑账册失踪和内鬼有关」；近期轨迹=第1章账册失踪"),
+                foreshadow_reminders: Some("【🎯 本章必须回收的伏笔】\n- 丢失账册的暗记"),
+            },
         );
 
         assert!(query.contains("本章标题：第1章《夜渡》"));

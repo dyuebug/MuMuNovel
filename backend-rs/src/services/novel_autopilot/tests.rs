@@ -342,24 +342,27 @@ mod repository_tests {
     };
 
     use crate::models::{
-        career, character, novel_autopilot_run, novel_autopilot_step_run, organization,
-        organization_member, project, relationship,
+        career, character, novel_autopilot_human_decision, novel_autopilot_run,
+        novel_autopilot_step_run, organization, organization_member, project, relationship,
     };
 
     use super::super::{
         repository::{
-            CreateNovelAutopilotRun, CreateNovelAutopilotStepAttempt, NovelAutopilotCareerCommit,
+            ApplyNovelAutopilotHumanDecision, CreateNovelAutopilotRun,
+            CreateNovelAutopilotStepAttempt, NovelAutopilotCareerCommit,
             NovelAutopilotCareerItemCommit, NovelAutopilotCareerSnapshot,
             NovelAutopilotFoundationCommit, NovelAutopilotFoundationSnapshot,
-            NovelAutopilotOrganizationCommit, NovelAutopilotOrganizationMemberCommit,
-            NovelAutopilotOrganizationRelationshipCommit, NovelAutopilotOrganizationSnapshot,
-            NovelAutopilotRepository, NovelAutopilotRepositoryError,
+            NovelAutopilotHumanDecisionGuidance, NovelAutopilotOrganizationCommit,
+            NovelAutopilotOrganizationMemberCommit, NovelAutopilotOrganizationRelationshipCommit,
+            NovelAutopilotOrganizationSnapshot, NovelAutopilotRepository,
+            NovelAutopilotRepositoryError, NovelAutopilotStepExecutionFence,
             NovelAutopilotStepTerminalPatch, NovelAutopilotWorldCommit,
             NovelAutopilotWorldSnapshot, PrepareAndClaimNovelAutopilotStep,
         },
         types::{
-            NovelAutopilotPhase, NovelAutopilotPrivateSnapshot, NovelAutopilotRunConfig,
-            NovelAutopilotRunStatus, NovelAutopilotStepStatus, NovelAutopilotStepType,
+            NovelAutopilotHumanDecision, NovelAutopilotPhase, NovelAutopilotPrivateSnapshot,
+            NovelAutopilotRunConfig, NovelAutopilotRunStatus, NovelAutopilotStepStatus,
+            NovelAutopilotStepType,
         },
     };
 
@@ -395,6 +398,11 @@ mod repository_tests {
         )
         .await
         .expect("create novel autopilot step runs table");
+        db.execute(
+            builder.build(&schema.create_table_from_entity(novel_autopilot_human_decision::Entity)),
+        )
+        .await
+        .expect("create novel autopilot human decisions table");
         db.execute(Statement::from_string(
             builder,
             "CREATE UNIQUE INDEX uq_test_novel_autopilot_active_scope ON novel_autopilot_runs (active_scope_key)".to_string(),
@@ -479,6 +487,326 @@ mod repository_tests {
             total_chapters: 10,
             config: NovelAutopilotRunConfig::default(),
         }
+    }
+
+    async fn create_waiting_human_run(
+        db: &DatabaseConnection,
+        project_id: &str,
+        user_id: &str,
+    ) -> novel_autopilot_run::Model {
+        let created =
+            NovelAutopilotRepository::create_or_get_active(db, create_input(project_id, user_id))
+                .await
+                .expect("create human decision run");
+        let running = NovelAutopilotRepository::transition_owned(
+            db,
+            &created.run.id,
+            user_id,
+            created.run.version,
+            NovelAutopilotRunStatus::Running,
+        )
+        .await
+        .expect("start human decision run");
+        NovelAutopilotRepository::transition_owned(
+            db,
+            &running.id,
+            user_id,
+            running.version,
+            NovelAutopilotRunStatus::WaitingHuman,
+        )
+        .await
+        .expect("enter human decision gate")
+    }
+
+    #[tokio::test]
+    async fn human_decisions_persist_in_order_and_preserve_version_semantics() {
+        let db = setup_repository_db().await;
+        insert_project(&db, "project-human-decisions", "owner-1").await;
+        let waiting = create_waiting_human_run(&db, "project-human-decisions", "owner-1").await;
+
+        let retried = NovelAutopilotRepository::apply_human_decision_owned(
+            &db,
+            ApplyNovelAutopilotHumanDecision {
+                run_id: waiting.id.clone(),
+                user_id: "owner-1".to_string(),
+                expected_version: waiting.version,
+                decision: NovelAutopilotHumanDecision::Retry,
+                guidance: Some(NovelAutopilotHumanDecisionGuidance {
+                    content: "加强冲突递进".to_string(),
+                    digest: "sha256:human-decision-guidance".to_string(),
+                }),
+            },
+        )
+        .await
+        .expect("persist retry decision and guidance");
+        assert_eq!(retried.status, NovelAutopilotRunStatus::Queued.as_str());
+        assert_eq!(retried.version, waiting.version + 2);
+        assert_eq!(retried.epoch, waiting.epoch + 2);
+        assert_eq!(
+            NovelAutopilotPrivateSnapshot::decode(&retried.config_snapshot)
+                .expect("decode private snapshot after decision")
+                .guidance
+                .as_deref(),
+            Some("加强冲突递进")
+        );
+
+        let running = NovelAutopilotRepository::transition_owned(
+            &db,
+            &retried.id,
+            "owner-1",
+            retried.version,
+            NovelAutopilotRunStatus::Running,
+        )
+        .await
+        .expect("resume after retry decision");
+        let waiting_again = NovelAutopilotRepository::transition_owned(
+            &db,
+            &running.id,
+            "owner-1",
+            running.version,
+            NovelAutopilotRunStatus::WaitingHuman,
+        )
+        .await
+        .expect("enter a second human gate");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let accepted = NovelAutopilotRepository::apply_human_decision_owned(
+            &db,
+            ApplyNovelAutopilotHumanDecision {
+                run_id: waiting_again.id.clone(),
+                user_id: "owner-1".to_string(),
+                expected_version: waiting_again.version,
+                decision: NovelAutopilotHumanDecision::Accept,
+                guidance: None,
+            },
+        )
+        .await
+        .expect("persist accept decision");
+        assert_eq!(accepted.version, waiting_again.version + 1);
+        assert_eq!(accepted.epoch, waiting_again.epoch + 1);
+
+        let decisions =
+            NovelAutopilotRepository::list_human_decisions_owned(&db, &accepted.id, "owner-1")
+                .await
+                .expect("list persisted human decisions");
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].decision, "retry");
+        assert_eq!(decisions[0].run_version_before, waiting.version);
+        assert_eq!(decisions[0].run_version_after, waiting.version + 2);
+        assert_eq!(decisions[0].run_epoch_before, waiting.epoch);
+        assert_eq!(decisions[0].run_epoch_after, waiting.epoch + 2);
+        assert_eq!(decisions[0].actor_user_id, "owner-1");
+        assert!(decisions[0].guidance_digest.is_some());
+        assert_eq!(decisions[1].decision, "accept");
+        assert_eq!(decisions[1].run_version_before, waiting_again.version);
+        assert_eq!(decisions[1].run_version_after, waiting_again.version + 1);
+        assert!(decisions[1].guidance_digest.is_none());
+    }
+
+    #[tokio::test]
+    async fn step_history_uses_id_as_the_final_latest_step_tie_breaker() {
+        let db = setup_repository_db().await;
+        insert_project(&db, "project-step-order", "owner-1").await;
+        let created = NovelAutopilotRepository::create_or_get_active(
+            &db,
+            create_input("project-step-order", "owner-1"),
+        )
+        .await
+        .expect("create step-order run");
+        let timestamp = NaiveDate::from_ymd_opt(2026, 8, 9)
+            .expect("valid date")
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time");
+
+        for id in ["step-z", "step-a"] {
+            novel_autopilot_step_run::ActiveModel {
+                id: Set(id.to_string()),
+                run_id: Set(created.run.id.clone()),
+                step_key: Set("chapter:0001:analyze".to_string()),
+                step_type: Set(NovelAutopilotStepType::ChapterAnalyze.as_str().to_string()),
+                phase: Set(NovelAutopilotPhase::ChapterLoop.as_str().to_string()),
+                chapter_id: Set(Some("chapter-1".to_string())),
+                chapter_number: Set(Some(1)),
+                attempt: Set(1),
+                run_epoch: Set(created.run.epoch),
+                status: Set(NovelAutopilotStepStatus::Skipped.as_str().to_string()),
+                background_task_id: Set(None),
+                input_digest: Set(format!("digest-{id}")),
+                result_digest: Set(None),
+                quality_decision: Set(Some("manual_review".to_string())),
+                error_code: Set(Some("chapter_analysis_provider_failed".to_string())),
+                started_at: Set(Some(timestamp)),
+                completed_at: Set(Some(timestamp)),
+                created_at: Set(timestamp),
+                updated_at: Set(timestamp),
+            }
+            .insert(&db)
+            .await
+            .expect("insert tied step");
+        }
+
+        let steps = NovelAutopilotRepository::list_steps_owned(&db, &created.run.id, "owner-1")
+            .await
+            .expect("list tied steps");
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["step-a", "step-z"]
+        );
+        assert_eq!(steps.last().map(|step| step.id.as_str()), Some("step-z"));
+    }
+
+    #[tokio::test]
+    async fn stop_decision_is_audited_and_cancels_without_scheduling_state() {
+        let db = setup_repository_db().await;
+        insert_project(&db, "project-human-stop", "owner-1").await;
+        let waiting = create_waiting_human_run(&db, "project-human-stop", "owner-1").await;
+
+        let cancelled = NovelAutopilotRepository::apply_human_decision_owned(
+            &db,
+            ApplyNovelAutopilotHumanDecision {
+                run_id: waiting.id.clone(),
+                user_id: "owner-1".to_string(),
+                expected_version: waiting.version,
+                decision: NovelAutopilotHumanDecision::Stop,
+                guidance: None,
+            },
+        )
+        .await
+        .expect("persist stop decision");
+
+        assert_eq!(
+            cancelled.status,
+            NovelAutopilotRunStatus::Cancelled.as_str()
+        );
+        assert_eq!(cancelled.version, waiting.version + 1);
+        assert_eq!(cancelled.epoch, waiting.epoch + 1);
+        assert!(cancelled.active_background_task_id.is_none());
+        assert!(cancelled.active_scope_key.is_none());
+        assert!(cancelled.current_step.is_none());
+        let decisions =
+            NovelAutopilotRepository::list_human_decisions_owned(&db, &cancelled.id, "owner-1")
+                .await
+                .expect("list stop decision");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].decision, "stop");
+    }
+
+    #[tokio::test]
+    async fn rejected_human_decisions_do_not_persist_audit_rows() {
+        let db = setup_repository_db().await;
+        insert_project(&db, "project-human-rejected", "owner-1").await;
+        let waiting = create_waiting_human_run(&db, "project-human-rejected", "owner-1").await;
+
+        let base_input = ApplyNovelAutopilotHumanDecision {
+            run_id: waiting.id.clone(),
+            user_id: "owner-1".to_string(),
+            expected_version: waiting.version,
+            decision: NovelAutopilotHumanDecision::Repair,
+            guidance: None,
+        };
+        assert_eq!(
+            NovelAutopilotRepository::apply_human_decision_owned(
+                &db,
+                ApplyNovelAutopilotHumanDecision {
+                    expected_version: waiting.version + 1,
+                    ..base_input.clone()
+                },
+            )
+            .await
+            .unwrap_err(),
+            NovelAutopilotRepositoryError::StaleVersion
+        );
+        assert_eq!(
+            NovelAutopilotRepository::apply_human_decision_owned(
+                &db,
+                ApplyNovelAutopilotHumanDecision {
+                    user_id: "attacker-1".to_string(),
+                    ..base_input.clone()
+                },
+            )
+            .await
+            .unwrap_err(),
+            NovelAutopilotRepositoryError::NotFoundOrAccessDenied
+        );
+        assert_eq!(
+            novel_autopilot_human_decision::Entity::find()
+                .count(&db)
+                .await
+                .expect("count rejected decision audits"),
+            0
+        );
+
+        let queued = NovelAutopilotRepository::apply_human_decision_owned(&db, base_input)
+            .await
+            .expect("persist one valid repair decision");
+        assert_eq!(
+            NovelAutopilotRepository::apply_human_decision_owned(
+                &db,
+                ApplyNovelAutopilotHumanDecision {
+                    run_id: queued.id.clone(),
+                    user_id: "owner-1".to_string(),
+                    expected_version: queued.version,
+                    decision: NovelAutopilotHumanDecision::Retry,
+                    guidance: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            NovelAutopilotRepositoryError::InvalidTransition
+        );
+        assert_eq!(
+            novel_autopilot_human_decision::Entity::find()
+                .count(&db)
+                .await
+                .expect("count decision audits after invalid transition"),
+            1
+        );
+        assert_eq!(
+            NovelAutopilotRepository::list_human_decisions_owned(&db, &queued.id, "attacker-1",)
+                .await
+                .unwrap_err(),
+            NovelAutopilotRepositoryError::NotFoundOrAccessDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_insert_failure_rolls_back_run_and_guidance_changes() {
+        let db = setup_repository_db().await;
+        insert_project(&db, "project-human-rollback", "owner-1").await;
+        let waiting = create_waiting_human_run(&db, "project-human-rollback", "owner-1").await;
+        db.execute(Statement::from_string(
+            DbBackend::Sqlite,
+            "DROP TABLE novel_autopilot_human_decisions".to_string(),
+        ))
+        .await
+        .expect("remove audit table to force insert failure");
+
+        NovelAutopilotRepository::apply_human_decision_owned(
+            &db,
+            ApplyNovelAutopilotHumanDecision {
+                run_id: waiting.id.clone(),
+                user_id: "owner-1".to_string(),
+                expected_version: waiting.version,
+                decision: NovelAutopilotHumanDecision::Repair,
+                guidance: Some(NovelAutopilotHumanDecisionGuidance {
+                    content: "不得泄漏的指导".to_string(),
+                    digest: "sha256:rollback-guidance".to_string(),
+                }),
+            },
+        )
+        .await
+        .expect_err("missing audit table must fail the transaction");
+
+        let unchanged = NovelAutopilotRepository::find_owned(&db, &waiting.id, "owner-1")
+            .await
+            .expect("reload run after rolled back decision");
+        assert_eq!(unchanged.status, waiting.status);
+        assert_eq!(unchanged.version, waiting.version);
+        assert_eq!(unchanged.epoch, waiting.epoch);
+        assert_eq!(unchanged.guidance_digest, waiting.guidance_digest);
+        assert_eq!(unchanged.config_snapshot, waiting.config_snapshot);
     }
 
     #[tokio::test]
@@ -995,12 +1323,14 @@ mod repository_tests {
         assert_eq!(
             NovelAutopilotRepository::complete_step(
                 &db,
-                &step.id,
-                "owner-1",
-                paused.version,
-                0,
-                "planning:foundation",
-                Some("background-1"),
+                NovelAutopilotStepExecutionFence {
+                    step_id: &step.id,
+                    user_id: "owner-1",
+                    expected_run_version: paused.version,
+                    expected_run_epoch: 0,
+                    expected_step_key: "planning:foundation",
+                    expected_background_task_id: Some("background-1"),
+                },
                 NovelAutopilotStepStatus::Completed,
                 NovelAutopilotStepTerminalPatch::default(),
             )
@@ -1098,12 +1428,8 @@ mod repository_tests {
         assert_eq!(
             NovelAutopilotRepository::complete_step(
                 &db,
-                &claimed.step.id,
-                "owner-1",
-                claimed.run.version,
-                claimed.run.epoch,
-                "planning:foundation",
-                Some("background-other"),
+                claimed
+                    .execution_fence("owner-1", "planning:foundation", Some("background-other"),),
                 NovelAutopilotStepStatus::Completed,
                 NovelAutopilotStepTerminalPatch::default(),
             )
@@ -1115,12 +1441,7 @@ mod repository_tests {
         assert_eq!(
             NovelAutopilotRepository::complete_step(
                 &db,
-                &claimed.step.id,
-                "owner-1",
-                claimed.run.version,
-                claimed.run.epoch,
-                "planning:other",
-                Some("background-1"),
+                claimed.execution_fence("owner-1", "planning:other", Some("background-1")),
                 NovelAutopilotStepStatus::Completed,
                 NovelAutopilotStepTerminalPatch::default(),
             )
@@ -1155,12 +1476,7 @@ mod repository_tests {
 
         let completed = NovelAutopilotRepository::complete_step(
             &db,
-            &claimed.step.id,
-            "owner-1",
-            claimed.run.version,
-            claimed.run.epoch,
-            "planning:foundation",
-            Some("background-1"),
+            claimed.execution_fence("owner-1", "planning:foundation", Some("background-1")),
             NovelAutopilotStepStatus::Completed,
             NovelAutopilotStepTerminalPatch::default(),
         )
@@ -1443,12 +1759,7 @@ mod repository_tests {
 
         let committed = NovelAutopilotRepository::commit_world_building_step(
             &db,
-            &claimed.step.id,
-            "owner-1",
-            claimed.run.version,
-            claimed.run.epoch,
-            "planning:world_building",
-            Some("world-task"),
+            claimed.execution_fence("owner-1", "planning:world_building", Some("world-task")),
             &expected_world,
             generated_world_commit(),
         )
@@ -1506,12 +1817,11 @@ mod repository_tests {
         assert_eq!(
             NovelAutopilotRepository::commit_world_building_step(
                 &db,
-                &claimed.step.id,
-                "owner-1",
-                claimed.run.version,
-                claimed.run.epoch,
-                "planning:world_building",
-                Some("world-task-race"),
+                claimed.execution_fence(
+                    "owner-1",
+                    "planning:world_building",
+                    Some("world-task-race"),
+                ),
                 &expected_world,
                 generated_world_commit(),
             )
@@ -1573,12 +1883,14 @@ mod repository_tests {
         assert_eq!(
             NovelAutopilotRepository::commit_world_building_step(
                 &db,
-                &claimed.step.id,
-                "owner-1",
-                paused.version,
-                claimed.run.epoch,
-                "planning:world_building",
-                Some("world-task-paused"),
+                NovelAutopilotStepExecutionFence {
+                    step_id: &claimed.step.id,
+                    user_id: "owner-1",
+                    expected_run_version: paused.version,
+                    expected_run_epoch: claimed.run.epoch,
+                    expected_step_key: "planning:world_building",
+                    expected_background_task_id: Some("world-task-paused"),
+                },
                 &expected_world,
                 generated_world_commit(),
             )

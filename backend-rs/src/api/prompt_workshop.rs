@@ -12,7 +12,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
 };
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::config::AppConfig;
@@ -155,12 +155,7 @@ impl PromptWorkshopService {
 
     async fn get_items(
         db: &DatabaseConnection,
-        category: Option<&str>,
-        search: Option<&str>,
-        _tags: Option<&str>,
-        sort: &str,
-        page: u64,
-        limit: u64,
+        request: &ListQuery,
         user_identifier: Option<&str>,
     ) -> Result<Value, String> {
         use prompt_workshop_item::{Column as C, Entity};
@@ -168,11 +163,11 @@ impl PromptWorkshopService {
         let mut query = Entity::find().filter(C::Status.eq("active"));
         let mut count_query = Entity::find().filter(C::Status.eq("active"));
 
-        if let Some(category) = category {
+        if let Some(category) = request.category.as_deref() {
             query = query.filter(C::Category.eq(category));
             count_query = count_query.filter(C::Category.eq(category));
         }
-        if let Some(search) = search {
+        if let Some(search) = request.search.as_deref() {
             let search_filter = format!("%{}%", search);
             query = query.filter(
                 C::Name
@@ -186,7 +181,7 @@ impl PromptWorkshopService {
             );
         }
 
-        query = match sort {
+        query = match request.sort.as_str() {
             "popular" => query.order_by_desc(C::LikeCount),
             "downloads" => query.order_by_desc(C::DownloadCount),
             _ => query.order_by_desc(C::CreatedAt),
@@ -197,8 +192,8 @@ impl PromptWorkshopService {
             .await
             .map_err(|error| format!("{}", error))?;
         let items = query
-            .offset(page.saturating_sub(1) * limit)
-            .limit(limit)
+            .offset(request.page.saturating_sub(1) * request.limit)
+            .limit(request.limit)
             .all(db)
             .await
             .map_err(|error| format!("{}", error))?;
@@ -248,8 +243,8 @@ impl PromptWorkshopService {
             "success": true,
             "data": {
                 "total": total,
-                "page": page,
-                "limit": limit,
+                "page": request.page,
+                "limit": request.limit,
                 "items": items
                     .iter()
                     .map(|item| item_to_dict(item, liked_ids.contains(&item.id)))
@@ -447,43 +442,13 @@ impl PromptWorkshopService {
 
     async fn submit_prompt(
         db: &DatabaseConnection,
-        user_identifier: &str,
-        submitter_name: &str,
-        name: &str,
-        description: Option<&str>,
-        prompt_content: &str,
-        category: &str,
-        tags: Option<&str>,
-        author_display_name: Option<&str>,
-        is_anonymous: bool,
-        source_instance: &str,
+        request: &PreparedSubmitPromptRequest,
     ) -> Result<Value, String> {
         let now = Utc::now().naive_utc();
-        let inserted = prompt_submission::ActiveModel {
-            id: Set(Uuid::new_v4().to_string()),
-            submitter_id: Set(user_identifier.to_string()),
-            submitter_name: Set(Some(submitter_name.to_string())),
-            source_instance: Set(source_instance.to_string()),
-            name: Set(name.to_string()),
-            description: Set(description.map(str::to_string)),
-            prompt_content: Set(prompt_content.to_string()),
-            category: Set(category.to_string()),
-            tags: Set(tags.map(str::to_string)),
-            author_display_name: Set(Some(
-                author_display_name.unwrap_or(submitter_name).to_string(),
-            )),
-            is_anonymous: Set(is_anonymous),
-            status: Set("pending".to_string()),
-            reviewer_id: Set(None),
-            review_note: Set(None),
-            reviewed_at: Set(None),
-            workshop_item_id: Set(None),
-            created_at: Set(now),
-            updated_at: Set(Some(now)),
-        }
-        .insert(db)
-        .await
-        .map_err(|error| format!("{}", error))?;
+        let inserted = build_prompt_submission_active_model(request, now)
+            .insert(db)
+            .await
+            .map_err(|error| format!("{}", error))?;
 
         Ok(json!({
             "success": true,
@@ -1061,55 +1026,95 @@ fn default_workshop_category() -> String {
 
 #[derive(Debug, PartialEq)]
 struct PreparedSubmitPromptRequest {
+    source_instance: String,
     user_identifier: String,
     submitter_name: String,
+    name: String,
+    description: Option<String>,
+    prompt_content: String,
+    category: String,
     normalized_tags: Option<String>,
-    proxy_payload: Value,
+    author_display_name: Option<String>,
+    is_anonymous: bool,
+}
+
+impl PreparedSubmitPromptRequest {
+    fn proxy_payload(&self) -> Value {
+        let tags = self
+            .normalized_tags
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .unwrap_or(Value::Null);
+        json!({
+            "instance_id": self.source_instance,
+            "submitter_id": self.user_identifier,
+            "submitter_name": self.submitter_name,
+            "name": self.name,
+            "description": self.description,
+            "prompt_content": self.prompt_content,
+            "category": self.category,
+            "author_display_name": self.author_display_name,
+            "is_anonymous": self.is_anonymous,
+            "tags": tags,
+        })
+    }
+}
+
+fn build_prompt_submission_active_model(
+    request: &PreparedSubmitPromptRequest,
+    now: chrono::NaiveDateTime,
+) -> prompt_submission::ActiveModel {
+    prompt_submission::ActiveModel {
+        id: Set(Uuid::new_v4().to_string()),
+        submitter_id: Set(request.user_identifier.clone()),
+        submitter_name: Set(Some(request.submitter_name.clone())),
+        source_instance: Set(request.source_instance.clone()),
+        name: Set(request.name.clone()),
+        description: Set(request.description.clone()),
+        prompt_content: Set(request.prompt_content.clone()),
+        category: Set(request.category.clone()),
+        tags: Set(request.normalized_tags.clone()),
+        author_display_name: Set(Some(
+            request
+                .author_display_name
+                .as_deref()
+                .unwrap_or(&request.submitter_name)
+                .to_string(),
+        )),
+        is_anonymous: Set(request.is_anonymous),
+        status: Set("pending".to_string()),
+        reviewer_id: Set(None),
+        review_note: Set(None),
+        reviewed_at: Set(None),
+        workshop_item_id: Set(None),
+        created_at: Set(now),
+        updated_at: Set(Some(now)),
+    }
 }
 
 fn prepare_submit_prompt_request(
     instance_id: &str,
     user_id: &str,
-    name: &str,
-    description: Option<&str>,
-    prompt_content: &str,
-    category: &str,
-    tags: Option<&Value>,
-    author_display_name: Option<&str>,
-    is_anonymous: bool,
+    body: SubmitRequest,
 ) -> PreparedSubmitPromptRequest {
     let user_identifier = workshop_user_identifier(user_id);
-    let submitter_name = author_display_name
-        .map(str::to_string)
+    let submitter_name = body
+        .author_display_name
+        .clone()
         .unwrap_or_else(|| user_id.to_string());
-    let normalized_tags = normalize_tags_value(tags);
-
-    let mut payload = Map::new();
-    payload.insert("instance_id".to_string(), json!(instance_id));
-    payload.insert("submitter_id".to_string(), json!(user_identifier));
-    payload.insert("submitter_name".to_string(), json!(submitter_name));
-    payload.insert("name".to_string(), json!(name));
-    payload.insert("description".to_string(), json!(description));
-    payload.insert("prompt_content".to_string(), json!(prompt_content));
-    payload.insert("category".to_string(), json!(category));
-    payload.insert(
-        "author_display_name".to_string(),
-        json!(author_display_name),
-    );
-    payload.insert("is_anonymous".to_string(), json!(is_anonymous));
-    payload.insert(
-        "tags".to_string(),
-        normalized_tags
-            .as_deref()
-            .and_then(|value| serde_json::from_str::<Value>(value).ok())
-            .unwrap_or(Value::Null),
-    );
+    let normalized_tags = normalize_tags_value(body.tags.as_ref());
 
     PreparedSubmitPromptRequest {
+        source_instance: instance_id.to_string(),
         user_identifier,
         submitter_name,
+        name: body.name,
+        description: body.description,
+        prompt_content: body.prompt_content,
+        category: body.category,
         normalized_tags,
-        proxy_payload: Value::Object(payload),
+        author_display_name: body.author_display_name,
+        is_anonymous: body.is_anonymous,
     }
 }
 
@@ -1303,18 +1308,7 @@ async fn get_items(
             .map(Json);
     }
 
-    match PromptWorkshopService::get_items(
-        &db,
-        query.category.as_deref(),
-        query.search.as_deref(),
-        query.tags.as_deref(),
-        &query.sort,
-        query.page,
-        query.limit,
-        Some(&user_identifier),
-    )
-    .await
-    {
+    match PromptWorkshopService::get_items(&db, &query, Some(&user_identifier)).await {
         Ok(data) => Ok(Json(data)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1485,45 +1479,21 @@ async fn submit_prompt(
     Json(body): Json<SubmitRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let instance_id = workshop_instance_id();
-    let prepared = prepare_submit_prompt_request(
-        &instance_id,
-        &claims.sub,
-        &body.name,
-        body.description.as_deref(),
-        &body.prompt_content,
-        &body.category,
-        body.tags.as_ref(),
-        body.author_display_name.as_deref(),
-        body.is_anonymous,
-    );
+    let prepared = prepare_submit_prompt_request(&instance_id, &claims.sub, body);
 
     if !PromptWorkshopService::check_workshop_server(&cfg) {
         return proxy_workshop_request(
             Method::POST,
             "/submit",
             Vec::new(),
-            Some(prepared.proxy_payload),
+            Some(prepared.proxy_payload()),
             Some(&prepared.user_identifier),
         )
         .await
         .map(Json);
     }
 
-    match PromptWorkshopService::submit_prompt(
-        &db,
-        &prepared.user_identifier,
-        &prepared.submitter_name,
-        &body.name,
-        body.description.as_deref(),
-        &body.prompt_content,
-        &body.category,
-        prepared.normalized_tags.as_deref(),
-        body.author_display_name.as_deref(),
-        body.is_anonymous,
-        &instance_id,
-    )
-    .await
-    {
+    match PromptWorkshopService::submit_prompt(&db, &prepared).await {
         Ok(data) => Ok(Json(data)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1790,21 +1760,23 @@ pub fn routes() -> Router {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_prompt_workshop_route_owner_contract, build_workshop_download_payload,
-        default_workshop_category, normalize_tags_value, prepare_admin_create_item_request,
-        prepare_admin_review_submission_request, prepare_admin_update_item_request,
-        prepare_submit_prompt_request, required_workshop_text, workshop_instance_id,
-        workshop_user_identifier, PreparedPromptWorkshopAdminUpdateItemRequest,
-        PromptWorkshopAdminCreateItemRouteRequest, PromptWorkshopAdminReviewRouteRequest,
-        PromptWorkshopAdminUpdateItemRouteRequest, PROMPT_WORKSHOP_ADMIN_ITEMS_ROUTE,
-        PROMPT_WORKSHOP_ADMIN_ITEM_DETAIL_ROUTE, PROMPT_WORKSHOP_ADMIN_STATS_ROUTE,
-        PROMPT_WORKSHOP_ADMIN_SUBMISSIONS_ROUTE, PROMPT_WORKSHOP_ADMIN_SUBMISSION_REVIEW_ROUTE,
-        PROMPT_WORKSHOP_ITEMS_ROUTE, PROMPT_WORKSHOP_ITEM_DETAIL_ROUTE,
-        PROMPT_WORKSHOP_ITEM_DOWNLOAD_ROUTE, PROMPT_WORKSHOP_ITEM_IMPORT_ROUTE,
-        PROMPT_WORKSHOP_ITEM_LIKE_ROUTE, PROMPT_WORKSHOP_MY_SUBMISSIONS_ROUTE,
-        PROMPT_WORKSHOP_STATUS_ROUTE, PROMPT_WORKSHOP_SUBMISSION_DETAIL_ROUTE,
-        PROMPT_WORKSHOP_SUBMIT_ROUTE,
+        build_prompt_submission_active_model, build_prompt_workshop_route_owner_contract,
+        build_workshop_download_payload, default_workshop_category, normalize_tags_value,
+        prepare_admin_create_item_request, prepare_admin_review_submission_request,
+        prepare_admin_update_item_request, prepare_submit_prompt_request, required_workshop_text,
+        workshop_instance_id, workshop_user_identifier,
+        PreparedPromptWorkshopAdminUpdateItemRequest, PromptWorkshopAdminCreateItemRouteRequest,
+        PromptWorkshopAdminReviewRouteRequest, PromptWorkshopAdminUpdateItemRouteRequest,
+        SubmitRequest, PROMPT_WORKSHOP_ADMIN_ITEMS_ROUTE, PROMPT_WORKSHOP_ADMIN_ITEM_DETAIL_ROUTE,
+        PROMPT_WORKSHOP_ADMIN_STATS_ROUTE, PROMPT_WORKSHOP_ADMIN_SUBMISSIONS_ROUTE,
+        PROMPT_WORKSHOP_ADMIN_SUBMISSION_REVIEW_ROUTE, PROMPT_WORKSHOP_ITEMS_ROUTE,
+        PROMPT_WORKSHOP_ITEM_DETAIL_ROUTE, PROMPT_WORKSHOP_ITEM_DOWNLOAD_ROUTE,
+        PROMPT_WORKSHOP_ITEM_IMPORT_ROUTE, PROMPT_WORKSHOP_ITEM_LIKE_ROUTE,
+        PROMPT_WORKSHOP_MY_SUBMISSIONS_ROUTE, PROMPT_WORKSHOP_STATUS_ROUTE,
+        PROMPT_WORKSHOP_SUBMISSION_DETAIL_ROUTE, PROMPT_WORKSHOP_SUBMIT_ROUTE,
     };
+    use chrono::NaiveDate;
+    use sea_orm::Set;
     use serde_json::json;
     use std::{
         ffi::OsString,
@@ -2022,41 +1994,66 @@ mod tests {
     }
 
     #[test]
-    fn prepare_submit_prompt_request_keeps_proxy_payload_contract() {
+    fn prepare_submit_prompt_request_keeps_proxy_and_local_persistence_contract() {
         let _instance_id = ScopedInstanceIdEnv::set("test-instance");
 
         let request = prepare_submit_prompt_request(
             "instance-a",
             "user-1",
-            "提示词名",
-            Some("描述"),
-            "内容",
-            "general",
-            Some(&json!(["tag-1", " tag-2 "])),
-            Some("展示名"),
-            true,
+            SubmitRequest {
+                name: "提示词名".to_string(),
+                description: Some("描述".to_string()),
+                prompt_content: "内容".to_string(),
+                category: "general".to_string(),
+                tags: Some(json!(["tag-1", " tag-2 "])),
+                author_display_name: Some("展示名".to_string()),
+                is_anonymous: true,
+            },
         );
+        let proxy_payload = request.proxy_payload();
+        let now = NaiveDate::from_ymd_opt(2026, 8, 11)
+            .expect("valid date")
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time");
+        let active = build_prompt_submission_active_model(&request, now);
 
+        assert_eq!(request.source_instance, "instance-a");
         assert_eq!(request.user_identifier, "test-instance:user-1");
         assert_eq!(request.submitter_name, "展示名");
+        assert_eq!(request.name, "提示词名");
+        assert_eq!(request.description.as_deref(), Some("描述"));
+        assert_eq!(request.prompt_content, "内容");
+        assert_eq!(request.category, "general");
         assert_eq!(
             request.normalized_tags,
             Some("[\"tag-1\",\"tag-2\"]".to_string())
         );
-        assert_eq!(request.proxy_payload["instance_id"], "instance-a");
-        assert_eq!(
-            request.proxy_payload["submitter_id"],
-            "test-instance:user-1"
-        );
-        assert_eq!(request.proxy_payload["submitter_name"], "展示名");
-        assert_eq!(request.proxy_payload["name"], "提示词名");
-        assert_eq!(request.proxy_payload["description"], "描述");
-        assert_eq!(request.proxy_payload["prompt_content"], "内容");
-        assert_eq!(request.proxy_payload["category"], "general");
-        assert_eq!(request.proxy_payload["author_display_name"], "展示名");
-        assert_eq!(request.proxy_payload["is_anonymous"], true);
-        assert_eq!(request.proxy_payload["tags"][0], "tag-1");
-        assert_eq!(request.proxy_payload["tags"][1], "tag-2");
+        assert_eq!(request.author_display_name.as_deref(), Some("展示名"));
+        assert!(request.is_anonymous);
+        assert_eq!(proxy_payload["instance_id"], "instance-a");
+        assert_eq!(proxy_payload["submitter_id"], "test-instance:user-1");
+        assert_eq!(proxy_payload["submitter_name"], "展示名");
+        assert_eq!(proxy_payload["name"], "提示词名");
+        assert_eq!(proxy_payload["description"], "描述");
+        assert_eq!(proxy_payload["prompt_content"], "内容");
+        assert_eq!(proxy_payload["category"], "general");
+        assert_eq!(proxy_payload["author_display_name"], "展示名");
+        assert_eq!(proxy_payload["is_anonymous"], true);
+        assert_eq!(proxy_payload["tags"][0], "tag-1");
+        assert_eq!(proxy_payload["tags"][1], "tag-2");
+        assert_eq!(active.submitter_id, Set("test-instance:user-1".to_string()));
+        assert_eq!(active.submitter_name, Set(Some("展示名".to_string())));
+        assert_eq!(active.source_instance, Set("instance-a".to_string()));
+        assert_eq!(active.name, Set("提示词名".to_string()));
+        assert_eq!(active.description, Set(Some("描述".to_string())));
+        assert_eq!(active.prompt_content, Set("内容".to_string()));
+        assert_eq!(active.category, Set("general".to_string()));
+        assert_eq!(active.tags, Set(Some("[\"tag-1\",\"tag-2\"]".to_string())));
+        assert_eq!(active.author_display_name, Set(Some("展示名".to_string())));
+        assert_eq!(active.is_anonymous, Set(true));
+        assert_eq!(active.status, Set("pending".to_string()));
+        assert_eq!(active.created_at, Set(now));
+        assert_eq!(active.updated_at, Set(Some(now)));
     }
 
     #[test]

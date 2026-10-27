@@ -77,6 +77,21 @@ pub(crate) struct ChapterCandidateWordBudgetRepairDependencies<
     pub(crate) should_prefer_word_budget_repair_candidate_fn: ShouldPrefer,
 }
 
+pub(crate) type ChapterCandidateWordBudgetRepairDefaultDependencies<CollectOutput, BuildRecord> =
+    ChapterCandidateWordBudgetRepairDependencies<
+        fn(Value) -> bool,
+        fn(ChapterCandidateWordBudgetRepairSuffixInput) -> Option<String>,
+        fn(Option<Value>) -> bool,
+        fn(f64, Option<Value>) -> f64,
+        fn(i64, i64, bool) -> i64,
+        CollectOutput,
+        fn(i64, bool) -> Option<i64>,
+        BuildRecord,
+        fn(Value, Value) -> bool,
+        fn(Vec<Value>) -> Option<Value>,
+        fn(Value, Value) -> bool,
+    >;
+
 pub(crate) fn build_default_word_budget_repair_dependencies<
     CollectOutput,
     CollectFuture,
@@ -84,19 +99,7 @@ pub(crate) fn build_default_word_budget_repair_dependencies<
 >(
     collect_generation_candidate_output_fn: CollectOutput,
     build_generation_candidate_record_fn: BuildRecord,
-) -> ChapterCandidateWordBudgetRepairDependencies<
-    impl FnMut(Value) -> bool,
-    impl FnMut(ChapterCandidateWordBudgetRepairSuffixInput) -> Option<String>,
-    impl FnMut(Option<Value>) -> bool,
-    impl FnMut(f64, Option<Value>) -> f64,
-    impl FnMut(i64, i64, bool) -> i64,
-    CollectOutput,
-    impl FnMut(i64, bool) -> Option<i64>,
-    BuildRecord,
-    impl FnMut(Value, Value) -> bool,
-    impl FnMut(Vec<Value>) -> Option<Value>,
-    impl FnMut(Value, Value) -> bool,
->
+) -> ChapterCandidateWordBudgetRepairDefaultDependencies<CollectOutput, BuildRecord>
 where
     CollectOutput: FnMut(ChapterCandidateWordBudgetRepairOutputCollectInput) -> CollectFuture,
     CollectFuture: Future<Output = Result<ChapterCandidateOutput, String>>,
@@ -1011,36 +1014,23 @@ mod tests {
         should_apply: bool,
         build_suffix: SuffixFn,
         collect_output: CollectFn,
-    ) -> ChapterCandidateWordBudgetRepairDependencies<
-        impl FnMut(Value) -> bool,
-        SuffixFn,
-        impl FnMut(Option<Value>) -> bool,
-        impl FnMut(f64, Option<Value>) -> f64,
-        impl FnMut(i64, i64, bool) -> i64,
-        impl FnMut(
-            ChapterCandidateWordBudgetRepairOutputCollectInput,
-        ) -> std::future::Ready<Result<ChapterCandidateOutput, String>>,
-        impl FnMut(i64, bool) -> Option<i64>,
-        impl FnMut(ChapterCandidateWordBudgetRepairRecordBuildInput) -> Result<Value, String>,
-        impl FnMut(Value, Value) -> bool,
-        impl FnMut(Vec<Value>) -> Option<Value>,
-        impl FnMut(Value, Value) -> bool,
-    >
+    ) -> TestWordBudgetRepairDependencies<'static, SuffixFn>
     where
         SuffixFn: FnMut(ChapterCandidateWordBudgetRepairSuffixInput) -> Option<String>,
-        CollectFn: FnMut(ChapterCandidateWordBudgetRepairOutputCollectInput) -> CollectResult,
+        CollectFn:
+            FnMut(ChapterCandidateWordBudgetRepairOutputCollectInput) -> CollectResult + 'static,
         CollectResult: Into<Result<ChapterCandidateOutput, String>>,
     {
         let mut collect_output = collect_output;
         ChapterCandidateWordBudgetRepairDependencies {
-            should_apply_word_budget_repair_fn: move |_candidate| should_apply,
+            should_apply_word_budget_repair_fn: Box::new(move |_candidate| should_apply),
             build_word_budget_repair_suffix_fn: build_suffix,
             should_relax_word_budget_repair_limits_fn: |_plan| false,
             resolve_word_budget_repair_temperature_fn: |_base, _metrics| 0.55,
             resolve_word_budget_repair_max_tokens_fn: |_target, _current, _relax| 1600,
-            collect_generation_candidate_output_fn: move |input| {
+            collect_generation_candidate_output_fn: Box::new(move |input| {
                 std::future::ready(collect_output(input).into())
-            },
+            }),
             resolve_word_budget_repair_char_limit_fn: |_target, _relax| Some(1800),
             build_generation_candidate_record_fn:
                 |input: ChapterCandidateWordBudgetRepairRecordBuildInput| {
@@ -1066,4 +1056,26 @@ mod tests {
             should_prefer_word_budget_repair_candidate_fn: |_reranked, _repair| true,
         }
     }
+
+    type TestWordBudgetRepairCollectOutput<'a> = Box<
+        dyn FnMut(
+                ChapterCandidateWordBudgetRepairOutputCollectInput,
+            ) -> std::future::Ready<Result<ChapterCandidateOutput, String>>
+            + 'a,
+    >;
+    type TestWordBudgetRepairShouldApply<'a> = Box<dyn FnMut(Value) -> bool + 'a>;
+    type TestWordBudgetRepairDependencies<'a, SuffixFn> =
+        ChapterCandidateWordBudgetRepairDependencies<
+            TestWordBudgetRepairShouldApply<'a>,
+            SuffixFn,
+            fn(Option<Value>) -> bool,
+            fn(f64, Option<Value>) -> f64,
+            fn(i64, i64, bool) -> i64,
+            TestWordBudgetRepairCollectOutput<'a>,
+            fn(i64, bool) -> Option<i64>,
+            fn(ChapterCandidateWordBudgetRepairRecordBuildInput) -> Result<Value, String>,
+            fn(Value, Value) -> bool,
+            fn(Vec<Value>) -> Option<Value>,
+            fn(Value, Value) -> bool,
+        >;
 }

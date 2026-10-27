@@ -38,6 +38,10 @@ _MODEL_EXPORTS: Dict[str, Tuple[str, str]] = {
         "migrator_app.models.novel_autopilot_step_run",
         "NovelAutopilotStepRun",
     ),
+    "NovelAutopilotHumanDecision": (
+        "migrator_app.models.novel_autopilot_human_decision",
+        "NovelAutopilotHumanDecision",
+    ),
     "Settings": ("migrator_app.models.settings", "Settings"),
     "StoryMemory": ("migrator_app.models.memory_analysis", "StoryMemory"),
     "PlotAnalysis": ("migrator_app.models.memory_analysis", "PlotAnalysis"),
@@ -76,4 +80,3 @@ def load_all_models() -> Tuple[str, ...]:
             getattr(import_module(__name__), name)
 
     return model_names
-

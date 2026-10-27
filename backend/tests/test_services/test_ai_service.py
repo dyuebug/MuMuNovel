@@ -4,7 +4,6 @@ import pytest
 
 from tests.test_support.ai_gateway import ai_service
 
-pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture(autouse=True)

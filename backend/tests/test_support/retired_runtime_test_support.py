@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, NoDecode
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from logging.handlers import RotatingFileHandler
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +41,12 @@ DATABASE_URL = os.getenv("DATABASE_URL") or _build_default_database_url()
 
 class Settings(BaseSettings):
     """Application settings used by test support."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        case_sensitive=False,
+        extra="ignore",
+    )
 
     app_name: str = "MuMuNovel"
     app_version: str = "1.3.9"
@@ -117,11 +123,6 @@ class Settings(BaseSettings):
     WORKSHOP_CLOUD_URL: str = "https://mumuverse.space:1566"
     WORKSHOP_API_TIMEOUT: int = 30
     WORKSHOP_PROXY_SHARED_SECRET: Optional[str] = None
-
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
-        extra = "ignore"
 
     @field_validator("cors_origins", mode="before")
     @classmethod

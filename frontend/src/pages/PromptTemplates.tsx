@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Card,
   Tabs,
@@ -17,8 +17,6 @@ import {
   Empty,
   theme,
 } from 'antd';
-import { useCallback } from 'react';
-import { useRef } from 'react';
 import {
   EditOutlined,
   ReloadOutlined,
@@ -28,63 +26,34 @@ import {
   FileSearchOutlined,
   InfoCircleOutlined
 } from '@ant-design/icons';
-import axios from 'axios';
 import { designDisplayFont } from '../theme/themeConfig';
 import { cardStyles, cardHoverHandlers, gridConfig } from '../components/CardStyles';
 import { useThemeMode } from '../theme/useThemeMode';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
+import { createKeyedLatestRequestFence } from '../utils/keyedLatestRequestFence';
+import { createKeyedMutationCoordinator } from '../utils/keyedMutationCoordinator';
+import { createPendingOperationTracker } from '../utils/pendingOperationTracker';
+import { getApiErrorMessage } from '../utils/httpError';
+import { getAxiosErrorStatus, silentRequestConfig } from '../services/core/httpClient';
+import {
+  promptTemplateApi,
+  type PromptTemplate,
+  type PromptTemplateCategoryGroup,
+  type PromptTemplateImportPayload,
+  type PromptTemplateSyncStatusItem,
+  type PromptTemplateUpsert,
+} from '../services/modules/promptTemplates';
 
 const { TextArea } = Input;
 const { Title, Text, Paragraph } = Typography;
 
-interface PromptTemplate {
-  id: string;
-  user_id: string;
-  template_key: string;
-  template_name: string;
-  template_content: string;
-  description: string;
-  category: string;
-  parameters: string;
-  is_active: boolean;
-  is_system_default: boolean;
-  created_at: string;
-  updated_at: string;
-}
-
-interface CategoryGroup {
-  category: string;
-  count: number;
-  templates: PromptTemplate[];
-}
-
-interface PromptTemplateSyncStatusItem {
-  template_key: string;
-  template_name: string;
-  category?: string;
-  has_custom_template: boolean;
-  is_active: boolean;
-  sync_status: 'system_default' | 'up_to_date' | 'legacy_default' | 'customized' | 'system_template_missing';
-  is_diff_from_system: boolean;
-  is_legacy_default: boolean;
-  can_auto_sync: boolean;
-  can_sync_to_default: boolean;
-  user_content_hash?: string;
-  system_content_hash?: string;
-  updated_at?: string;
-}
-
-interface PromptTemplateSyncStatusResponse {
-  total: number;
-  managed_only: boolean;
-  items: PromptTemplateSyncStatusItem[];
-}
+const PROMPT_TEMPLATE_IMPORT_MUTATION_KEY = Symbol('prompt-template-import');
 
 export default function PromptTemplates() {
   const [modal, contextHolder] = Modal.useModal();
   const { token } = theme.useToken();
   const { resolvedMode } = useThemeMode();
-  const [categories, setCategories] = useState<CategoryGroup[]>([]);
+  const [categories, setCategories] = useState<PromptTemplateCategoryGroup[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('0');
   const [editingTemplate, setEditingTemplate] = useState<PromptTemplate | null>(null);
   const [editorVisible, setEditorVisible] = useState(false);
@@ -94,7 +63,23 @@ export default function PromptTemplates() {
   const mountedRef = useRef(true);
   const syncStatusRequestIdRef = useRef(0);
   const templatesRequestIdRef = useRef(0);
-  const mutationRequestIdRef = useRef(0);
+  const templatesLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const mutationRequestFence = useMemo(
+    () => createKeyedLatestRequestFence<string | symbol>(),
+    [],
+  );
+  const mutationCoordinator = useMemo(
+    () => createKeyedMutationCoordinator<string>(),
+    [],
+  );
+  const loadingTracker = useMemo(
+    () => createPendingOperationTracker((pending) => {
+      if (mountedRef.current) {
+        setLoading(pending);
+      }
+    }),
+    [],
+  );
 
   const isMobile = window.innerWidth <= 768;
   const isDark = resolvedMode === 'dark';
@@ -109,9 +94,6 @@ export default function PromptTemplates() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      syncStatusRequestIdRef.current += 1;
-      templatesRequestIdRef.current += 1;
-      mutationRequestIdRef.current += 1;
     };
   }, []);
 
@@ -120,14 +102,12 @@ export default function PromptTemplates() {
     syncStatusRequestIdRef.current += 1;
     const requestId = syncStatusRequestIdRef.current;
     try {
-      const response = await axios.get<PromptTemplateSyncStatusResponse>('/api/prompt-templates/sync-status', {
-        params: { managed_only: true }
-      });
+      const response = await promptTemplateApi.getSyncStatus(silentRequestConfig());
       if (!mountedRef.current || syncStatusRequestIdRef.current !== requestId) {
         return;
       }
       const nextMap: Record<string, PromptTemplateSyncStatusItem> = {};
-      response.data.items.forEach((item) => {
+      response.items.forEach((item) => {
         nextMap[item.template_key] = item;
       });
       setSyncStatusMap(nextMap);
@@ -136,8 +116,7 @@ export default function PromptTemplates() {
       if (!mountedRef.current || syncStatusRequestIdRef.current !== requestId) {
         return;
       }
-      const err = error as { response?: { status?: number } };
-      if (err.response?.status === 404) {
+      if (getAxiosErrorStatus(error) === 404) {
         setSyncStatusEnabled(false);
         setSyncStatusMap({});
       } else {
@@ -148,29 +127,48 @@ export default function PromptTemplates() {
     }
   }, []);
 
-  const loadTemplates = useCallback(async () => {
-    templatesRequestIdRef.current += 1;
-    const requestId = templatesRequestIdRef.current;
-    try {
-      setLoading(true);
-      const response = await axios.get<CategoryGroup[]>('/api/prompt-templates/categories');
-      if (!mountedRef.current || templatesRequestIdRef.current !== requestId) {
-        return;
-      }
-      setCategories(response.data);
-      await loadSyncStatus();
-    } catch (error: unknown) {
-      if (!mountedRef.current || templatesRequestIdRef.current !== requestId) {
-        return;
-      }
-      const err = error as { response?: { data?: { detail?: string } } };
-      message.error(err.response?.data?.detail || '加载失败');
-    } finally {
-      if (mountedRef.current && templatesRequestIdRef.current === requestId) {
-        setLoading(false);
-      }
+  const loadTemplates = useCallback(() => {
+    const activeLoad = templatesLoadPromiseRef.current;
+    if (activeLoad) {
+      return activeLoad;
     }
-  }, [loadSyncStatus]);
+
+    const refreshPromise = (async () => {
+      templatesRequestIdRef.current += 1;
+      const requestId = templatesRequestIdRef.current;
+      const finishLoading = loadingTracker.begin();
+      try {
+        const nextCategories = await promptTemplateApi.getCategories(silentRequestConfig());
+        if (!mountedRef.current || templatesRequestIdRef.current !== requestId) {
+          return;
+        }
+        setCategories(nextCategories);
+        await loadSyncStatus();
+      } catch (error: unknown) {
+        if (!mountedRef.current || templatesRequestIdRef.current !== requestId) {
+          return;
+        }
+        message.error(getApiErrorMessage(error, '加载失败'));
+      } finally {
+        finishLoading();
+      }
+    })();
+
+    templatesLoadPromiseRef.current = refreshPromise;
+    void refreshPromise.then(
+      () => {
+        if (templatesLoadPromiseRef.current === refreshPromise) {
+          templatesLoadPromiseRef.current = null;
+        }
+      },
+      () => {
+        if (templatesLoadPromiseRef.current === refreshPromise) {
+          templatesLoadPromiseRef.current = null;
+        }
+      },
+    );
+    return refreshPromise;
+  }, [loadSyncStatus, loadingTracker]);
 
   useEffect(() => {
     loadTemplates();
@@ -234,35 +232,43 @@ export default function PromptTemplates() {
   const handleSave = async () => {
     if (!editingTemplate) return;
 
-    mutationRequestIdRef.current += 1;
-    const requestId = mutationRequestIdRef.current;
+    const ticket = mutationRequestFence.begin(
+      editingTemplate.template_key,
+      () => mountedRef.current,
+    );
+    const finishLoading = loadingTracker.begin();
     try {
-      setLoading(true);
-      await axios.post('/api/prompt-templates', {
-        template_key: editingTemplate.template_key,
-        template_name: editingTemplate.template_name,
-        template_content: editingTemplate.template_content,
-        description: editingTemplate.description,
-        category: editingTemplate.category,
-        parameters: editingTemplate.parameters,
-        is_active: editingTemplate.is_active
+      const saved = await mutationCoordinator.run(editingTemplate.template_key, async () => {
+        if (!ticket.isCurrent()) {
+          return false;
+        }
+        const payload: PromptTemplateUpsert = {
+          template_key: editingTemplate.template_key,
+          template_name: editingTemplate.template_name,
+          template_content: editingTemplate.template_content,
+          description: editingTemplate.description,
+          category: editingTemplate.category,
+          parameters: editingTemplate.parameters,
+          is_active: editingTemplate.is_active,
+        };
+        await promptTemplateApi.upsert(payload, silentRequestConfig());
+        return true;
       });
-      if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+      if (!saved) {
         return;
       }
-      message.success('保存成功');
-      setEditorVisible(false);
+      if (ticket.isCurrent()) {
+        message.success('保存成功');
+        setEditorVisible(false);
+      }
       await loadTemplates();
     } catch (error: unknown) {
-      if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+      if (!ticket.isCurrent()) {
         return;
       }
-      const err = error as { response?: { data?: { detail?: string } } };
-      message.error(err.response?.data?.detail || '保存失败');
+      message.error(getApiErrorMessage(error, '保存失败'));
     } finally {
-      if (mountedRef.current && mutationRequestIdRef.current === requestId) {
-        setLoading(false);
-      }
+      finishLoading();
     }
   };
 
@@ -282,46 +288,50 @@ export default function PromptTemplates() {
       cancelText: '取消',
       centered: true,
       onOk: async () => {
-        mutationRequestIdRef.current += 1;
-        const requestId = mutationRequestIdRef.current;
+        const ticket = mutationRequestFence.begin(templateKey, () => mountedRef.current);
+        const finishLoading = loadingTracker.begin();
         try {
-          setLoading(true);
-          try {
-            const response = await axios.post(`/api/prompt-templates/${templateKey}/sync-to-default`);
-            if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
-              return;
+          const response = await mutationCoordinator.run(templateKey, async () => {
+            if (!ticket.isCurrent()) {
+              return null;
             }
-            const latestStatus = response?.data?.status as PromptTemplateSyncStatusItem | undefined;
+            try {
+              return await promptTemplateApi.syncToDefault(
+                templateKey,
+                silentRequestConfig(),
+              );
+            } catch (syncError: unknown) {
+              if (getAxiosErrorStatus(syncError) !== 404) {
+                throw syncError;
+              }
+              if (!ticket.isCurrent()) {
+                return null;
+              }
+              await promptTemplateApi.reset(templateKey, silentRequestConfig());
+              if (ticket.isCurrent()) {
+                message.success('已重置为系统默认模板');
+              }
+              return null;
+            }
+          });
+          if (response && ticket.isCurrent()) {
+            const latestStatus = response.status as PromptTemplateSyncStatusItem | undefined;
             if (latestStatus) {
               setSyncStatusMap((prev) => ({
                 ...prev,
                 [templateKey]: latestStatus
               }));
             }
-            message.success(response?.data?.message || 'Synced to system default');
-          } catch (syncError: unknown) {
-            const syncErr = syncError as { response?: { status?: number } };
-            if (syncErr.response?.status === 404) {
-              await axios.post(`/api/prompt-templates/${templateKey}/reset`);
-              if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
-                return;
-              }
-              message.success('已重置为系统默认模板');
-            } else {
-              throw syncError;
-            }
+            message.success(response.message || 'Synced to system default');
           }
           await loadTemplates();
         } catch (error: unknown) {
-          if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+          if (!ticket.isCurrent()) {
             return;
           }
-          const err = error as { response?: { data?: { detail?: string } } };
-          message.error(err.response?.data?.detail || '同步失败');
+          message.error(getApiErrorMessage(error, '同步失败'));
         } finally {
-          if (mountedRef.current && mutationRequestIdRef.current === requestId) {
-            setLoading(false);
-          }
+          finishLoading();
         }
       }
     });
@@ -329,39 +339,48 @@ export default function PromptTemplates() {
 
   // 切换启用状态
   const handleToggleActive = async (template: PromptTemplate, checked: boolean) => {
-    mutationRequestIdRef.current += 1;
-    const requestId = mutationRequestIdRef.current;
+    const ticket = mutationRequestFence.begin(
+      template.template_key,
+      () => mountedRef.current,
+    );
     try {
-      await axios.put(`/api/prompt-templates/${template.template_key}`, {
-        is_active: checked
+      const updated = await mutationCoordinator.run(template.template_key, async () => {
+        if (!ticket.isCurrent()) {
+          return false;
+        }
+        await promptTemplateApi.update(
+          template.template_key,
+          { is_active: checked },
+          silentRequestConfig(),
+        );
+        return true;
       });
-      if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+      if (!updated) {
         return;
       }
       await loadTemplates();
     } catch (error: unknown) {
-      if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+      if (!ticket.isCurrent()) {
         return;
       }
-      const err = error as { response?: { data?: { detail?: string } } };
-      message.error(err.response?.data?.detail || '操作失败');
+      message.error(getApiErrorMessage(error, '操作失败'));
     }
   };
 
   // 导出所有模板
   const handleExport = async () => {
     try {
-      const response = await axios.post('/api/prompt-templates/export');
-      const stats = response.data.statistics;
-      
-      const blob = new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' });
+      const response = await promptTemplateApi.export(silentRequestConfig());
+      const stats = response.statistics;
+
+      const blob = new Blob([JSON.stringify(response, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `prompt-templates-${new Date().toISOString().split('T')[0]}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      
+
       if (stats) {
         message.success(
           `成功导出 ${stats.total} 个提示词配置（${stats.customized} 个自定义，${stats.system_default} 个系统默认）`,
@@ -371,73 +390,82 @@ export default function PromptTemplates() {
         message.success('导出成功');
       }
     } catch (error: unknown) {
-      const err = error as { response?: { data?: { detail?: string } } };
-      message.error(err.response?.data?.detail || '导出失败');
+      message.error(getApiErrorMessage(error, '导出失败'));
     }
   };
 
   // 导入模板
   const handleImport = async (file: File) => {
-    mutationRequestIdRef.current += 1;
-    const requestId = mutationRequestIdRef.current;
+    const ticket = mutationRequestFence.begin(
+      PROMPT_TEMPLATE_IMPORT_MUTATION_KEY,
+      () => mountedRef.current,
+    );
     try {
       const text = await file.text();
-      const data = JSON.parse(text);
-      const response = await axios.post('/api/prompt-templates/import', data);
-      if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+      const data = JSON.parse(text) as PromptTemplateImportPayload;
+      if (!data || !Array.isArray(data.templates)) {
+        throw new Error('导入文件缺少 templates 数组');
+      }
+      const response = await mutationCoordinator.runExclusive(async () => {
+        if (!ticket.isCurrent()) {
+          return null;
+        }
+        return promptTemplateApi.import(data, silentRequestConfig());
+      });
+      if (!response) {
         return false;
       }
-      
-      const result = response.data;
-      const stats = result.statistics;
-      
-      // 构建详细的成功消息
-      let successMsg = `导入成功！\n`;
-      if (stats) {
-        successMsg += `• 保持系统默认：${stats.kept_system_default} 个\n`;
-        successMsg += `• 创建/更新自定义：${stats.created_or_updated} 个`;
-        
-        if (stats.converted_to_custom > 0) {
-          successMsg += `\n• 检测到修改（已转为自定义）：${stats.converted_to_custom} 个`;
+      if (ticket.isCurrent()) {
+        const result = response;
+        const stats = result.statistics;
+
+        // 构建详细的成功消息
+        let successMsg = `导入成功！\n`;
+        if (stats) {
+          successMsg += `• 保持系统默认：${stats.kept_system_default} 个\n`;
+          successMsg += `• 创建/更新自定义：${stats.created_or_updated} 个`;
+
+          if (stats.converted_to_custom > 0) {
+            successMsg += `\n• 检测到修改（已转为自定义）：${stats.converted_to_custom} 个`;
+          }
+        }
+
+        // 如果有被转换的模板，显示详细信息
+        if (result.converted_templates && result.converted_templates.length > 0) {
+          modal.info({
+            title: '导入完成',
+            width: 600,
+            centered: true,
+            content: (
+              <div>
+                <p style={{ marginBottom: 16 }}>{successMsg}</p>
+                {result.converted_templates.length > 0 && (
+                  <div>
+                    <p style={{ fontWeight: 'bold', marginBottom: 8 }}>以下模板内容与系统默认不一致，已转为自定义：</p>
+                    <ul style={{ marginLeft: 20 }}>
+                      {result.converted_templates.map((t: { template_key: string; template_name: string }) => (
+                        <li key={t.template_key}>
+                          {t.template_name} ({t.template_key})
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ),
+            okText: '确定'
+          });
+        } else {
+          message.success(successMsg, 5);
         }
       }
-      
-      // 如果有被转换的模板，显示详细信息
-      if (result.converted_templates && result.converted_templates.length > 0) {
-        modal.info({
-          title: '导入完成',
-          width: 600,
-          centered: true,
-          content: (
-            <div>
-              <p style={{ marginBottom: 16 }}>{successMsg}</p>
-              {result.converted_templates.length > 0 && (
-                <div>
-                  <p style={{ fontWeight: 'bold', marginBottom: 8 }}>以下模板内容与系统默认不一致，已转为自定义：</p>
-                  <ul style={{ marginLeft: 20 }}>
-                    {result.converted_templates.map((t: { template_key: string; template_name: string }) => (
-                      <li key={t.template_key}>
-                        {t.template_name} ({t.template_key})
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          ),
-          okText: '确定'
-        });
-      } else {
-        message.success(successMsg, 5);
-      }
-      
+
       await loadTemplates();
     } catch (error: unknown) {
-      if (!mountedRef.current || mutationRequestIdRef.current !== requestId) {
+      if (!ticket.isCurrent()) {
         return false;
       }
-      const err = error as { response?: { data?: { detail?: string } } };
-      message.error(err.response?.data?.detail || '导入失败');
+      message.error(getApiErrorMessage(error, '导入失败'));
     }
     return false; // 阻止默认上传行为
   };
@@ -768,6 +796,7 @@ export default function PromptTemplates() {
                               </Title>
                               {!isSystemManaged && (
                                 <Switch
+                                  aria-label={`${template.template_name}启用状态`}
                                   checked={template.is_active}
                                   onChange={(checked) => handleToggleActive(template, checked)}
                                   size={isMobile ? 'small' : 'default'}

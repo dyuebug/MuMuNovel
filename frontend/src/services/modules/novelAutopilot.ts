@@ -9,7 +9,7 @@ import type {
   NovelAutopilotRunResponse,
   NovelAutopilotStepListResponse,
   NovelAutopilotVersionedRequest,
-} from '../../features/novel-autopilot/types';
+} from '../../types/novelAutopilot';
 
 const segment = (value: string) => encodeURIComponent(value);
 const runBase = (projectId: string) => `/projects/${segment(projectId)}/novel-autopilot-runs`;

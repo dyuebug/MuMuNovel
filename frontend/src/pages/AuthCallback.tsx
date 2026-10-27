@@ -1,7 +1,7 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Card, Col, Row, Typography, message, theme } from 'antd';
-import { authApi } from '../services/modularApi';
+import { authApi } from '../services/modules/auth';
 import { clearAuthStatusCache } from '../utils/authStatus';
 import { consumeLoginRedirect } from '../utils/loginRedirect';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';

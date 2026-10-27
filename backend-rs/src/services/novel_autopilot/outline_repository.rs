@@ -16,7 +16,7 @@ use super::{
     repository::{
         ClaimedNovelAutopilotStep, NovelAutopilotRepository, NovelAutopilotRepositoryError,
     },
-    types::{NovelAutopilotRunStatus, NovelAutopilotStepStatus},
+    types::{NovelAutopilotRunStatus, NovelAutopilotStepStatus, NovelAutopilotStepType},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,27 +154,17 @@ impl NovelAutopilotRepository {
     ) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
         validate_outline_commit(&outline_commit)?;
 
-        let step = novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?;
-        let run = find_owned_run(db, &step.run_id, user_id).await?;
-        if run.version != expected_run_version {
-            return Err(NovelAutopilotRepositoryError::StaleVersion);
-        }
-        if run.epoch != expected_run_epoch || step.run_epoch != expected_run_epoch {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-        if run.status != NovelAutopilotRunStatus::Running.as_str()
-            || step.status != NovelAutopilotStepStatus::Running.as_str()
-            || run.current_step.as_deref() != Some(expected_step_key)
-            || step.step_key != expected_step_key
-            || run.active_background_task_id.as_deref() != expected_background_task_id
-            || step.background_task_id.as_deref() != expected_background_task_id
-        {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
+        let (run, _step) = NovelAutopilotRepository::load_running_step_for_commit(
+            db,
+            step_id,
+            user_id,
+            expected_run_version,
+            expected_run_epoch,
+            expected_step_key,
+            expected_background_task_id,
+            NovelAutopilotStepType::Outline,
+        )
+        .await?;
 
         let chapter_count = i32::try_from(outline_commit.outlines.len()).map_err(|_| {
             NovelAutopilotRepositoryError::InvalidConfig {
@@ -362,7 +352,7 @@ impl NovelAutopilotRepository {
         txn.commit().await.map_err(database_error)?;
 
         Ok(ClaimedNovelAutopilotStep {
-            run: find_owned_run(db, &run.id, user_id).await?,
+            run: NovelAutopilotRepository::find_owned(db, &run.id, user_id).await?,
             step: novel_autopilot_step_run::Entity::find_by_id(step_id)
                 .one(db)
                 .await
@@ -516,19 +506,6 @@ const fn invalid_config(field: &'static str) -> NovelAutopilotRepositoryError {
         field,
         code: "invalid",
     }
-}
-
-async fn find_owned_run(
-    db: &DatabaseConnection,
-    run_id: &str,
-    user_id: &str,
-) -> Result<novel_autopilot_run::Model, NovelAutopilotRepositoryError> {
-    novel_autopilot_run::Entity::find_by_id(run_id)
-        .filter(novel_autopilot_run::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .map_err(database_error)?
-        .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)
 }
 
 fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {

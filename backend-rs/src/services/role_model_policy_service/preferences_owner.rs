@@ -1,4 +1,6 @@
-use serde_json::{Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::Value;
 
 use super::canonical_owner::{normalize_role_model_policy, RoleModelPolicyError};
 use super::schema_owner::RoleModelPolicyV1;
@@ -29,6 +31,7 @@ pub fn read_role_model_policy(
     normalize_role_model_policy(&policy)
 }
 
+#[cfg(test)]
 pub fn set_role_model_policy(
     preferences: Option<&str>,
     policy: &RoleModelPolicyV1,
@@ -42,6 +45,7 @@ pub fn set_role_model_policy(
         .map_err(|error| RoleModelPolicyError::Serialization(error.to_string()))
 }
 
+#[cfg(test)]
 fn parse_preferences_object(
     preferences: Option<&str>,
 ) -> Result<Map<String, Value>, RoleModelPolicyError> {

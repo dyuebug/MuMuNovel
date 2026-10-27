@@ -1,11 +1,11 @@
-import { api, getAxiosErrorStatus, silentRequestConfig, type RequestConfigWithToastControl } from '../core/httpClient';
-import { SSEClient, type SSEClientOptions } from '../../utils/sseClient';
 import {
-  buildMissingBackgroundTaskStatus,
-  removeBackgroundTaskFromStore,
-  syncBackgroundTaskListToStore,
-  syncBackgroundTaskToStore,
-} from './backgroundTaskStoreSync';
+  api,
+  buildApiUrl,
+  getAxiosErrorStatus,
+  silentRequestConfig,
+  type RequestConfigWithToastControl,
+} from '../core/httpClient';
+import { SSEClient, type SSEClientOptions } from '../../utils/sseClient';
 import type {
   BackgroundTaskListResponse,
   BackgroundTaskStatus,
@@ -20,6 +20,25 @@ export type {
 
 let backgroundTasksEndpointSupported = true;
 
+export const isBackgroundTasksEndpointSupported = () => backgroundTasksEndpointSupported;
+
+const buildMissingBackgroundTaskStatus = (taskId: string): BackgroundTaskStatus => {
+  const now = new Date().toISOString();
+  return {
+    task_id: taskId,
+    task_type: 'unknown',
+    project_id: '',
+    status: 'cancelled',
+    progress: 100,
+    message: '任务不存在',
+    result: null,
+    error: 'task_missing',
+    created_at: now,
+    updated_at: now,
+    completed_at: now,
+  };
+};
+
 export type BackgroundTaskStreamOptions = Pick<
   SSEClientOptions,
   'onChunk' | 'onReasoningChunk'
@@ -30,9 +49,8 @@ export const backgroundTaskApi = {
     taskId: string,
     options: BackgroundTaskStreamOptions,
   ): (() => void) => {
-    const baseUrl = String(api.defaults.baseURL || '/api').replace(/\/+$/, '');
     const client = new SSEClient(
-      `${baseUrl}/background-tasks/${encodeURIComponent(taskId)}/stream`,
+      buildApiUrl(`/background-tasks/${encodeURIComponent(taskId)}/stream`),
       options,
     );
 
@@ -52,19 +70,17 @@ export const backgroundTaskApi = {
     workflow_scope?: string;
     checkpoint?: Record<string, unknown>;
   }) => {
-    const created = await api.post<unknown, BackgroundTaskStatus>('/background-tasks', data);
-    return syncBackgroundTaskToStore(created);
+    return api.post<unknown, BackgroundTaskStatus>('/background-tasks', data);
   },
 
   createConfirmedAutopilotWorkflowTransition: async (
     projectId: string,
     data: ConfirmedAutopilotWorkflowTransitionRequest,
   ) => {
-    const created = await api.post<unknown, BackgroundTaskStatus>(
+    return api.post<unknown, BackgroundTaskStatus>(
       `/projects/${projectId}/autopilot/actions`,
       data,
     );
-    return syncBackgroundTaskToStore(created);
   },
 
   getTaskStatus: async (taskId: string) => {
@@ -73,10 +89,9 @@ export const backgroundTaskApi = {
         `/background-tasks/${taskId}`,
         { ...silentRequestConfig(), suppressAuthRedirect: true } as RequestConfigWithToastControl,
       );
-      return syncBackgroundTaskToStore(status);
+      return status;
     } catch (error: unknown) {
       if (getAxiosErrorStatus(error) === 404) {
-        removeBackgroundTaskFromStore(taskId);
         return buildMissingBackgroundTaskStatus(taskId);
       }
       throw error;
@@ -107,7 +122,7 @@ export const backgroundTaskApi = {
       throw error;
     }
 
-    return syncBackgroundTaskListToStore(data);
+    return data;
   },
 
   updateWorkflowState: async (
@@ -121,17 +136,14 @@ export const backgroundTaskApi = {
       progress?: number;
     },
   ) => {
-    const status = await api.patch<unknown, BackgroundTaskStatus>(`/background-tasks/${taskId}/workflow-state`, payload);
-    return syncBackgroundTaskToStore(status);
+    return api.patch<unknown, BackgroundTaskStatus>(`/background-tasks/${taskId}/workflow-state`, payload);
   },
 
   cancelTask: async (taskId: string) => {
     try {
-      const cancelled = await api.post<unknown, BackgroundTaskStatus>(`/background-tasks/${taskId}/cancel`);
-      return syncBackgroundTaskToStore(cancelled);
+      return await api.post<unknown, BackgroundTaskStatus>(`/background-tasks/${taskId}/cancel`);
     } catch (error: unknown) {
       if (getAxiosErrorStatus(error) === 404) {
-        removeBackgroundTaskFromStore(taskId);
         return buildMissingBackgroundTaskStatus(taskId);
       }
       throw error;

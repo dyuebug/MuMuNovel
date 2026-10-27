@@ -17,7 +17,7 @@ use crate::{
         },
         chapter_generation_runtime_service::runtime_execution_owner::load_generation_context,
         chapter_generation_runtime_service::{
-            ChapterCandidateRuntimeError, GeneratedChapterResult,
+            ChapterCandidateRuntimeError, ChapterGenerationRuntimeRequest, GeneratedChapterResult,
         },
         chapter_single_generation_result_lifecycle_service::single_generation_candidate_draft_attempt_view,
         cooperative_cancellation_service::CooperativeCancellationToken,
@@ -214,17 +214,31 @@ impl fmt::Display for ChapterRepairGenerationError {
 
 impl std::error::Error for ChapterRepairGenerationError {}
 
+pub(crate) struct AutopilotChapterRepairGenerationRequest<'a> {
+    pub(crate) user_id: &'a str,
+    pub(crate) chapter_id: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) run_epoch: i64,
+    pub(crate) execution_config: PreparedGenerationExecutionConfig,
+    pub(crate) additional_guidance: Option<&'a str>,
+    pub(crate) gateway_config: ChapterCandidateRouteGatewayConfig,
+    pub(crate) cancellation_token: Option<&'a CooperativeCancellationToken>,
+}
+
 pub(crate) async fn generate_chapter_repair_candidate_for_autopilot(
     db: &DatabaseConnection,
-    user_id: &str,
-    chapter_id: &str,
-    run_id: &str,
-    run_epoch: i64,
-    execution_config: PreparedGenerationExecutionConfig,
-    additional_guidance: Option<&str>,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-    cancellation_token: Option<&CooperativeCancellationToken>,
+    request: AutopilotChapterRepairGenerationRequest<'_>,
 ) -> Result<ChapterRepairCandidate, ChapterRepairGenerationError> {
+    let AutopilotChapterRepairGenerationRequest {
+        user_id,
+        chapter_id,
+        run_id,
+        run_epoch,
+        execution_config,
+        additional_guidance,
+        gateway_config,
+        cancellation_token,
+    } = request;
     ensure_not_cancelled(cancellation_token)?;
     if user_id.trim().is_empty() {
         return Err(ChapterRepairGenerationError::InvalidInput("user_id"));
@@ -296,14 +310,16 @@ pub(crate) async fn generate_chapter_repair_candidate_for_autopilot(
     let provider_hint = NovelAutopilotProviderFailureHint::from_ai_config(&ai_config);
     let generated = context
         .generate_candidate_only_with_contract_and_guidance_typed(
-            ai_config,
-            target_word_count,
-            provider_payload,
-            &overrides,
-            additional_guidance,
-            gateway_config,
+            ChapterGenerationRuntimeRequest {
+                ai_config,
+                target_word_count,
+                provider_payload,
+                overrides: &overrides,
+                additional_guidance,
+                gateway_config,
+                role_policy_context,
+            },
             repair_contract,
-            role_policy_context,
         )
         .await
         .map_err(|error| match error {

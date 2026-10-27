@@ -7,6 +7,23 @@ use uuid::Uuid;
 
 use crate::models::mcp_plugin;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CreateMcpPluginInput {
+    pub(super) plugin_name: String,
+    pub(super) display_name: String,
+    pub(super) description: Option<String>,
+    pub(super) plugin_type: String,
+    pub(super) server_url: Option<String>,
+    pub(super) command: Option<String>,
+    pub(super) args: Option<String>,
+    pub(super) env: Option<String>,
+    pub(super) headers: Option<String>,
+    pub(super) config: Option<String>,
+    pub(super) category: Option<String>,
+    pub(super) sort_order: Option<i32>,
+    pub(super) enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct McpPluginUpdateRequest {
     pub display_name: Option<String>,
@@ -177,7 +194,7 @@ impl McpPluginService {
         }
         query = query.order_by_asc(C::SortOrder).order_by_asc(C::CreatedAt);
         let plugins = query.all(db).await.map_err(|e| format!("{}", e))?;
-        Ok(plugins.iter().map(|p| plugin_to_dict(p)).collect())
+        Ok(plugins.iter().map(plugin_to_dict).collect())
     }
 
     pub async fn get(
@@ -191,61 +208,49 @@ impl McpPluginService {
             .one(db)
             .await
             .map_err(|e| format!("{}", e))?;
-        Ok(plugin.as_ref().map(|p| plugin_to_dict(p)))
+        Ok(plugin.as_ref().map(plugin_to_dict))
     }
 
     pub async fn create(
         db: &DatabaseConnection,
         user_id: &str,
-        plugin_name: &str,
-        display_name: &str,
-        description: Option<&str>,
-        plugin_type: &str,
-        server_url: Option<&str>,
-        command: Option<&str>,
-        args: Option<&str>,
-        env: Option<&str>,
-        headers: Option<&str>,
-        config: Option<&str>,
-        category: Option<&str>,
-        sort_order: Option<i32>,
-        enabled: bool,
+        input: CreateMcpPluginInput,
     ) -> Result<Value, String> {
         use mcp_plugin::Column as C;
 
         // Check duplicate
         let existing = mcp_plugin::Entity::find()
             .filter(C::UserId.eq(user_id))
-            .filter(C::PluginName.eq(plugin_name))
+            .filter(C::PluginName.eq(&input.plugin_name))
             .one(db)
             .await
             .map_err(|e| format!("{}", e))?;
         if existing.is_some() {
-            return Err(format!("插件名已存在: {}", plugin_name));
+            return Err(format!("插件名已存在: {}", input.plugin_name));
         }
 
         let now = Utc::now().naive_utc();
-        let status = if enabled { "pending" } else { "inactive" };
+        let status = if input.enabled { "pending" } else { "inactive" };
         let model = mcp_plugin::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
             user_id: Set(user_id.to_string()),
-            plugin_name: Set(plugin_name.to_string()),
-            display_name: Set(display_name.to_string()),
-            description: Set(description.map(|s| s.to_string())),
-            plugin_type: Set(plugin_type.to_string()),
-            server_url: Set(server_url.map(|s| s.to_string())),
-            command: Set(command.map(|s| s.to_string())),
-            args: Set(args.map(|s| s.to_string())),
-            env: Set(env.map(|s| s.to_string())),
-            headers: Set(headers.map(|s| s.to_string())),
-            config: Set(config.map(|s| s.to_string())),
+            plugin_name: Set(input.plugin_name),
+            display_name: Set(input.display_name),
+            description: Set(input.description),
+            plugin_type: Set(input.plugin_type),
+            server_url: Set(input.server_url),
+            command: Set(input.command),
+            args: Set(input.args),
+            env: Set(input.env),
+            headers: Set(input.headers),
+            config: Set(input.config),
             tools: Set(None),
-            enabled: Set(enabled),
+            enabled: Set(input.enabled),
             status: Set(status.to_string()),
             last_error: Set(None),
             last_test_at: Set(None),
-            category: Set(category.unwrap_or("general").to_string()),
-            sort_order: Set(sort_order.unwrap_or(0)),
+            category: Set(input.category.unwrap_or_else(|| "general".to_string())),
+            sort_order: Set(input.sort_order.unwrap_or(0)),
             created_at: Set(now),
             updated_at: Set(Some(now)),
         };
@@ -888,7 +893,7 @@ impl McpPluginService {
             } else {
                 "error".to_string()
             });
-            a.last_error = Set(ai_test_result.as_ref().err().map(|e| e.clone()));
+            a.last_error = Set(ai_test_result.as_ref().err().cloned());
             a.last_test_at = Set(Some(Utc::now().naive_utc()));
             a.updated_at = Set(Some(Utc::now().naive_utc()));
             // Cache tools
@@ -1154,7 +1159,8 @@ mod tests {
     use super::{
         build_mcp_plugin_update_request, build_test_plugin_pending_response_like_python,
         ensure_python_route_registered, mcp_plugin, optional_json_string_update,
-        optional_string_update, supports_python_route_registration,
+        optional_string_update, supports_python_route_registration, CreateMcpPluginInput,
+        McpPluginService,
     };
     use crate::mcp::McpClientManager;
     use chrono::Utc;
@@ -1346,6 +1352,69 @@ mod tests {
         .insert(db)
         .await
         .expect("insert plugin")
+    }
+
+    fn create_plugin_input() -> CreateMcpPluginInput {
+        CreateMcpPluginInput {
+            plugin_name: "exa".to_string(),
+            display_name: "Exa Search".to_string(),
+            description: Some("Search the web".to_string()),
+            plugin_type: "http".to_string(),
+            server_url: Some("https://example.com/mcp".to_string()),
+            command: None,
+            args: Some("[\"--stdio\"]".to_string()),
+            env: Some("{\"NODE_ENV\":\"production\"}".to_string()),
+            headers: Some("{\"Authorization\":\"Bearer token\"}".to_string()),
+            config: Some("{\"timeout\":30}".to_string()),
+            category: None,
+            sort_order: None,
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_persists_normalized_input_and_service_defaults() {
+        let db = setup_mcp_plugin_db().await;
+
+        let created = McpPluginService::create(&db, "user-1", create_plugin_input())
+            .await
+            .expect("create MCP plugin");
+
+        assert_eq!(created["plugin_name"], json!("exa"));
+        assert_eq!(created["display_name"], json!("Exa Search"));
+        assert_eq!(created["description"], json!("Search the web"));
+        assert_eq!(created["plugin_type"], json!("http"));
+        assert_eq!(created["server_url"], json!("https://example.com/mcp"));
+        assert_eq!(created["args"], json!(["--stdio"]));
+        assert_eq!(created["env"], json!({"NODE_ENV": "production"}));
+        assert_eq!(created["headers"], json!({"Authorization": "Bearer token"}));
+        assert_eq!(created["config"], json!({"timeout": 30}));
+        assert_eq!(created["category"], json!("general"));
+        assert_eq!(created["sort_order"], json!(0));
+        assert_eq!(created["status"], json!("pending"));
+        assert_eq!(created["enabled"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn create_rejects_duplicate_user_plugin_name_without_extra_row() {
+        let db = setup_mcp_plugin_db().await;
+        let input = create_plugin_input();
+        McpPluginService::create(&db, "user-1", input.clone())
+            .await
+            .expect("create initial MCP plugin");
+
+        let error = McpPluginService::create(&db, "user-1", input)
+            .await
+            .expect_err("duplicate plugin name must fail");
+
+        assert_eq!(error, "插件名已存在: exa");
+        assert_eq!(
+            McpPluginService::list(&db, "user-1", false, None)
+                .await
+                .expect("list MCP plugins")
+                .len(),
+            1
+        );
     }
 
     #[test]

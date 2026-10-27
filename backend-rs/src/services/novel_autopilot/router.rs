@@ -3,7 +3,7 @@ use super::types::{
     NovelAutopilotRunStatus, NovelAutopilotStepType,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NovelAutopilotBusinessFacts {
     pub foundation_ready: bool,
     pub world_ready: bool,
@@ -30,38 +30,6 @@ pub(crate) struct NovelAutopilotBusinessFacts {
     pub book_review_completed: bool,
     pub book_polish_completed: bool,
     pub export_completed: bool,
-}
-
-impl Default for NovelAutopilotBusinessFacts {
-    fn default() -> Self {
-        Self {
-            foundation_ready: false,
-            world_ready: false,
-            careers_ready: false,
-            characters_ready: false,
-            organizations_ready: false,
-            outline_ready: false,
-            outline_mode: String::new(),
-            current_chapter_count: 0,
-            next_unexpanded_outline_id: None,
-            next_unexpanded_outline_order: None,
-            remaining_unexpanded_outline_count: 0,
-            next_incomplete_chapter_id: None,
-            next_incomplete_chapter_number: None,
-            target_chapter_count: 0,
-            completed_chapter_count: 0,
-            chapters_completed_in_run: 0,
-            pending_analysis_chapter_id: None,
-            pending_analysis_chapter_number: None,
-            pending_repair_chapter_id: None,
-            pending_repair_chapter_number: None,
-            pending_polish_chapter_id: None,
-            pending_polish_chapter_number: None,
-            book_review_completed: false,
-            book_polish_completed: false,
-            export_completed: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

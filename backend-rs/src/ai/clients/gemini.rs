@@ -7,118 +7,13 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::ai::types::{
     retry_after_seconds_from_headers, AIRequestError, AIResponse, AIStreamChunk, ChatMessage,
-    ToolCall, ToolCallFunction, ToolChoice, ToolDef,
+    CompletionRequestRef, OwnedCompletionRequest, ToolCall, ToolCallFunction, ToolChoice, ToolDef,
 };
 
 pub struct GeminiClient {
     client: Client,
     api_key: String,
     base_url: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use axum::{http::StatusCode, routing::post, Json, Router};
-    use serde_json::json;
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn keeps_reasoning_empty_when_provider_has_no_explicit_reasoning_channel() {
-        let response = GeminiClient::parse_response(&json!({
-            "candidates": [{
-                "content": {
-                    "parts": [{"text": "最终正文"}]
-                },
-                "finishReason": "STOP"
-            }]
-        }))
-        .expect("parse response");
-
-        assert_eq!(response.content, "最终正文");
-        assert_eq!(response.reasoning_content, None);
-    }
-
-    use super::GeminiClient;
-    use crate::ai::types::{ChatMessage, ToolDef, ToolFunction};
-
-    #[test]
-    fn converts_tools_to_gemini_and_strips_schema_fields() {
-        let tools = vec![ToolDef {
-            tool_type: "function".to_string(),
-            function: ToolFunction {
-                name: "get_weather".to_string(),
-                description: "Get weather".to_string(),
-                parameters: json!({
-                    "properties": {
-                        "city": { "type": "string" }
-                    },
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "additionalProperties": false
-                }),
-            },
-        }];
-
-        let converted = GeminiClient::convert_tools_to_gemini(&tools);
-        assert_eq!(
-            converted,
-            json!([{
-                "functionDeclarations": [{
-                    "name": "get_weather",
-                    "description": "Get weather",
-                    "parameters": {
-                        "properties": {
-                            "city": { "type": "string" }
-                        },
-                        "type": "object"
-                    }
-                }]
-            }])
-        );
-    }
-
-    #[tokio::test]
-    async fn gemini_chat_completion_detailed_keeps_http_status_code() {
-        let app = Router::new().route(
-            "/models/gemini-2.5-flash:generateContent",
-            post(|| async {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": {"message": "bad gateway"}})),
-                )
-            }),
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test listener");
-        let address = listener.local_addr().expect("listener address");
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve test app");
-        });
-
-        let client = GeminiClient::new("gk-test", &format!("http://{address}"));
-        let error = client
-            .chat_completion_detailed(
-                &[ChatMessage {
-                    role: "user".to_string(),
-                    content: "hello".to_string(),
-                }],
-                "gemini-2.5-flash",
-                0.1,
-                64,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect_err("gateway error should return structured failure");
-
-        handle.abort();
-
-        assert_eq!(error.status_code, Some(502));
-        assert_eq!(error.transport_diagnostics, None);
-        assert!(error.message.contains("Gemini HTTP 502"));
-    }
 }
 
 impl GeminiClient {
@@ -223,28 +118,24 @@ impl GeminiClient {
             .collect()
     }
 
-    fn build_request_body(
-        messages: &[ChatMessage],
-        temperature: f64,
-        max_tokens: u32,
-        system_prompt: Option<&str>,
-        tools: Option<&[ToolDef]>,
-    ) -> Value {
+    fn build_request_body(request: CompletionRequestRef<'_>) -> Value {
         let mut body = serde_json::json!({
-            "contents": Self::build_contents(messages),
+            "contents": Self::build_contents(request.messages),
             "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
+                "temperature": request.temperature,
+                "maxOutputTokens": request.max_tokens,
             }
         });
 
-        if let Some(system_prompt) = Self::resolve_system_instruction(messages, system_prompt) {
+        if let Some(system_prompt) =
+            Self::resolve_system_instruction(request.messages, request.system_prompt)
+        {
             body["systemInstruction"] = serde_json::json!({
                 "parts": [{ "text": system_prompt }]
             });
         }
 
-        if let Some(tools) = tools {
+        if let Some(tools) = request.tools {
             body["tools"] = Self::convert_tools_to_gemini(tools);
         }
 
@@ -322,6 +213,7 @@ impl GeminiClient {
         })
     }
 
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub async fn chat_completion(
         &self,
         messages: &[ChatMessage],
@@ -330,21 +222,30 @@ impl GeminiClient {
         max_tokens: u32,
         system_prompt: Option<&str>,
         tools: Option<&[ToolDef]>,
-        _tool_choice: Option<&ToolChoice>,
+        tool_choice: Option<&ToolChoice>,
     ) -> Result<AIResponse, String> {
-        self.chat_completion_detailed(
+        self.chat_completion_request(CompletionRequestRef {
             messages,
             model,
             temperature,
             max_tokens,
             system_prompt,
             tools,
-            None,
-        )
+            tool_choice,
+        })
         .await
-        .map_err(|error| error.message)
     }
 
+    pub(crate) async fn chat_completion_request(
+        &self,
+        request: CompletionRequestRef<'_>,
+    ) -> Result<AIResponse, String> {
+        self.chat_completion_request_detailed(request)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub async fn chat_completion_detailed(
         &self,
         messages: &[ChatMessage],
@@ -353,15 +254,30 @@ impl GeminiClient {
         max_tokens: u32,
         system_prompt: Option<&str>,
         tools: Option<&[ToolDef]>,
-        _tool_choice: Option<&ToolChoice>,
+        tool_choice: Option<&ToolChoice>,
     ) -> Result<AIResponse, AIRequestError> {
-        let normalized_model = Self::normalize_model(model);
+        self.chat_completion_request_detailed(CompletionRequestRef {
+            messages,
+            model,
+            temperature,
+            max_tokens,
+            system_prompt,
+            tools,
+            tool_choice,
+        })
+        .await
+    }
+
+    pub(crate) async fn chat_completion_request_detailed(
+        &self,
+        request: CompletionRequestRef<'_>,
+    ) -> Result<AIResponse, AIRequestError> {
+        let normalized_model = Self::normalize_model(request.model);
         let url = format!(
             "{}/models/{}:generateContent?key={}",
             self.base_url, normalized_model, self.api_key
         );
-        let body =
-            Self::build_request_body(messages, temperature, max_tokens, system_prompt, tools);
+        let body = Self::build_request_body(request);
 
         let resp = self
             .client
@@ -390,6 +306,7 @@ impl GeminiClient {
         Self::parse_response(&json).map_err(AIRequestError::new)
     }
 
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn chat_completion_stream(
         &self,
         messages: Vec<ChatMessage>,
@@ -398,7 +315,22 @@ impl GeminiClient {
         max_tokens: u32,
         system_prompt: Option<String>,
         tools: Option<Vec<ToolDef>>,
-        _tool_choice: Option<ToolChoice>,
+        tool_choice: Option<ToolChoice>,
+    ) -> ReceiverStream<Result<AIStreamChunk, AIRequestError>> {
+        self.chat_completion_stream_request(OwnedCompletionRequest {
+            messages,
+            model,
+            temperature,
+            max_tokens,
+            system_prompt,
+            tools,
+            tool_choice,
+        })
+    }
+
+    pub(crate) fn chat_completion_stream_request(
+        &self,
+        request: OwnedCompletionRequest,
     ) -> ReceiverStream<Result<AIStreamChunk, AIRequestError>> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AIStreamChunk, AIRequestError>>(32);
         let client = self.client.clone();
@@ -406,19 +338,7 @@ impl GeminiClient {
         let base_url = self.base_url.clone();
 
         tokio::spawn(async move {
-            let result = Self::stream_inner(
-                client,
-                api_key,
-                base_url,
-                messages,
-                model,
-                temperature,
-                max_tokens,
-                system_prompt,
-                tools,
-                tx.clone(),
-            )
-            .await;
+            let result = Self::stream_inner(client, api_key, base_url, request, tx.clone()).await;
             if let Err(error) = result {
                 let _ = tx.send(Err(error)).await;
             }
@@ -431,26 +351,15 @@ impl GeminiClient {
         client: Client,
         api_key: String,
         base_url: String,
-        messages: Vec<ChatMessage>,
-        model: String,
-        temperature: f64,
-        max_tokens: u32,
-        system_prompt: Option<String>,
-        tools: Option<Vec<ToolDef>>,
+        request: OwnedCompletionRequest,
         tx: tokio::sync::mpsc::Sender<Result<AIStreamChunk, AIRequestError>>,
     ) -> Result<(), AIRequestError> {
-        let normalized_model = Self::normalize_model(&model);
+        let normalized_model = Self::normalize_model(&request.model);
         let url = format!(
             "{}/models/{}:streamGenerateContent?key={}&alt=sse",
             base_url, normalized_model, api_key
         );
-        let body = Self::build_request_body(
-            &messages,
-            temperature,
-            max_tokens,
-            system_prompt.as_deref(),
-            tools.as_deref(),
-        );
+        let body = Self::build_request_body(request.as_ref());
 
         let resp = client
             .post(&url)
@@ -526,5 +435,203 @@ impl GeminiClient {
             .await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn keeps_reasoning_empty_when_provider_has_no_explicit_reasoning_channel() {
+        let response = GeminiClient::parse_response(&json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{"text": "最终正文"}]
+                },
+                "finishReason": "STOP"
+            }]
+        }))
+        .expect("parse response");
+
+        assert_eq!(response.content, "最终正文");
+        assert_eq!(response.reasoning_content, None);
+    }
+
+    use super::GeminiClient;
+    use crate::ai::types::{
+        ChatMessage, CompletionRequestRef, OwnedCompletionRequest, ToolChoice, ToolDef,
+        ToolFunction,
+    };
+
+    #[test]
+    fn converts_tools_to_gemini_and_strips_schema_fields() {
+        let tools = vec![ToolDef {
+            tool_type: "function".to_string(),
+            function: ToolFunction {
+                name: "get_weather".to_string(),
+                description: "Get weather".to_string(),
+                parameters: json!({
+                    "properties": {
+                        "city": { "type": "string" }
+                    },
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "additionalProperties": false
+                }),
+            },
+        }];
+
+        let converted = GeminiClient::convert_tools_to_gemini(&tools);
+        assert_eq!(
+            converted,
+            json!([{
+                "functionDeclarations": [{
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "properties": {
+                            "city": { "type": "string" }
+                        },
+                        "type": "object"
+                    }
+                }]
+            }])
+        );
+    }
+
+    #[test]
+    fn completion_request_body_preserves_system_messages_and_tools() {
+        let messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "  System from messages  ".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Write the next scene".to_string(),
+            },
+        ];
+        let tools = vec![ToolDef {
+            tool_type: "function".to_string(),
+            function: ToolFunction {
+                name: "lookup_character".to_string(),
+                description: "Look up a character".to_string(),
+                parameters: json!({
+                    "properties": {
+                        "name": { "type": "string" }
+                    }
+                }),
+            },
+        }];
+        let tool_choice = ToolChoice::Required;
+        let request = CompletionRequestRef {
+            messages: &messages,
+            model: "models/gemini-2.5-flash",
+            temperature: 0.25,
+            max_tokens: 512,
+            system_prompt: Some("Explicit system"),
+            tools: Some(&tools),
+            tool_choice: Some(&tool_choice),
+        };
+
+        let body = GeminiClient::build_request_body(request);
+
+        assert_eq!(
+            body["contents"],
+            json!([{
+                "role": "user",
+                "parts": [{ "text": "Write the next scene" }]
+            }])
+        );
+        assert_eq!(
+            body["systemInstruction"],
+            json!({
+                "parts": [{ "text": "Explicit system\n\nSystem from messages" }]
+            })
+        );
+        assert_eq!(body["generationConfig"]["temperature"], json!(0.25));
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], json!(512));
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"],
+            json!("lookup_character")
+        );
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("toolConfig").is_none());
+    }
+
+    #[test]
+    fn owned_and_borrowed_completion_requests_build_the_same_body() {
+        let owned = OwnedCompletionRequest {
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Continue".to_string(),
+            }],
+            model: "gemini-2.5-flash".to_string(),
+            temperature: 0.4,
+            max_tokens: 256,
+            system_prompt: Some("Stay concise".to_string()),
+            tools: None,
+            tool_choice: Some(ToolChoice::Auto),
+        };
+        let borrowed = CompletionRequestRef {
+            messages: &owned.messages,
+            model: &owned.model,
+            temperature: owned.temperature,
+            max_tokens: owned.max_tokens,
+            system_prompt: owned.system_prompt.as_deref(),
+            tools: owned.tools.as_deref(),
+            tool_choice: owned.tool_choice.as_ref(),
+        };
+
+        assert_eq!(
+            GeminiClient::build_request_body(owned.as_ref()),
+            GeminiClient::build_request_body(borrowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_chat_completion_detailed_keeps_http_status_code() {
+        let app = Router::new().route(
+            "/models/gemini-2.5-flash:generateContent",
+            post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error": {"message": "bad gateway"}})),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let address = listener.local_addr().expect("listener address");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test app");
+        });
+
+        let client = GeminiClient::new("gk-test", &format!("http://{address}"));
+        let error = client
+            .chat_completion_detailed(
+                &[ChatMessage {
+                    role: "user".to_string(),
+                    content: "hello".to_string(),
+                }],
+                "gemini-2.5-flash",
+                0.1,
+                64,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("gateway error should return structured failure");
+
+        handle.abort();
+
+        assert_eq!(error.status_code, Some(502));
+        assert_eq!(error.transport_diagnostics, None);
+        assert!(error.message.contains("Gemini HTTP 502"));
     }
 }

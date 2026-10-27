@@ -15,9 +15,7 @@ use crate::services::chapter_generation_runtime_service::quality_runtime_context
 use crate::services::chapter_generation_runtime_service::story_repair_quality_context_owner::resolve_active_story_repair_payload_with_quality_fallback;
 use crate::services::chapter_generation_runtime_service::GeneratedChapterResult;
 use crate::services::chapter_single_generation_result_lifecycle_service::{
-    build_single_generation_followup_draft_result,
-    single_generation_candidate_draft_lifecycle_view,
-    update_latest_generated_chapter_history_quality_metrics,
+    build_single_generation_followup_draft_result, single_generation_candidate_draft_lifecycle_view,
 };
 use crate::utils::sse::{sse_done, sse_json, sse_result, SseProgress};
 
@@ -117,15 +115,6 @@ impl SingleGenerationStreamSuccessArtifacts {
                 analysis.analysis_task_id.as_ref(),
                 analysis.quality_gate_action.as_deref(),
             );
-        }
-        if let Some(quality_metrics) = analysis.quality_metrics.as_ref() {
-            let _ = update_latest_generated_chapter_history_quality_metrics(
-                db,
-                &result.chapter_id,
-                &result.content,
-                quality_metrics,
-            )
-            .await;
         }
         analysis.candidate_draft = resolve_single_generation_stream_candidate_draft(
             db,
@@ -518,6 +507,7 @@ pub(crate) fn map_single_generation_stream_quality_gate_action(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn build_single_generation_stream_story_runtime_contract(
     chapter_number: i32,
     target_word_count: i32,

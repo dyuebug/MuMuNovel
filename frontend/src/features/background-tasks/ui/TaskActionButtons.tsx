@@ -8,6 +8,7 @@ import {
 } from '@ant-design/icons';
 import type { TrackedBackgroundTask } from '../../../store/backgroundTasks';
 import { getTaskRecoveryGuidance } from '../../../components/backgroundTaskPresentation';
+import { requestCompletedTaskReplay } from '../taskReplay';
 
 const { Text } = Typography;
 
@@ -104,7 +105,10 @@ export const TaskActionButtons = (props: {
           <Button
             size="small"
             type={active ? 'primary' : 'default'}
-            onClick={() => onNavigate(targetRoute)}
+            onClick={() => {
+              requestCompletedTaskReplay(task);
+              onNavigate(targetRoute);
+            }}
             style={!active ? {
               borderColor: alphaColor(token.colorPrimary, 0.18),
               background: alphaColor(token.colorBgElevated, 0.96),

@@ -286,21 +286,6 @@ async fn generate_single_generation_direct_fallback_candidate(
     ))
 }
 
-pub(crate) fn build_single_generation_runtime_prompt(
-    context: &SingleGenerationCandidateRuntimeExecutionContext,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-) -> Result<String, String> {
-    build_single_generation_runtime_prompt_with_guidance(
-        context,
-        target_word_count,
-        provider_payload,
-        overrides,
-        None,
-    )
-}
-
 pub(crate) fn build_single_generation_runtime_prompt_with_guidance(
     context: &SingleGenerationCandidateRuntimeExecutionContext,
     target_word_count: i32,
@@ -423,47 +408,23 @@ fn resolve_single_generation_candidate_quality_contract(
         })
 }
 
-pub(crate) async fn execute_single_generation_candidate_runtime(
-    context: &SingleGenerationCandidateRuntimeExecutionContext,
-    ai_config: AIConfig,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-) -> Result<(String, GeneratedChapterResult), String> {
-    execute_single_generation_candidate_runtime_with_guidance(
-        context,
-        ai_config,
-        target_word_count,
-        provider_payload,
-        overrides,
-        None,
-        gateway_config,
-    )
-    .await
+pub(crate) struct SingleGenerationCandidateRuntimeRequest<'a> {
+    pub(crate) ai_config: AIConfig,
+    pub(crate) target_word_count: i32,
+    pub(crate) provider_payload: PromptContextProviderPayload,
+    pub(crate) overrides: &'a ChapterGenerationPromptOverrides,
+    pub(crate) additional_guidance: Option<&'a str>,
+    pub(crate) gateway_config: ChapterCandidateRouteGatewayConfig,
 }
 
 pub(crate) async fn execute_single_generation_candidate_runtime_with_guidance(
     context: &SingleGenerationCandidateRuntimeExecutionContext,
-    ai_config: AIConfig,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    additional_guidance: Option<&str>,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
+    request: SingleGenerationCandidateRuntimeRequest<'_>,
 ) -> Result<(String, GeneratedChapterResult), String> {
-    let (prompt, result, _) = execute_single_generation_candidate_runtime_internal(
-        context,
-        ai_config,
-        target_word_count,
-        provider_payload,
-        overrides,
-        additional_guidance,
-        gateway_config,
-        None,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let (prompt, result, _) =
+        execute_single_generation_candidate_runtime_internal(context, request, None)
+            .await
+            .map_err(|error| error.to_string())?;
     Ok((prompt, result))
 }
 
@@ -490,46 +451,14 @@ fn winner_candidate_index_from_result(result: &Value) -> Result<i64, String> {
         })
 }
 
-pub(crate) async fn execute_single_generation_candidate_runtime_tracked(
-    context: &SingleGenerationCandidateRuntimeExecutionContext,
-    ai_config: AIConfig,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
-    allow_model_fallback: bool,
-) -> Result<(String, GeneratedChapterResult, Option<AIExecutionTraceV1>), String> {
-    execute_single_generation_candidate_runtime_tracked_with_guidance(
-        context,
-        ai_config,
-        target_word_count,
-        provider_payload,
-        overrides,
-        None,
-        gateway_config,
-        allow_model_fallback,
-    )
-    .await
-}
-
 pub(crate) async fn execute_single_generation_candidate_runtime_tracked_with_guidance(
     context: &SingleGenerationCandidateRuntimeExecutionContext,
-    ai_config: AIConfig,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    additional_guidance: Option<&str>,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
+    request: SingleGenerationCandidateRuntimeRequest<'_>,
     allow_model_fallback: bool,
 ) -> Result<(String, GeneratedChapterResult, Option<AIExecutionTraceV1>), String> {
     execute_single_generation_candidate_runtime_tracked_with_guidance_typed(
         context,
-        ai_config,
-        target_word_count,
-        provider_payload,
-        overrides,
-        additional_guidance,
-        gateway_config,
+        request,
         allow_model_fallback,
     )
     .await
@@ -538,12 +467,7 @@ pub(crate) async fn execute_single_generation_candidate_runtime_tracked_with_gui
 
 pub(crate) async fn execute_single_generation_candidate_runtime_tracked_with_guidance_typed(
     context: &SingleGenerationCandidateRuntimeExecutionContext,
-    ai_config: AIConfig,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    additional_guidance: Option<&str>,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
+    request: SingleGenerationCandidateRuntimeRequest<'_>,
     allow_model_fallback: bool,
 ) -> Result<
     (String, GeneratedChapterResult, Option<AIExecutionTraceV1>),
@@ -551,12 +475,7 @@ pub(crate) async fn execute_single_generation_candidate_runtime_tracked_with_gui
 > {
     execute_single_generation_candidate_runtime_internal(
         context,
-        ai_config,
-        target_word_count,
-        provider_payload,
-        overrides,
-        additional_guidance,
-        gateway_config,
+        request,
         Some(allow_model_fallback),
     )
     .await
@@ -564,17 +483,20 @@ pub(crate) async fn execute_single_generation_candidate_runtime_tracked_with_gui
 
 async fn execute_single_generation_candidate_runtime_internal(
     context: &SingleGenerationCandidateRuntimeExecutionContext,
-    ai_config: AIConfig,
-    target_word_count: i32,
-    provider_payload: PromptContextProviderPayload,
-    overrides: &ChapterGenerationPromptOverrides,
-    additional_guidance: Option<&str>,
-    gateway_config: ChapterCandidateRouteGatewayConfig,
+    request: SingleGenerationCandidateRuntimeRequest<'_>,
     allow_model_fallback: Option<bool>,
 ) -> Result<
     (String, GeneratedChapterResult, Option<AIExecutionTraceV1>),
     ChapterCandidateRuntimeError,
 > {
+    let SingleGenerationCandidateRuntimeRequest {
+        ai_config,
+        target_word_count,
+        provider_payload,
+        overrides,
+        additional_guidance,
+        gateway_config,
+    } = request;
     let prompt = build_single_generation_runtime_prompt_with_guidance(
         context,
         target_word_count,

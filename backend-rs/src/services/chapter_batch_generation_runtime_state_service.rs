@@ -56,7 +56,7 @@ pub(crate) use self::retry_routing_owner::{
 };
 pub(crate) use self::retry_routing_owner::{
     build_batch_generation_retry_routing_owner_contract, BatchGenerationGenericFailureRoutingPlan,
-    BatchGenerationQualityGateRoutingPlan,
+    BatchGenerationQualityGateRoutingPlan, BatchGenerationStepFailureContext,
 };
 pub(crate) use self::runtime_checkpoint_owner::{
     build_batch_generation_runtime_checkpoint_for_stage,
@@ -94,9 +94,9 @@ pub(crate) use self::runtime_persistence_owner::{
     extract_quality_gate_failed_metrics_from_runtime_state, ModelFieldUpdate, TaskTimestampUpdate,
 };
 pub(crate) use self::runtime_persistence_owner::{
-    build_batch_generation_runtime_persistence_owner_contract,
+    build_batch_generation_runtime_persistence_owner_contract, BatchGenerationFailedChapterContext,
     BatchGenerationResumeTaskResetMutationPlan, BatchGenerationRuntimePersistencePlan,
-    BatchGenerationTaskStage,
+    BatchGenerationTaskStage, BatchGenerationTaskStageMutation,
 };
 pub(crate) use self::runtime_snapshot_owner::{
     build_batch_generation_runtime_snapshot_owner_contract, merge_batch_generation_runtime_state,
@@ -185,7 +185,7 @@ pub(crate) fn build_batch_generation_runtime_state_owner_contract() -> Value {
                 "RestoredResumeRuntimeStateProjection::from_persisted_runtime_context"
             ],
             "candidate_gateway_entrypoints": [
-                "generate_and_persist_chapter_content_with_candidate_route_gateway",
+                "generate_and_persist_batch_chapter_content_with_candidate_route_gateway",
                 "build_batch_generation_selected_candidate_event_snapshot",
                 "build_batch_generation_selected_candidate_event_batch"
             ],
@@ -250,7 +250,7 @@ pub(crate) fn build_batch_generation_runtime_state_owner_contract() -> Value {
             "python_fallback_probe_count": 0,
             "runtime_lifecycle_owner": "BatchGenerationRuntimeLifecyclePlan::start",
             "step_execution_owner": "PreparedBatchGenerationStepExecution::start",
-            "candidate_gateway_owner": "generate_and_persist_chapter_content_with_candidate_route_gateway",
+            "candidate_gateway_owner": "generate_and_persist_batch_chapter_content_with_candidate_route_gateway",
             "selected_candidate_event_owner": "build_batch_generation_selected_candidate_event_batch",
             "checkpoint_owner": "BatchGenerationRuntimePersistencePlan::persist",
             "retry_progression_owner": "BatchGenerationRetryProgressionPlan::execute",
@@ -582,7 +582,7 @@ mod tests {
         );
         assert_eq!(
             contract["service_runtime_closeout_status"]["candidate_gateway_owner"],
-            "generate_and_persist_chapter_content_with_candidate_route_gateway"
+            "generate_and_persist_batch_chapter_content_with_candidate_route_gateway"
         );
         assert_eq!(
             contract["service_runtime_closeout_status"]["selected_candidate_event_owner"],
@@ -1150,7 +1150,7 @@ mod tests {
         );
         assert_eq!(
             contract["behavior_contract"]["execute_entrypoints"][1],
-            "generate_and_persist_chapter_content_with_candidate_route_gateway"
+            "generate_and_persist_batch_chapter_content_with_candidate_route_gateway"
         );
         assert_eq!(
             contract["snapshot_persistence_owner_contract"]["owner"],
@@ -1702,7 +1702,7 @@ mod tests {
             existing_workflow_runtime_state.expect("preserve original workflow state");
         assert_eq!(
             read_generation_contract_runtime_snapshot(&existing_workflow_runtime_state),
-            GenerationContractSnapshotRead::Valid(contract_snapshot)
+            GenerationContractSnapshotRead::Valid(Box::new(contract_snapshot))
         );
         assert_eq!(
             existing_workflow_runtime_state["progress"],
@@ -2134,12 +2134,13 @@ mod tests {
 
         BatchGenerationTaskStage::ChapterStarted.apply_to_active_model(
             &mut active,
-            Some("chapter-7"),
-            Some(7),
-            2,
-            5,
-            None,
-            now,
+            super::BatchGenerationTaskStageMutation::new(
+                Some("chapter-7"),
+                Some(7),
+                super::BatchGenerationStepProgress::new(2, 5),
+                None,
+                now,
+            ),
         );
 
         assert_eq!(active.status, Set("running".to_string()));
@@ -3688,13 +3689,14 @@ mod tests {
             (
                 "failed",
                 super::BatchGenerationRuntimePersistencePlan::failed(
-                    Some("chapter-cancel-3"),
-                    Some(3),
-                    Some("late chapter"),
-                    1,
-                    3,
+                    super::BatchGenerationFailedChapterContext::new(
+                        Some("chapter-cancel-3"),
+                        Some(3),
+                        Some("late chapter"),
+                        super::BatchGenerationStepProgress::new(1, 3),
+                        2,
+                    ),
                     BatchGenerationFailureKind::GenerationError,
-                    2,
                     "late failure entry".to_string(),
                     "late failure".to_string(),
                 ),
@@ -5239,14 +5241,16 @@ mod tests {
     #[test]
     fn should_route_project_mismatch_step_error_to_failed_owner_without_chapter_number() {
         let plan = super::BatchGenerationGenericFailureRoutingPlan::from_step_context(
-            "chapter-12",
-            None,
-            None,
-            &BatchGenerationStepProgress::new(1, 6),
-            3,
+            super::BatchGenerationStepFailureContext::new(
+                "chapter-12",
+                None,
+                None,
+                &BatchGenerationStepProgress::new(1, 6),
+                3,
+                "章节 chapter-12 项目不匹配",
+            ),
             3,
             BatchGenerationFailureKind::GenerationError,
-            "章节 chapter-12 项目不匹配",
         );
 
         assert!(matches!(
@@ -5339,13 +5343,14 @@ mod tests {
     #[test]
     fn should_build_failed_persistence_plan_with_split_entry_and_task_errors() {
         let plan = super::BatchGenerationRuntimePersistencePlan::failed(
-            Some("chapter-7"),
-            Some(7),
-            Some("高潮前夜"),
-            2,
-            5,
+            super::BatchGenerationFailedChapterContext::new(
+                Some("chapter-7"),
+                Some(7),
+                Some("高潮前夜"),
+                super::BatchGenerationStepProgress::new(2, 5),
+                3,
+            ),
             BatchGenerationFailureKind::GenerationError,
-            3,
             "provider timeout".to_string(),
             "第7章生成失败(重试3次): provider timeout".to_string(),
         );
@@ -5423,12 +5428,13 @@ mod tests {
     fn should_build_quality_gate_blocked_persistence_plan_from_terminal_semantics_owner() {
         let persistence_plan =
             super::BatchGenerationRuntimePersistencePlan::failed_quality_gate_blocked(
-                Some("chapter-7"),
-                Some(7),
-                Some("高潮前夜"),
-                2,
-                5,
-                3,
+                super::BatchGenerationFailedChapterContext::new(
+                    Some("chapter-7"),
+                    Some(7),
+                    Some("高潮前夜"),
+                    super::BatchGenerationStepProgress::new(2, 5),
+                    3,
+                ),
                 &BatchGenerationFailedTerminalSemantics {
                     kind: BatchGenerationFailedTerminalKind::ManualReview,
                     reason: "manual_review",

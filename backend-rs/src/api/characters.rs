@@ -8,8 +8,8 @@ use axum::{
     Router,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,7 +20,9 @@ use crate::models::{
     career, character, character_career, organization, organization_member, project, relationship,
 };
 use crate::services::auth::Claims;
-use crate::services::character_service::CharacterService;
+use crate::services::character_service::{
+    CharacterCreateAttributes, CharacterService, CharacterUpdateAttributes,
+};
 use crate::services::prompt_template_service::PromptTemplateService;
 use crate::services::settings_service::SettingsService;
 use crate::services::wizard_service::clean_json_response;
@@ -237,6 +239,87 @@ struct UpdateRequest {
     location: Option<String>,
     motto: Option<String>,
     color: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CharacterExtraFields<'a> {
+    relationships: Option<&'a str>,
+    organization_type: Option<&'a str>,
+    organization_purpose: Option<&'a str>,
+    traits: Option<&'a str>,
+    avatar_url: Option<&'a str>,
+    main_career_id: Option<&'a str>,
+    main_career_stage: Option<i32>,
+    sub_careers: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharacterExtraFieldWriteMode {
+    Create,
+    Update,
+}
+
+impl CharacterExtraFieldWriteMode {
+    fn writes_absent_fields(self) -> bool {
+        matches!(self, Self::Create)
+    }
+}
+
+impl CreateRequest {
+    fn attributes(&self) -> CharacterCreateAttributes<'_> {
+        CharacterCreateAttributes {
+            name: &self.name,
+            is_organization: self.is_organization,
+            role_type: self.role_type.as_deref(),
+            personality: self.personality.as_deref(),
+            background: self.background.as_deref(),
+            appearance: self.appearance.as_deref(),
+            age: self.age.as_deref(),
+            gender: self.gender.as_deref(),
+        }
+    }
+
+    fn extra_fields(&self) -> CharacterExtraFields<'_> {
+        CharacterExtraFields {
+            relationships: self.relationships.as_deref(),
+            organization_type: self.organization_type.as_deref(),
+            organization_purpose: self.organization_purpose.as_deref(),
+            traits: self.traits.as_deref(),
+            avatar_url: self.avatar_url.as_deref(),
+            main_career_id: self.main_career_id.as_deref(),
+            main_career_stage: self.main_career_stage,
+            sub_careers: self.sub_careers.as_deref(),
+        }
+    }
+}
+
+impl UpdateRequest {
+    fn attributes(&self) -> CharacterUpdateAttributes<'_> {
+        CharacterUpdateAttributes {
+            name: self.name.as_deref(),
+            role_type: self.role_type.as_deref(),
+            personality: self.personality.as_deref(),
+            background: self.background.as_deref(),
+            appearance: self.appearance.as_deref(),
+            age: self.age.as_deref(),
+            gender: self.gender.as_deref(),
+            status: self.status.as_deref(),
+            is_organization: self.is_organization,
+        }
+    }
+
+    fn extra_fields(&self) -> CharacterExtraFields<'_> {
+        CharacterExtraFields {
+            relationships: self.relationships.as_deref(),
+            organization_type: self.organization_type.as_deref(),
+            organization_purpose: self.organization_purpose.as_deref(),
+            traits: self.traits.as_deref(),
+            avatar_url: self.avatar_url.as_deref(),
+            main_career_id: self.main_career_id.as_deref(),
+            main_career_stage: self.main_career_stage,
+            sub_careers: self.sub_careers.as_deref(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -857,12 +940,15 @@ async fn enrich_character(
     Ok(items.pop().unwrap_or_else(|| json!({})))
 }
 
-async fn validate_main_career(
-    db: &DatabaseConnection,
+async fn validate_main_career<C>(
+    db: &C,
     project_id: &str,
     main_career_id: Option<&str>,
     main_career_stage: Option<i32>,
-) -> Result<Option<career::Model>, (StatusCode, Json<Value>)> {
+) -> Result<Option<career::Model>, (StatusCode, Json<Value>)>
+where
+    C: ConnectionTrait,
+{
     let Some(career_id) = normalized_string(main_career_id) else {
         return Ok(None);
     };
@@ -900,43 +986,49 @@ async fn validate_main_career(
     Ok(Some(career_model))
 }
 
-async fn persist_character_extra_fields(
-    db: &DatabaseConnection,
+async fn persist_character_extra_fields<C>(
+    db: &C,
     character_model: character::Model,
-    relationships: Option<&str>,
-    organization_type: Option<&str>,
-    organization_purpose: Option<&str>,
-    traits: Option<&str>,
-    avatar_url: Option<&str>,
-    main_career_id: Option<&str>,
-    main_career_stage: Option<i32>,
-    sub_careers: Option<&str>,
-    is_update: bool,
-) -> Result<character::Model, String> {
+    fields: CharacterExtraFields<'_>,
+    mode: CharacterExtraFieldWriteMode,
+) -> Result<character::Model, String>
+where
+    C: ConnectionTrait,
+{
+    let CharacterExtraFields {
+        relationships,
+        organization_type,
+        organization_purpose,
+        traits,
+        avatar_url,
+        main_career_id,
+        main_career_stage,
+        sub_careers,
+    } = fields;
     let mut active: character::ActiveModel = character_model.into();
 
-    if !is_update || relationships.is_some() {
+    if mode.writes_absent_fields() || relationships.is_some() {
         active.relationships = Set(normalized_string(relationships));
     }
-    if !is_update || organization_type.is_some() {
+    if mode.writes_absent_fields() || organization_type.is_some() {
         active.organization_type = Set(normalized_string(organization_type));
     }
-    if !is_update || organization_purpose.is_some() {
+    if mode.writes_absent_fields() || organization_purpose.is_some() {
         active.organization_purpose = Set(normalized_string(organization_purpose));
     }
-    if !is_update || traits.is_some() {
+    if mode.writes_absent_fields() || traits.is_some() {
         active.traits = Set(normalized_string(traits));
     }
-    if !is_update || avatar_url.is_some() {
+    if mode.writes_absent_fields() || avatar_url.is_some() {
         active.avatar_url = Set(normalized_string(avatar_url));
     }
-    if !is_update || main_career_id.is_some() {
+    if mode.writes_absent_fields() || main_career_id.is_some() {
         active.main_career_id = Set(normalized_string(main_career_id));
     }
-    if !is_update || main_career_stage.is_some() {
+    if mode.writes_absent_fields() || main_career_stage.is_some() {
         active.main_career_stage = Set(main_career_stage);
     }
-    if !is_update || sub_careers.is_some() {
+    if mode.writes_absent_fields() || sub_careers.is_some() {
         let sub_career_value = match parse_sub_career_payloads(sub_careers)? {
             Some(items) => Some(serde_json::to_string(&items).map_err(|error| error.to_string())?),
             None => None,
@@ -948,13 +1040,16 @@ async fn persist_character_extra_fields(
     active.update(db).await.map_err(|error| error.to_string())
 }
 
-async fn sync_character_careers(
-    db: &DatabaseConnection,
+async fn sync_character_careers<C>(
+    db: &C,
     character_model: &character::Model,
     main_career_id: Option<&str>,
     main_career_stage: Option<i32>,
     sub_careers: Option<&str>,
-) -> Result<(), (StatusCode, Json<Value>)> {
+) -> Result<(), (StatusCode, Json<Value>)>
+where
+    C: ConnectionTrait,
+{
     if character_model.is_organization {
         character_career::Entity::delete_many()
             .filter(character_career::Column::CharacterId.eq(&character_model.id))
@@ -1123,15 +1218,18 @@ async fn sync_character_careers(
     Ok(())
 }
 
-async fn upsert_organization_details(
-    db: &DatabaseConnection,
+async fn upsert_organization_details<C>(
+    db: &C,
     character_model: &character::Model,
     power_level: Option<i32>,
     location: Option<&str>,
     motto: Option<&str>,
     color: Option<&str>,
     is_update: bool,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    C: ConnectionTrait,
+{
     if !character_model.is_organization {
         return Ok(());
     }
@@ -1209,35 +1307,20 @@ async fn create_character(
             Json(json!({"success": false, "message": error})),
         )
     })?;
+    let txn = db.begin().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "message": error.to_string()})),
+        )
+    })?;
 
-    match CharacterService::create(
-        &db,
-        &body.project_id,
-        &claims.sub,
-        &body.name,
-        body.is_organization,
-        body.role_type.as_deref(),
-        body.personality.as_deref(),
-        body.background.as_deref(),
-        body.appearance.as_deref(),
-        body.age.as_deref(),
-        body.gender.as_deref(),
-    )
-    .await
-    {
+    match CharacterService::create(&txn, &body.project_id, &claims.sub, body.attributes()).await {
         Ok(Some(character)) => {
             let character = persist_character_extra_fields(
-                &db,
+                &txn,
                 character,
-                body.relationships.as_deref(),
-                body.organization_type.as_deref(),
-                body.organization_purpose.as_deref(),
-                body.traits.as_deref(),
-                body.avatar_url.as_deref(),
-                body.main_career_id.as_deref(),
-                body.main_career_stage,
-                body.sub_careers.as_deref(),
-                false,
+                body.extra_fields(),
+                CharacterExtraFieldWriteMode::Create,
             )
             .await
             .map_err(|error| {
@@ -1248,7 +1331,7 @@ async fn create_character(
             })?;
 
             sync_character_careers(
-                &db,
+                &txn,
                 &character,
                 body.main_career_id.as_deref(),
                 body.main_career_stage,
@@ -1256,7 +1339,7 @@ async fn create_character(
             )
             .await?;
             upsert_organization_details(
-                &db,
+                &txn,
                 &character,
                 body.power_level,
                 body.location.as_deref(),
@@ -1269,6 +1352,12 @@ async fn create_character(
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"success": false, "message": error})),
+                )
+            })?;
+            txn.commit().await.map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"success": false, "message": error.to_string()})),
                 )
             })?;
 
@@ -1363,23 +1452,6 @@ pub(crate) async fn generate_character_task(
         .or_else(|| normalized_string(body.role_type.as_deref()))
         .or_else(|| Some("supporting".to_string()));
 
-    let created = CharacterService::create(
-        db,
-        &project_model.id,
-        user_id,
-        &name,
-        false,
-        role_type.as_deref(),
-        personality.as_deref(),
-        background.as_deref(),
-        appearance.as_deref(),
-        age.as_deref(),
-        gender.as_deref(),
-    )
-    .await
-    .map_err(GenerateCharacterTaskError::Internal)?
-    .ok_or(GenerateCharacterTaskError::ProjectNotFoundOrAccessDenied)?;
-
     let careers = career::Entity::find()
         .filter(career::Column::ProjectId.eq(&project_model.id))
         .all(db)
@@ -1404,24 +1476,49 @@ pub(crate) async fn generate_character_task(
         )
     })?;
 
+    let txn = db
+        .begin()
+        .await
+        .map_err(|error| GenerateCharacterTaskError::Internal(error.to_string()))?;
+    let created = CharacterService::create(
+        &txn,
+        &project_model.id,
+        user_id,
+        CharacterCreateAttributes {
+            name: &name,
+            is_organization: false,
+            role_type: role_type.as_deref(),
+            personality: personality.as_deref(),
+            background: background.as_deref(),
+            appearance: appearance.as_deref(),
+            age: age.as_deref(),
+            gender: gender.as_deref(),
+        },
+    )
+    .await
+    .map_err(GenerateCharacterTaskError::Internal)?
+    .ok_or(GenerateCharacterTaskError::ProjectNotFoundOrAccessDenied)?;
+
     let character = persist_character_extra_fields(
-        db,
+        &txn,
         created,
-        relationships.as_deref(),
-        None,
-        None,
-        traits.as_deref(),
-        None,
-        main_career_id.as_deref(),
-        main_career_stage,
-        sub_careers.as_deref(),
-        false,
+        CharacterExtraFields {
+            relationships: relationships.as_deref(),
+            organization_type: None,
+            organization_purpose: None,
+            traits: traits.as_deref(),
+            avatar_url: None,
+            main_career_id: main_career_id.as_deref(),
+            main_career_stage,
+            sub_careers: sub_careers.as_deref(),
+        },
+        CharacterExtraFieldWriteMode::Create,
     )
     .await
     .map_err(GenerateCharacterTaskError::Internal)?;
 
     sync_character_careers(
-        db,
+        &txn,
         &character,
         main_career_id.as_deref(),
         main_career_stage,
@@ -1437,6 +1534,9 @@ pub(crate) async fn generate_character_task(
                 .to_string(),
         )
     })?;
+    txn.commit()
+        .await
+        .map_err(|error| GenerateCharacterTaskError::Internal(error.to_string()))?;
 
     let refreshed = character::Entity::find_by_id(&character.id)
         .one(db)
@@ -1544,36 +1644,20 @@ async fn update_character(
             Json(json!({"success": false, "message": error})),
         )
     })?;
+    let txn = db.begin().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"success": false, "message": error.to_string()})),
+        )
+    })?;
 
-    match CharacterService::update(
-        &db,
-        &character_id,
-        &claims.sub,
-        body.name.as_deref(),
-        body.role_type.as_deref(),
-        body.personality.as_deref(),
-        body.background.as_deref(),
-        body.appearance.as_deref(),
-        body.age.as_deref(),
-        body.gender.as_deref(),
-        body.status.as_deref(),
-        body.is_organization,
-    )
-    .await
-    {
+    match CharacterService::update(&txn, &character_id, &claims.sub, body.attributes()).await {
         Ok(Some(character)) => {
             let character = persist_character_extra_fields(
-                &db,
+                &txn,
                 character,
-                body.relationships.as_deref(),
-                body.organization_type.as_deref(),
-                body.organization_purpose.as_deref(),
-                body.traits.as_deref(),
-                body.avatar_url.as_deref(),
-                body.main_career_id.as_deref(),
-                body.main_career_stage,
-                body.sub_careers.as_deref(),
-                true,
+                body.extra_fields(),
+                CharacterExtraFieldWriteMode::Update,
             )
             .await
             .map_err(|error| {
@@ -1584,7 +1668,7 @@ async fn update_character(
             })?;
 
             sync_character_careers(
-                &db,
+                &txn,
                 &character,
                 body.main_career_id.as_deref(),
                 body.main_career_stage,
@@ -1592,7 +1676,7 @@ async fn update_character(
             )
             .await?;
             upsert_organization_details(
-                &db,
+                &txn,
                 &character,
                 body.power_level,
                 body.location.as_deref(),
@@ -1605,6 +1689,12 @@ async fn update_character(
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"success": false, "message": error})),
+                )
+            })?;
+            txn.commit().await.map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"success": false, "message": error.to_string()})),
                 )
             })?;
 
@@ -1723,7 +1813,7 @@ async fn validate_characters_import(
             if item
                 .get("name")
                 .and_then(|n| n.as_str())
-                .map_or(true, |n| n.is_empty())
+                .is_none_or(|n| n.is_empty())
             {
                 errors.push(format!("第{}项缺少name字段", i + 1));
             }
@@ -1890,18 +1980,26 @@ async fn import_characters(
             .get("is_organization")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let role_type = value_string(item, "role_type");
+        let personality = value_string(item, "personality");
+        let background = value_string(item, "background");
+        let appearance = value_string(item, "appearance");
+        let age = value_string(item, "age");
+        let gender = value_string(item, "gender");
         match CharacterService::create(
             &db,
             &query.project_id,
             &claims.sub,
-            &name,
-            is_organization,
-            value_string(item, "role_type").as_deref(),
-            value_string(item, "personality").as_deref(),
-            value_string(item, "background").as_deref(),
-            value_string(item, "appearance").as_deref(),
-            value_string(item, "age").as_deref(),
-            value_string(item, "gender").as_deref(),
+            CharacterCreateAttributes {
+                name: &name,
+                is_organization,
+                role_type: role_type.as_deref(),
+                personality: personality.as_deref(),
+                background: background.as_deref(),
+                appearance: appearance.as_deref(),
+                age: age.as_deref(),
+                gender: gender.as_deref(),
+            },
         )
         .await
         {
@@ -1993,13 +2091,78 @@ pub fn routes() -> Router {
 
 #[cfg(test)]
 mod tests {
+    use axum::{
+        extract::{Extension, Path},
+        Json,
+    };
+    use sea_orm::{
+        ActiveModelTrait, ConnectionTrait, Database, DatabaseBackend, EntityTrait, Schema, Set,
+    };
+
     use super::{
-        build_characters_route_owner_contract, CHARACTERS_DETAIL_ROUTE, CHARACTERS_EXPORT_ROUTE,
-        CHARACTERS_GENERATE_ROUTE, CHARACTERS_GENERATE_STREAM_ROUTE, CHARACTERS_IMPORT_ROUTE,
-        CHARACTERS_LIST_CREATE_ROUTE, CHARACTERS_PROJECT_LIST_ROUTE,
+        build_characters_route_owner_contract, create_character, update_character,
+        CharacterExtraFieldWriteMode, CreateRequest, UpdateRequest, CHARACTERS_DETAIL_ROUTE,
+        CHARACTERS_EXPORT_ROUTE, CHARACTERS_GENERATE_ROUTE, CHARACTERS_GENERATE_STREAM_ROUTE,
+        CHARACTERS_IMPORT_ROUTE, CHARACTERS_LIST_CREATE_ROUTE, CHARACTERS_PROJECT_LIST_ROUTE,
         CHARACTERS_VALIDATE_IMPORT_ROUTE,
     };
+    use crate::models::{character, character_career, project};
+    use crate::services::{
+        auth::Claims,
+        character_service::{CharacterCreateAttributes, CharacterService},
+    };
     use serde_json::json;
+
+    const TRANSACTION_TEST_PROJECT_ID: &str = "character-route-transaction-project";
+    const TRANSACTION_TEST_USER_ID: &str = "character-route-transaction-owner";
+
+    async fn setup_transaction_test_db() -> sea_orm::DatabaseConnection {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect character route transaction test database");
+        let schema = Schema::new(DatabaseBackend::Sqlite);
+        let builder = db.get_database_backend();
+        for statement in [
+            builder.build(&schema.create_table_from_entity(project::Entity)),
+            builder.build(&schema.create_table_from_entity(character::Entity)),
+            builder.build(&schema.create_table_from_entity(character_career::Entity)),
+        ] {
+            db.execute(statement)
+                .await
+                .expect("create character route transaction test table");
+        }
+
+        let now = chrono::Utc::now().naive_utc();
+        project::ActiveModel {
+            id: Set(TRANSACTION_TEST_PROJECT_ID.to_string()),
+            user_id: Set(TRANSACTION_TEST_USER_ID.to_string()),
+            title: Set("Character route transaction project".to_string()),
+            target_words: Set(100_000),
+            current_words: Set(0),
+            status: Set("writing".to_string()),
+            wizard_status: Set("completed".to_string()),
+            wizard_step: Set(4),
+            outline_mode: Set("one-to-one".to_string()),
+            character_count: Set(0),
+            created_at: Set(now),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert character route transaction test project");
+        db
+    }
+
+    fn transaction_test_claims() -> Claims {
+        Claims {
+            sub: TRANSACTION_TEST_USER_ID.to_string(),
+            username: "character-route-tester".to_string(),
+            is_admin: false,
+            exp: usize::MAX,
+            iat: 0,
+        }
+    }
 
     #[test]
     fn should_publish_characters_route_owner_contract() {
@@ -2130,5 +2293,117 @@ mod tests {
         );
         assert_eq!(CHARACTERS_EXPORT_ROUTE, "/characters/export");
         assert_eq!(CHARACTERS_IMPORT_ROUTE, "/characters/import");
+    }
+
+    #[test]
+    fn character_requests_map_named_service_and_extra_field_attributes() {
+        let create: CreateRequest = serde_json::from_value(json!({
+            "project_id": "project-1",
+            "name": "林舟",
+            "role_type": "protagonist",
+            "traits": "谨慎",
+            "main_career_stage": 2
+        }))
+        .expect("deserialize character create request");
+        let create_attributes = create.attributes();
+        assert_eq!(create_attributes.name, "林舟");
+        assert!(!create_attributes.is_organization);
+        assert_eq!(create_attributes.role_type, Some("protagonist"));
+        let create_extra_fields = create.extra_fields();
+        assert_eq!(create_extra_fields.traits, Some("谨慎"));
+        assert_eq!(create_extra_fields.main_career_stage, Some(2));
+        assert!(CharacterExtraFieldWriteMode::Create.writes_absent_fields());
+
+        let update: UpdateRequest = serde_json::from_value(json!({
+            "name": "林舟（修订）",
+            "avatar_url": "/avatars/lin-zhou.png"
+        }))
+        .expect("deserialize character update request");
+        let update_attributes = update.attributes();
+        assert_eq!(update_attributes.name, Some("林舟（修订）"));
+        assert!(update_attributes.role_type.is_none());
+        assert!(update_attributes.is_organization.is_none());
+        let update_extra_fields = update.extra_fields();
+        assert_eq!(
+            update_extra_fields.avatar_url,
+            Some("/avatars/lin-zhou.png")
+        );
+        assert!(update_extra_fields.traits.is_none());
+        assert!(!CharacterExtraFieldWriteMode::Update.writes_absent_fields());
+    }
+
+    #[tokio::test]
+    async fn character_write_routes_roll_back_when_organization_persistence_fails() {
+        let db = setup_transaction_test_db().await;
+        let create_body: CreateRequest = serde_json::from_value(json!({
+            "project_id": TRANSACTION_TEST_PROJECT_ID,
+            "name": "不应残留的组织",
+            "is_organization": true,
+            "traits": "事务测试"
+        }))
+        .expect("deserialize transaction create request");
+
+        let create_error = create_character(
+            Extension(db.clone()),
+            Extension(transaction_test_claims()),
+            Json(create_body),
+        )
+        .await
+        .expect_err("missing organization table must fail character create");
+        assert_eq!(
+            create_error.0,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(
+            character::Entity::find()
+                .all(&db)
+                .await
+                .expect("list characters after failed create")
+                .is_empty(),
+            "failed association persistence must roll back the core character insert"
+        );
+
+        let existing = CharacterService::create(
+            &db,
+            TRANSACTION_TEST_PROJECT_ID,
+            TRANSACTION_TEST_USER_ID,
+            CharacterCreateAttributes {
+                name: "更新前组织",
+                is_organization: true,
+                role_type: Some("supporting"),
+                personality: None,
+                background: None,
+                appearance: None,
+                age: None,
+                gender: None,
+            },
+        )
+        .await
+        .expect("create existing transaction test character")
+        .expect("transaction test project is owned");
+        let update_body: UpdateRequest = serde_json::from_value(json!({
+            "name": "不应保留的更新名称",
+            "power_level": 80
+        }))
+        .expect("deserialize transaction update request");
+
+        let update_error = update_character(
+            Extension(db.clone()),
+            Extension(transaction_test_claims()),
+            Path(existing.id.clone()),
+            Json(update_body),
+        )
+        .await
+        .expect_err("missing organization table must fail character update");
+        assert_eq!(
+            update_error.0,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let persisted = character::Entity::find_by_id(&existing.id)
+            .one(&db)
+            .await
+            .expect("reload character after failed update")
+            .expect("existing character remains after rollback");
+        assert_eq!(persisted.name, "更新前组织");
     }
 }

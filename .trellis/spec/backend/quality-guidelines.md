@@ -3791,18 +3791,19 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
   `backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs`.
 - Expected owner function:
   `resolve_chapter_candidate_production_adapter_decision(...)`.
-- Expected owner function:
-  `execute_chapter_candidate_production_adapter(...)`.
-- Expected test hook:
+- Expected execution owner:
   `execute_chapter_candidate_production_adapter_with_executor(...)`.
 - Expected decision enum:
   `ChapterCandidateProductionExecutionPath::{RustCandidateExecutor, PythonFallback}`.
 
 ### 3. Contracts
-- The production adapter must call
-  `generate_best_ranked_candidate_with_runtime_quality_adapters(...)` for the
-  default Rust path; tests may inject a fake Rust executor through the explicit
-  test hook.
+- The production adapter must execute the Rust candidate dependency supplied by
+  the generation runtime through
+  `execute_chapter_candidate_production_adapter_with_executor(...)`.
+- The generation runtime owns construction of the runtime-quality executor;
+  tests may inject a fake executor through the same explicit dependency
+  boundary. This dependency-injection entrypoint is a production contract, not
+  a test-only hook.
 - The adapter must expose an explicit config for Rust enablement,
   `fallback_on_rust_error`, disabled reason, and rollback boundary.
 - When Rust is disabled, the Python fallback must run without invoking the Rust
@@ -3810,9 +3811,9 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 - When Rust fails and rollback is enabled, the fallback context must include the
   Rust error, fallback reason, and rollback boundary.
 - When Rust fails and rollback is disabled, the Rust error must propagate.
-- This owner is staged until a Rust route or deployment gateway consumes it.
-  Do not report the Python candidate executor active path as retired solely
-  because this production adapter exists.
+- The active chapter-generation runtime must consume this owner through the
+  route gateway. Deployment/readiness metadata must name the injected execution
+  owner and must not advertise an unconsumed default wrapper.
 
 ### 4. Validation & Error Matrix
 - Rust enabled + Rust executor succeeds -> output path remains
@@ -3829,10 +3830,10 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
   `production_adapter` stage and target owner.
 
 ### 5. Good/Base/Bad Cases
-- Good: route-level consumption calls the production adapter and keeps a smoke
-  or feature flag that can route back to Python.
-- Base: production adapter owner is staged and tested, while active Python
-  routes still call the Python executor until route cutover lands.
+- Good: route-level consumption calls the injected production adapter and keeps
+  a feature flag that can route back to Python.
+- Base: production and tests use the same dependency-injection boundary;
+  production supplies the runtime-quality executor and tests supply fakes.
 - Bad: add a production adapter but keep route-level cutover decisions hidden
   in Python closures or local route branches.
 - Bad: count Python executor retirement before the route/deployment gateway
@@ -3865,9 +3866,7 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
   `build_chapter_candidate_route_gateway_config_from_app_config(...)`.
 - Expected owner function:
   `build_chapter_candidate_production_adapter_config_from_route_gateway(...)`.
-- Expected owner function:
-  `execute_chapter_candidate_route_gateway(...)`.
-- Expected test hook:
+- Expected execution owner:
   `execute_chapter_candidate_route_gateway_with_executor(...)`.
 - Expected config env vars:
   `CHAPTER_CANDIDATE_RUST_EXECUTOR_ENABLED`,
@@ -3882,12 +3881,12 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
   must normalize to `python_candidate_executor_fallback`.
 - The gateway must delegate execution to the production adapter instead of
   reimplementing Rust enabled / Python fallback / rollback-on-error decisions.
-- The gateway may expose an injected Rust executor for tests, but the default
-  path must still go through
-  `execute_chapter_candidate_production_adapter(...)`.
-- This owner is staged until an active Rust route, deployment gateway, or smoke
-  probe consumes it. Do not report the Python candidate executor active path as
-  retired solely because route-gateway config exists.
+- The gateway must receive the Rust executor from the generation runtime and
+  delegate through
+  `execute_chapter_candidate_production_adapter_with_executor(...)`.
+- The active chapter-generation runtime consumes this injected gateway owner.
+  Readiness, smoke, and deployment metadata must name this real owner rather
+  than a forwarding-only default wrapper.
 
 ### 4. Validation & Error Matrix
 - Env/app config with Rust enabled and fallback disabled -> gateway config
@@ -3906,13 +3905,11 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 ### 5. Good/Base/Bad Cases
 - Good: an active Rust route or deployment smoke probe consumes the gateway,
   with a documented rollback flag and Python fallback path.
-- Base: gateway owner is staged and tested, while active Python routes still
-  call the Python executor until route parity and smoke evidence are ready.
+- Base: the active runtime and smoke tests consume the same injected gateway
+  owner with different executor dependencies.
 - Bad: add env flags to `AppConfig` but leave routes to manually rebuild
   production-adapter config.
-- Bad: count Python executor retirement before
-  `execute_chapter_candidate_route_gateway(...)` is consumed by a real active
-  path or smoke probe.
+- Bad: publish a default route-gateway owner that has no real active consumer.
 
 ### 6. Tests Required
 - Unit tests in `chapter_candidate_route_gateway_service.rs` for config
@@ -3957,14 +3954,14 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
   that proves the gateway was consumed.
 - The Python-fallback probe must disable the Rust candidate executor, preserve
   the disabled reason, and keep the rollback boundary observable.
-- Smoke execution must delegate through the route gateway test hook instead of
-  calling the production adapter directly.
+- Smoke execution must delegate through the injected route gateway owner
+  instead of calling the production adapter directly.
 - Runtime state must be updated with whether the smoke path reached Rust or
   Python fallback.
 - The deployment endpoint may expose fake-provider smoke evidence publicly only
   because it does not call the real AI provider or expose user data.
-- This owner does not retire the active generation route until that route
-  consumes the route gateway with route parity and rollback evidence.
+- Smoke evidence does not determine active-route retirement by itself; the
+  active runtime owner and rollback/parity evidence remain authoritative.
 
 ### 4. Validation & Error Matrix
 - Default probes -> exactly two probes: `rust` and `python-fallback`.
@@ -4509,7 +4506,7 @@ for step in success_artifacts.build_success_emission_plan(result) {
   `backend-rs/src/services/chapter_single_generation_write_workflow_service.rs`,
   and `backend-rs/src/services/chapter_single_generation_runtime_state_service.rs`.
 - Expected gateway-aware runtime function:
-  `generate_and_persist_chapter_content_with_candidate_route_gateway(...)`.
+  `generate_and_persist_single_chapter_content_with_candidate_route_gateway(...)`.
 - Active-route smoke owner:
   `backend-rs/src/services/chapter_single_generation_active_gateway_smoke_service.rs`.
 - Active-route smoke endpoint:
@@ -4525,7 +4522,8 @@ for step in success_artifacts.build_success_emission_plan(result) {
 - Default behavior must remain direct single-generation fallback while
   `CHAPTER_CANDIDATE_RUST_EXECUTOR_ENABLED` is false.
 - When the Rust candidate executor is enabled, active Rust stream/background
-  generation must consume `execute_chapter_candidate_route_gateway(...)` before
+  generation must consume
+  `execute_chapter_candidate_route_gateway_with_executor(...)` before
   persistence.
 - Rust executor failure must honor the gateway fallback policy and return to
   the direct single-generation fallback when rollback is enabled.

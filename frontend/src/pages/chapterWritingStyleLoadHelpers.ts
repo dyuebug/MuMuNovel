@@ -1,70 +1,92 @@
 import { message } from 'antd';
-import { writingStyleApi } from '../services/modularApi';
+import {
+  loadCachedProjectWritingStyles,
+  type ProjectWritingStyleCacheEntry,
+} from '../services/projectWritingStyleCache';
 import type { WritingStyle } from '../types';
 
-export type ChapterWritingStylesCacheEntry = {
-  styles: WritingStyle[];
-  defaultStyleId?: number;
+type LoadProjectWritingStyles = (projectId: string) => Promise<{ styles: WritingStyle[] }>;
+type LoadCachedProjectWritingStyles = (
+  projectId: string,
+  loader: () => Promise<ProjectWritingStyleCacheEntry | undefined>,
+) => Promise<ProjectWritingStyleCacheEntry | undefined>;
+
+const loadProjectWritingStyles: LoadProjectWritingStyles = async (projectId) => {
+  const { writingStyleApi } = await import('../services/modules/writingStyles');
+  return writingStyleApi.getProjectStyles(projectId);
 };
+
+const reportWritingStylesLoadError = (error: unknown): void => {
+  console.error('Failed to load writing styles.', error);
+  message.error('Failed to load writing styles.');
+};
+
+function applyWritingStylesToOwner({
+  entry,
+  isOwnerActive,
+  setWritingStyles,
+  setSelectedStyleId,
+  areWritingStylesEqual,
+}: {
+  entry: ProjectWritingStyleCacheEntry | undefined;
+  isOwnerActive: () => boolean;
+  setWritingStyles: (value: WritingStyle[] | ((previousStyles: WritingStyle[]) => WritingStyle[])) => void;
+  setSelectedStyleId: (value: number | undefined | ((previousStyleId: number | undefined) => number | undefined)) => void;
+  areWritingStylesEqual: (leftStyles: WritingStyle[], rightStyles: WritingStyle[]) => boolean;
+}): void {
+  if (!entry || !isOwnerActive()) {
+    return;
+  }
+
+  setWritingStyles((previousStyles) => (
+    areWritingStylesEqual(previousStyles, entry.styles) ? previousStyles : entry.styles
+  ));
+  setSelectedStyleId((previousStyleId) => (
+    previousStyleId === entry.defaultStyleId ? previousStyleId : entry.defaultStyleId
+  ));
+}
 
 export async function loadChapterWritingStyles({
   projectId,
-  writingStylesLoadPromises,
-  writingStylesCache,
   setWritingStyles,
   setSelectedStyleId,
   normalizeWritingStyleOptions,
   areWritingStylesEqual,
+  isOwnerActive,
+  loadProjectStyles = loadProjectWritingStyles,
+  loadCachedStyles = loadCachedProjectWritingStyles,
+  reportLoadError = reportWritingStylesLoadError,
 }: {
   projectId: string;
-  writingStylesLoadPromises: Map<string, Promise<void>>;
-  writingStylesCache: Map<string, ChapterWritingStylesCacheEntry>;
   setWritingStyles: (value: WritingStyle[] | ((previousStyles: WritingStyle[]) => WritingStyle[])) => void;
   setSelectedStyleId: (value: number | undefined | ((previousStyleId: number | undefined) => number | undefined)) => void;
   normalizeWritingStyleOptions: (styles: WritingStyle[]) => WritingStyle[];
   areWritingStylesEqual: (leftStyles: WritingStyle[], rightStyles: WritingStyle[]) => boolean;
+  isOwnerActive: () => boolean;
+  loadProjectStyles?: LoadProjectWritingStyles;
+  loadCachedStyles?: LoadCachedProjectWritingStyles;
+  reportLoadError?: (error: unknown) => void;
 }): Promise<void> {
-  const cachedStyles = writingStylesCache.get(projectId);
-  if (cachedStyles) {
-    setWritingStyles(cachedStyles.styles);
-    setSelectedStyleId(cachedStyles.defaultStyleId);
-    return;
-  }
-
-  const existingPromise = writingStylesLoadPromises.get(projectId);
-  if (existingPromise) {
-    await existingPromise;
-    return;
-  }
-
-  const loadPromise = (async () => {
+  const entry = await loadCachedStyles(projectId, async () => {
     try {
-      const response = await writingStyleApi.getProjectStyles(projectId);
+      const response = await loadProjectStyles(projectId);
       const normalizedStyles = normalizeWritingStyleOptions(response.styles);
-
-      setWritingStyles((previousStyles: WritingStyle[]) => (
-        areWritingStylesEqual(previousStyles, normalizedStyles) ? previousStyles : normalizedStyles
-      ));
-
       const defaultStyle = normalizedStyles.find((style) => style.is_default);
-      setSelectedStyleId((previousStyleId: number | undefined) => (
-        previousStyleId === defaultStyle?.id ? previousStyleId : defaultStyle?.id
-      ));
-
-      writingStylesCache.set(projectId, {
+      return {
         styles: normalizedStyles,
         defaultStyleId: defaultStyle?.id,
-      });
+      };
     } catch (error) {
-      console.error('Failed to load writing styles.', error);
-      message.error('Failed to load writing styles.');
+      reportLoadError(error);
+      return undefined;
     }
-  })();
+  });
 
-  writingStylesLoadPromises.set(projectId, loadPromise);
-  try {
-    await loadPromise;
-  } finally {
-    writingStylesLoadPromises.delete(projectId);
-  }
+  applyWritingStylesToOwner({
+    entry,
+    isOwnerActive,
+    setWritingStyles,
+    setSelectedStyleId,
+    areWritingStylesEqual,
+  });
 }

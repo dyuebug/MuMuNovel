@@ -89,22 +89,6 @@ impl FoundationGenerationError {
             Self::Observer => "foundation_generation_observer_failed",
         }
     }
-
-    pub(crate) const fn user_message(&self) -> &'static str {
-        match self {
-            Self::Cancelled => "基础设定生成已取消",
-            Self::ProjectNotFoundOrAccessDenied => "项目不存在或无权访问",
-            Self::ProjectRead => "加载项目失败",
-            Self::AiConfig => "AI配置失败",
-            Self::TemplateMissing => "INSPIRATION_QUICK_COMPLETE模板未找到",
-            Self::PromptFormat => "基础设定提示词格式化失败",
-            Self::Provider => "基础设定模型调用失败",
-            Self::EmptyResponse => "AI多次返回为空，请稍后重试",
-            Self::InvalidResponse => "AI多次返回了无效的基础设定数据，请稍后重试",
-            Self::IncompleteResponse => "AI多次返回了不完整的基础设定数据，请稍后重试",
-            Self::Observer => "基础设定生成进度输出失败",
-        }
-    }
 }
 
 impl fmt::Display for FoundationGenerationError {
@@ -122,34 +106,6 @@ struct ExistingFoundation {
     theme: Option<String>,
     genre: Vec<String>,
     narrative_perspective: Option<String>,
-}
-
-pub(crate) async fn generate_foundation_for_project<P, PFut, C, CFut, R, RFut>(
-    db: &DatabaseConnection,
-    request: GenerateFoundationForProject<'_>,
-    cancellation_token: Option<&CooperativeCancellationToken>,
-    on_progress: P,
-    on_content: C,
-    on_reasoning: R,
-) -> Result<GeneratedFoundation, FoundationGenerationError>
-where
-    P: FnMut(FoundationGenerationProgress) -> PFut,
-    PFut: Future<Output = Result<(), String>>,
-    C: FnMut(String) -> CFut,
-    CFut: Future<Output = Result<(), String>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<(), String>>,
-{
-    generate_foundation_for_project_with_guidance(
-        db,
-        request,
-        None,
-        cancellation_token,
-        on_progress,
-        on_content,
-        on_reasoning,
-    )
-    .await
 }
 
 pub(crate) async fn generate_foundation_for_project_with_guidance<P, PFut, C, CFut, R, RFut>(
@@ -254,7 +210,7 @@ where
                             .await
                             .map_err(|_| FoundationGenerationError::Observer)?;
                         chunk_count += 1;
-                        if chunk_count % 10 == 0 {
+                        if chunk_count.is_multiple_of(10) {
                             let char_bonus = (accumulated_text.chars().count() as f64
                                 / ESTIMATED_FOUNDATION_OUTPUT_CHARS as f64
                                 * 60.0) as u32;
@@ -425,7 +381,7 @@ fn normalize_genre_value(value: Option<&Value>) -> Vec<String> {
 
 fn normalize_genre_text(value: &str) -> Vec<String> {
     value
-        .split(|character: char| matches!(character, '，' | ',' | '、' | '/' | '|' | '｜'))
+        .split(['，', ',', '、', '/', '|', '｜'])
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(str::to_string)

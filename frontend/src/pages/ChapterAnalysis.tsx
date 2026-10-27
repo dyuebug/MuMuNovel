@@ -10,7 +10,14 @@ import {
 } from '@ant-design/icons';
 import { useParams } from 'react-router-dom';
 import { useStore } from '../store';
-import { api, chapterApi } from '../services/modularApi';
+import { useBackgroundTaskStore, type TrackedBackgroundTask } from '../store/backgroundTasks';
+import {
+  createCompletedTaskRefreshRegistration,
+} from '../features/background-tasks/completedTaskRefresh';
+import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useCompletedTaskRefresh';
+import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
+import { api } from '../services/core/httpClient';
+import { chapterApi } from '../services/modules/chapters';
 import { getAxiosErrorStatus, isRequestCancelledError, silentRequestConfig } from '../services/core/httpClient';
 import type { MemoryAnnotation } from '../components/AnnotatedText';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
@@ -32,8 +39,20 @@ import {
   getWeakestQualityMetric,
 } from '../utils/storyCreationQualitySummary';
 import { designDisplayFont } from '../theme/themeConfig';
+import { getApiErrorMessage } from '../utils/httpError';
 
 const { Title, Paragraph, Text } = Typography;
+const ANALYSIS_AUTOPILOT_REFRESH_KEY_PREFIX = 'background-task-refresh:chapter-analysis-autopilot:';
+const ANALYSIS_AUTOPILOT_REFRESH_RETRY_DELAY_MS = 2_000;
+const analysisAutopilotRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
+  ANALYSIS_AUTOPILOT_REFRESH_KEY_PREFIX,
+  (task) => isNovelAutopilotDataTaskType(task.taskType),
+);
+
+const selectCompletedAnalysisAutopilotRefreshSignature = (
+  tasks: Record<string, TrackedBackgroundTask>,
+  projectId?: string | null,
+) => analysisAutopilotRefreshRegistration.selectSignature(tasks, projectId);
 
 
 const LazyProjectQualityTrendPanel = lazy(() => import('../components/ProjectQualityTrendPanel'));
@@ -166,6 +185,12 @@ const isChapterAnalysisNotFoundError = (error: unknown) => {
   return detail === 'Chapter analysis not found' || (error as Error).message === 'Chapter analysis not found';
 };
 
+interface LoadChapterContentOptions {
+  force?: boolean;
+  silent?: boolean;
+  throwOnError?: boolean;
+}
+
 /**
  * 项目内的章节剧情分析页面
  * 显示章节列表和带标注的章节内容
@@ -173,6 +198,9 @@ const isChapterAnalysisNotFoundError = (error: unknown) => {
 const ChapterAnalysis: React.FC = () => {
   const { projectId } = useParams<{ projectId: string }>();
   const currentProject = useStore((state) => state.currentProject);
+  const completedAutopilotRefreshSignature = useBackgroundTaskStore(
+    (state) => selectCompletedAnalysisAutopilotRefreshSignature(state.tasks, projectId),
+  );
   
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
   const [selectedChapter, setSelectedChapter] = useState<ChapterItem | null>(null);
@@ -206,6 +234,8 @@ const ChapterAnalysis: React.FC = () => {
   const chapterListAbortRef = useRef<AbortController | null>(null);
   const trendRequestIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const activeProjectIdRef = useRef(projectId);
+  activeProjectIdRef.current = projectId;
   const contentLoadingRef = useRef(false);
   const contentScrollResetTimerRef = useRef<number | null>(null);
   const sidebarScrollResetTimerRef = useRef<number | null>(null);
@@ -270,11 +300,18 @@ const ChapterAnalysis: React.FC = () => {
   }, [contentLoading]);
 
   // 加载章节内容和标注
-  const loadChapterContent = useCallback(async (chapterId: string) => {
+  const loadChapterContent = useCallback(async (
+    chapterId: string,
+    options: LoadChapterContentOptions = {},
+  ) => {
     if (!chapterId) {
       return;
     }
-    if (initialChapterRequestRef.current === chapterId && contentLoadingRef.current) {
+    if (
+      !options.force
+      && initialChapterRequestRef.current === chapterId
+      && contentLoadingRef.current
+    ) {
       return;
     }
 
@@ -282,6 +319,10 @@ const ChapterAnalysis: React.FC = () => {
     const abortController = new AbortController();
     chapterLoadAbortRef.current = abortController;
     initialChapterRequestRef.current = chapterId;
+    const isCurrentRequest = () => (
+      !abortController.signal.aborted
+      && chapterLoadAbortRef.current === abortController
+    );
 
     try {
       setContentLoading(true);
@@ -298,7 +339,7 @@ const ChapterAnalysis: React.FC = () => {
 
       const chapterResponse = await api.get(`/chapters/${chapterId}`, requestConfig);
 
-      if (abortController.signal.aborted || chapterLoadAbortRef.current !== abortController) {
+      if (!isCurrentRequest()) {
         return;
       }
 
@@ -311,9 +352,9 @@ const ChapterAnalysis: React.FC = () => {
       )));
       setContentLoading(false);
 
-      void api.get(`/chapters/${chapterId}/annotations`, requestConfig)
-        .then((annotationsResponse) => {
-          if (abortController.signal.aborted || chapterLoadAbortRef.current !== abortController) {
+      const annotationsRequest = api.get(`/chapters/${chapterId}/annotations`, requestConfig)
+        .then(async (annotationsResponse) => {
+          if (!isCurrentRequest()) {
             return;
           }
           const normalizedAnnotationsResponse = (annotationsResponse.data || annotationsResponse) as AnnotationsData;
@@ -325,52 +366,80 @@ const ChapterAnalysis: React.FC = () => {
             return;
           }
 
-          void chapterApi.getChapterAnalysis(chapterId, false, silentRequestConfig(requestConfig))
-            .then((analysisResponse) => {
-              if (abortController.signal.aborted || chapterLoadAbortRef.current !== abortController) {
-                return;
-              }
-              const normalizedAnalysisResponse = analysisResponse && typeof analysisResponse === 'object' && 'data' in analysisResponse
-                ? (analysisResponse as { data?: ChapterAnalysisResponse }).data ?? analysisResponse
-                : analysisResponse;
-              setAnalysisDetail((normalizedAnalysisResponse ?? null) as ChapterAnalysisResponse | null);
-            })
-            .catch((error) => {
-              if (isRequestCancelledError(error) || abortController.signal.aborted) {
-                return;
-              }
-              if (isChapterAnalysisNotFoundError(error)) {
-                setAnalysisDetail(null);
-                return;
-              }
-              console.error('加载章节分析失败，已降级为空数据:', error);
-            });
+          try {
+            const analysisResponse = await chapterApi.getChapterAnalysis(
+              chapterId,
+              false,
+              silentRequestConfig(requestConfig),
+            );
+            if (!isCurrentRequest()) {
+              return;
+            }
+            const normalizedAnalysisResponse = analysisResponse && typeof analysisResponse === 'object' && 'data' in analysisResponse
+              ? (analysisResponse as { data?: ChapterAnalysisResponse }).data ?? analysisResponse
+              : analysisResponse;
+            setAnalysisDetail((normalizedAnalysisResponse ?? null) as ChapterAnalysisResponse | null);
+          } catch (error) {
+            if (isRequestCancelledError(error) || !isCurrentRequest()) {
+              return;
+            }
+            if (isChapterAnalysisNotFoundError(error)) {
+              setAnalysisDetail(null);
+              return;
+            }
+            if (options.throwOnError) {
+              throw error;
+            }
+            console.error('加载章节分析失败，已降级为空数据:', error);
+          }
         })
         .catch((error) => {
-          if (isRequestCancelledError(error) || abortController.signal.aborted) {
+          if (isRequestCancelledError(error) || !isCurrentRequest()) {
             return;
           }
-          console.error('加载章节标注失败，已降级为空数据:', error);
           setAnnotationsLoading(false);
+          if (options.throwOnError) {
+            throw error;
+          }
+          console.error('加载章节标注失败，已降级为空数据:', error);
         });
 
-      void api.get(`/chapters/${chapterId}/navigation`, requestConfig)
+      const navigationRequest = api.get(`/chapters/${chapterId}/navigation`, requestConfig)
         .then((navigationResponse) => {
-          if (abortController.signal.aborted || chapterLoadAbortRef.current !== abortController) {
+          if (!isCurrentRequest()) {
             return;
           }
           setNavigation((navigationResponse.data || navigationResponse) as NavigationData);
           setNavigationLoading(false);
         })
         .catch((error) => {
-          if (isRequestCancelledError(error) || abortController.signal.aborted) {
+          if (isRequestCancelledError(error) || !isCurrentRequest()) {
             return;
           }
-          console.error('加载章节导航失败，已降级为空数据:', error);
           setNavigationLoading(false);
+          if (options.throwOnError) {
+            throw error;
+          }
+          console.error('加载章节导航失败，已降级为空数据:', error);
         });
+
+      const metadataResults = await Promise.allSettled([
+        annotationsRequest,
+        navigationRequest,
+      ]);
+      if (options.throwOnError) {
+        const failures = metadataResults.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected',
+        );
+        if (failures.length) {
+          throw new AggregateError(
+            failures.map((failure) => failure.reason),
+            'Failed to refresh chapter analysis metadata',
+          );
+        }
+      }
     } catch (error) {
-      if (isRequestCancelledError(error) || abortController.signal.aborted) {
+      if (isRequestCancelledError(error) || !isCurrentRequest()) {
         return;
       }
       setAnnotationsData(null);
@@ -378,8 +447,13 @@ const ChapterAnalysis: React.FC = () => {
       setNavigation(null);
       setAnnotationsLoading(false);
       setNavigationLoading(false);
-      console.error('加载章节内容失败:', error);
-      message.error('加载章节内容失败');
+      if (!options.silent) {
+        console.error('加载章节内容失败:', error);
+        message.error('加载章节内容失败');
+      }
+      if (options.throwOnError) {
+        throw error;
+      }
     } finally {
       if (chapterLoadAbortRef.current === abortController) {
         chapterLoadAbortRef.current = null;
@@ -389,6 +463,66 @@ const ChapterAnalysis: React.FC = () => {
       }
     }
   }, [abortPendingChapterLoad]);
+
+  const refreshAutopilotAnalysisData = useCallback(async () => {
+    if (!projectId) {
+      return;
+    }
+
+    abortPendingChapterListLoad();
+    const abortController = new AbortController();
+    chapterListAbortRef.current = abortController;
+    const targetProjectId = projectId;
+    try {
+      const [response, trendResponse] = await Promise.all([
+        api.get(`/chapters/project/${targetProjectId}`, { signal: abortController.signal }),
+        chapterApi.getProjectChapterQualityTrend(targetProjectId, 12),
+      ]);
+      if (
+        abortController.signal.aborted
+        || chapterListAbortRef.current !== abortController
+        || !mountedRef.current
+        || activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
+
+      const data = response.data || response;
+      const chapterList = (data.items || []) as ChapterItem[];
+      setChapters(chapterList);
+      setProjectQualityTrend(trendResponse);
+
+      const selectedChapterId = selectedChapterIdRef.current;
+      const targetChapter = chapterList.find((chapter) => chapter.id === selectedChapterId)
+        ?? chapterList.find((chapter) => chapter.content && chapter.content.trim() !== '');
+      if (!targetChapter) {
+        setSelectedChapter(null);
+        setAnnotationsData(null);
+        setAnalysisDetail(null);
+        return;
+      }
+
+      selectedChapterIdRef.current = targetChapter.id;
+      await loadChapterContent(targetChapter.id, {
+        force: true,
+        silent: true,
+        throwOnError: true,
+      });
+    } finally {
+      if (chapterListAbortRef.current === abortController) {
+        chapterListAbortRef.current = null;
+      }
+    }
+  }, [abortPendingChapterListLoad, loadChapterContent, projectId]);
+
+  useCompletedTaskRefresh({
+    enabled: Boolean(projectId),
+    marker: analysisAutopilotRefreshRegistration.marker,
+    signature: completedAutopilotRefreshSignature,
+    retryDelayMs: ANALYSIS_AUTOPILOT_REFRESH_RETRY_DELAY_MS,
+    refresh: refreshAutopilotAnalysisData,
+    onError: (error) => console.error('刷新自动创作章节分析数据失败:', error),
+  });
 
   useEffect(() => {
     if (!projectId) {
@@ -415,7 +549,6 @@ const ChapterAnalysis: React.FC = () => {
       const trendRequestId = ++trendRequestIdRef.current;
 
       try {
-        setLoading((prev) => prev && chapters.length === 0);
         setTrendLoading(true);
         const response = await api.get(`/chapters/project/${projectId}`, { signal: abortController.signal });
 
@@ -498,7 +631,7 @@ const ChapterAnalysis: React.FC = () => {
     };
   }, [abortPendingChapterListLoad, abortPendingChapterLoad, clearScrollResetTimers]);
 
-  const applyCandidateDraft = async (): Promise<boolean> => {
+  const applyCandidateDraft = useCallback(async (): Promise<boolean> => {
     if (!selectedChapter || !analysisDetail?.candidate_draft) {
       return false;
     }
@@ -543,21 +676,18 @@ const ChapterAnalysis: React.FC = () => {
       return true;
     } catch (error) {
       console.error('Failed to apply candidate draft:', error);
-      const errorMessage = typeof error === 'object' && error !== null && 'response' in error
-        ? ((error as { response?: { data?: { detail?: string } } }).response?.data?.detail || '恢复候选草稿失败')
-        : '恢复候选草稿失败';
-      message.error(errorMessage);
+      message.error(getApiErrorMessage(error, '恢复候选草稿失败'));
       return false;
     } finally {
       setApplyingCandidateDraft(false);
     }
-  };
+  }, [analysisDetail, loadChapterContent, projectId, selectedChapter]);
 
-  const handleApplyCandidateDraft = async () => {
+  const handleApplyCandidateDraft = useCallback(async () => {
     await applyCandidateDraft();
-  };
+  }, [applyCandidateDraft]);
 
-  const handlePreviewCandidateDraftComparison = async () => {
+  const handlePreviewCandidateDraftComparison = useCallback(async () => {
     if (!selectedChapter || !analysisDetail?.candidate_draft) {
       return;
     }
@@ -583,16 +713,13 @@ const ChapterAnalysis: React.FC = () => {
       setCandidateComparisonVisible(true);
     } catch (error) {
       console.error('Failed to load candidate draft detail:', error);
-      const errorMessage = typeof error === 'object' && error !== null && 'response' in error
-        ? ((error as { response?: { data?: { detail?: string } } }).response?.data?.detail || '加载候选稿正文失败')
-        : '加载候选稿正文失败';
-      message.error(errorMessage);
+      message.error(getApiErrorMessage(error, '加载候选稿正文失败'));
     } finally {
       setCandidateComparisonLoading(false);
     }
-  };
+  }, [analysisDetail, selectedChapter]);
 
-  const handleChapterSelect = (chapterId: string) => {
+  const handleChapterSelect = useCallback((chapterId: string) => {
     if (chapterId === selectedChapterIdRef.current || chapterId === initialChapterRequestRef.current) {
       if (isMobile) {
         setChapterListVisible(false);
@@ -603,21 +730,24 @@ const ChapterAnalysis: React.FC = () => {
     if (isMobile) {
       setChapterListVisible(false);
     }
-  };
+  }, [isMobile, loadChapterContent]);
 
-  const handlePreviousChapter = () => {
+  const handlePreviousChapter = useCallback(() => {
     if (navigation?.previous) {
       void loadChapterContent(navigation.previous.id);
     }
-  };
+  }, [loadChapterContent, navigation?.previous]);
 
-  const handleNextChapter = () => {
+  const handleNextChapter = useCallback(() => {
     if (navigation?.next) {
       void loadChapterContent(navigation.next.id);
     }
-  };
+  }, [loadChapterContent, navigation?.next]);
 
-  const handleAnnotationClick = (annotation: MemoryAnnotation, source: 'content' | 'sidebar' = 'content') => {
+  const handleAnnotationClick = useCallback((
+    annotation: MemoryAnnotation,
+    source: 'content' | 'sidebar' = 'content',
+  ) => {
     setActiveAnnotationId(annotation.id);
     
     if (source === 'content') {
@@ -651,110 +781,9 @@ const ChapterAnalysis: React.FC = () => {
         setScrollToContentAnnotation(undefined);
       }, 100);
     }
-  };
+  }, [isMobile]);
 
   const hasAnnotations = annotationsData && annotationsData.annotations.length > 0;
-  const chapterQualityMetrics = analysisDetail?.quality_metrics ?? null;
-  const normalizedChapterQualityMetrics: ChapterQualityMetrics | null = chapterQualityMetrics ? {
-    overall_score: chapterQualityMetrics.overall_score ?? 0,
-    conflict_chain_hit_rate: chapterQualityMetrics.conflict_chain_hit_rate ?? 0,
-    rule_grounding_hit_rate: chapterQualityMetrics.rule_grounding_hit_rate ?? 0,
-    outline_alignment_rate: chapterQualityMetrics.outline_alignment_rate ?? 0,
-    dialogue_naturalness_rate: chapterQualityMetrics.dialogue_naturalness_rate ?? 0,
-    opening_hook_rate: chapterQualityMetrics.opening_hook_rate ?? 0,
-    payoff_chain_rate: chapterQualityMetrics.payoff_chain_rate ?? 0,
-    cliffhanger_rate: chapterQualityMetrics.cliffhanger_rate ?? 0,
-    repair_guidance: chapterQualityMetrics.repair_guidance ?? null,
-  } : null;
-  const checkerResult = analysisDetail?.checker_result ?? null;
-  const draftResult = analysisDetail?.auto_revision_draft ?? null;
-  const candidateDraft = analysisDetail?.candidate_draft ?? null;
-  const candidateSelection = candidateDraft?.candidate_selection ?? null;
-  const candidateRepairTargets = candidateDraft?.repair_targets ?? [];
-  const candidatePreserveStrengths = candidateDraft?.preserve_strengths ?? [];
-  const candidateFailedMetricLabels = (candidateDraft?.failed_metrics ?? [])
-    .map((item) => item.label)
-    .filter((label): label is string => Boolean(label));
-  const candidateApplyRisk = candidateDraft?.apply_risk ?? null;
-  const candidateApplyRiskItems = candidateApplyRisk?.items ?? [];
-  const candidateDraftStateLabel = !candidateDraft
-    ? ''
-    : (!candidateDraft.can_apply
-      ? '仅预览'
-      : (candidateDraft.is_stale ? '已过期' : '可恢复'));
-  const candidateSourceLabel = !candidateDraft
-    ? ''
-    : (candidateDraft.source === 'batch'
-      ? '批量生成'
-      : (candidateDraft.source === 'chapter' ? '单章生成' : candidateDraft.source));
-  const candidateSelectionSummaryItems = candidateDraft ? [
-    { label: '状态', value: candidateDraftStateLabel, color: !candidateDraft.can_apply ? 'gold' : (candidateDraft.is_stale ? 'gold' : 'green') },
-    { label: '来源', value: candidateSourceLabel },
-    { label: '草稿字数', value: `${candidateDraft.word_count}` },
-    ...(candidateSelection?.candidate_index && candidateSelection?.candidate_count
-      ? [{ label: '候选位次', value: `${candidateSelection.candidate_index}/${candidateSelection.candidate_count}` }]
-      : []),
-    ...(typeof candidateSelection?.selection_score === 'number'
-      ? [{ label: '选择分', value: `${candidateSelection.selection_score.toFixed(1)}` }]
-      : []),
-    ...(candidateSelection?.generation_path
-      ? [{ label: '生成路径', value: getCandidateGenerationPathLabel(candidateSelection.generation_path) }]
-      : []),
-    ...(candidateSelection?.attempt_kind
-      ? [{ label: '尝试类型', value: getCandidateAttemptKindLabel(candidateSelection.attempt_kind) }]
-      : []),
-    ...(candidateSelection?.winner_candidate_index
-      ? [{ label: '胜出候选', value: `${candidateSelection.winner_candidate_index}` }]
-      : []),
-  ] : [];
-  const weakestQualityMetric = normalizedChapterQualityMetrics ? getWeakestQualityMetric(normalizedChapterQualityMetrics) : null;
-  const qualityRepairGuidance = getRepairGuidanceDisplay(normalizedChapterQualityMetrics?.repair_guidance ?? null);
-  const qualityRepairWeakestMetricHint = formatRepairWeakestMetricHint(qualityRepairGuidance);
-  const qualityMetricItems = normalizedChapterQualityMetrics ? getQualityMetricItems(normalizedChapterQualityMetrics) : [];
-  const qualityProfileItems = getQualityProfileDisplayItems(
-    analysisDetail?.quality_profile_summary
-      ?? checkerResult?.quality_profile_summary
-      ?? draftResult?.quality_profile_summary
-      ?? null,
-  );
-  const checkerPriorityActions = checkerResult?.priority_actions ?? [];
-  const checkerIssues = checkerResult?.issues ?? [];
-  const checkerCriticalCount = checkerResult?.severity_counts?.critical ?? 0;
-  const checkerMajorCount = checkerResult?.severity_counts?.major ?? 0;
-  const checkerMinorCount = checkerResult?.severity_counts?.minor ?? 0;
-  const checkerIssueTotal = checkerIssues.length;
-  const draftUnresolvedIssues = draftResult?.unresolved_issues ?? [];
-  const draftPriorityIssueCount = draftResult?.priority_issue_count ?? ((draftResult?.critical_count ?? 0) + (draftResult?.major_count ?? 0));
-  const draftAppliedIssueCount = draftResult?.applied_issue_count ?? draftResult?.applied_critical_count ?? 0;
-  const hasQualityRepairBreakdown = Boolean(
-    qualityRepairGuidance && (
-      qualityRepairGuidance.repairTargets.length > 0
-      || qualityRepairGuidance.preserveStrengths.length > 0
-      || qualityRepairGuidance.focusAreas.length > 0
-    ),
-  );
-  const qualityAcceptanceSummaryItems = normalizedChapterQualityMetrics ? [
-    { label: '综合得分', value: `${normalizedChapterQualityMetrics.overall_score.toFixed(1)}`, color: getOverallScoreColor(normalizedChapterQualityMetrics.overall_score) },
-    ...(weakestQualityMetric
-      ? [{
-          label: '最弱项',
-          value: `${weakestQualityMetric.label} ${weakestQualityMetric.value}%`,
-          color: getMetricRateColor(weakestQualityMetric.value),
-        }]
-      : []),
-    {
-      label: '生成时间',
-      value: chapterQualityMetrics?.generated_at ? new Date(chapterQualityMetrics.generated_at).toLocaleString() : '尚未生成',
-    },
-  ] : [];
-  const hasQualityAcceptanceData = Boolean(
-    normalizedChapterQualityMetrics
-    || checkerResult
-    || draftResult
-    || candidateDraft
-    || qualityProfileItems.length > 0,
-  );
-  const qualityAcceptancePending = contentMetaLoading && !hasQualityAcceptanceData;
   const showMissingAnalysisAlert = !annotationsLoading && !contentMetaLoading && !hasAnnotations;
   const annotationSummaryText = useMemo(() => {
     if (!hasAnnotations || !annotationsData) {
@@ -979,8 +1008,121 @@ const ChapterAnalysis: React.FC = () => {
     token.colorTextTertiary,
   ]);
 
-  const qualityAcceptanceCardNode = useMemo(() => (
-    <Card
+  const qualityAcceptanceCardNode = useMemo(() => {
+    const chapterQualityMetrics = analysisDetail?.quality_metrics ?? null;
+    const normalizedChapterQualityMetrics: ChapterQualityMetrics | null = chapterQualityMetrics ? {
+      overall_score: chapterQualityMetrics.overall_score ?? 0,
+      conflict_chain_hit_rate: chapterQualityMetrics.conflict_chain_hit_rate ?? 0,
+      rule_grounding_hit_rate: chapterQualityMetrics.rule_grounding_hit_rate ?? 0,
+      outline_alignment_rate: chapterQualityMetrics.outline_alignment_rate ?? 0,
+      dialogue_naturalness_rate: chapterQualityMetrics.dialogue_naturalness_rate ?? 0,
+      opening_hook_rate: chapterQualityMetrics.opening_hook_rate ?? 0,
+      payoff_chain_rate: chapterQualityMetrics.payoff_chain_rate ?? 0,
+      cliffhanger_rate: chapterQualityMetrics.cliffhanger_rate ?? 0,
+      repair_guidance: chapterQualityMetrics.repair_guidance ?? null,
+    } : null;
+    const checkerResult = analysisDetail?.checker_result ?? null;
+    const draftResult = analysisDetail?.auto_revision_draft ?? null;
+    const candidateDraft = analysisDetail?.candidate_draft ?? null;
+    const candidateSelection = candidateDraft?.candidate_selection ?? null;
+    const candidateRepairTargets = candidateDraft?.repair_targets ?? [];
+    const candidatePreserveStrengths = candidateDraft?.preserve_strengths ?? [];
+    const candidateFailedMetricLabels = (candidateDraft?.failed_metrics ?? [])
+      .map((item) => item.label)
+      .filter((label): label is string => Boolean(label));
+    const candidateApplyRisk = candidateDraft?.apply_risk ?? null;
+    const candidateApplyRiskItems = candidateApplyRisk?.items ?? [];
+    const candidateDraftStateLabel = !candidateDraft
+      ? ''
+      : (!candidateDraft.can_apply
+        ? '仅预览'
+        : (candidateDraft.is_stale ? '已过期' : '可恢复'));
+    const candidateSourceLabel = !candidateDraft
+      ? ''
+      : (candidateDraft.source === 'batch'
+        ? '批量生成'
+        : (candidateDraft.source === 'chapter' ? '单章生成' : candidateDraft.source));
+    const candidateSelectionSummaryItems = candidateDraft ? [
+      { label: '状态', value: candidateDraftStateLabel, color: !candidateDraft.can_apply ? 'gold' : (candidateDraft.is_stale ? 'gold' : 'green') },
+      { label: '来源', value: candidateSourceLabel },
+      { label: '草稿字数', value: `${candidateDraft.word_count}` },
+      ...(candidateSelection?.candidate_index && candidateSelection?.candidate_count
+        ? [{ label: '候选位次', value: `${candidateSelection.candidate_index}/${candidateSelection.candidate_count}` }]
+        : []),
+      ...(typeof candidateSelection?.selection_score === 'number'
+        ? [{ label: '选择分', value: `${candidateSelection.selection_score.toFixed(1)}` }]
+        : []),
+      ...(candidateSelection?.generation_path
+        ? [{ label: '生成路径', value: getCandidateGenerationPathLabel(candidateSelection.generation_path) }]
+        : []),
+      ...(candidateSelection?.attempt_kind
+        ? [{ label: '尝试类型', value: getCandidateAttemptKindLabel(candidateSelection.attempt_kind) }]
+        : []),
+      ...(candidateSelection?.winner_candidate_index
+        ? [{ label: '胜出候选', value: `${candidateSelection.winner_candidate_index}` }]
+        : []),
+    ] : [];
+    const weakestQualityMetric = normalizedChapterQualityMetrics
+      ? getWeakestQualityMetric(normalizedChapterQualityMetrics)
+      : null;
+    const qualityRepairGuidance = getRepairGuidanceDisplay(
+      normalizedChapterQualityMetrics?.repair_guidance ?? null,
+    );
+    const qualityRepairWeakestMetricHint = formatRepairWeakestMetricHint(qualityRepairGuidance);
+    const qualityMetricItems = normalizedChapterQualityMetrics
+      ? getQualityMetricItems(normalizedChapterQualityMetrics)
+      : [];
+    const qualityProfileItems = getQualityProfileDisplayItems(
+      analysisDetail?.quality_profile_summary
+        ?? checkerResult?.quality_profile_summary
+        ?? draftResult?.quality_profile_summary
+        ?? null,
+    );
+    const checkerPriorityActions = checkerResult?.priority_actions ?? [];
+    const checkerIssues = checkerResult?.issues ?? [];
+    const checkerCriticalCount = checkerResult?.severity_counts?.critical ?? 0;
+    const checkerMajorCount = checkerResult?.severity_counts?.major ?? 0;
+    const checkerMinorCount = checkerResult?.severity_counts?.minor ?? 0;
+    const checkerIssueTotal = checkerIssues.length;
+    const draftUnresolvedIssues = draftResult?.unresolved_issues ?? [];
+    const draftPriorityIssueCount = draftResult?.priority_issue_count
+      ?? ((draftResult?.critical_count ?? 0) + (draftResult?.major_count ?? 0));
+    const draftAppliedIssueCount = draftResult?.applied_issue_count
+      ?? draftResult?.applied_critical_count
+      ?? 0;
+    const hasQualityRepairBreakdown = Boolean(
+      qualityRepairGuidance && (
+        qualityRepairGuidance.repairTargets.length > 0
+        || qualityRepairGuidance.preserveStrengths.length > 0
+        || qualityRepairGuidance.focusAreas.length > 0
+      ),
+    );
+    const qualityAcceptanceSummaryItems = normalizedChapterQualityMetrics ? [
+      { label: '综合得分', value: `${normalizedChapterQualityMetrics.overall_score.toFixed(1)}`, color: getOverallScoreColor(normalizedChapterQualityMetrics.overall_score) },
+      ...(weakestQualityMetric
+        ? [{
+            label: '最弱项',
+            value: `${weakestQualityMetric.label} ${weakestQualityMetric.value}%`,
+            color: getMetricRateColor(weakestQualityMetric.value),
+          }]
+        : []),
+      {
+        label: '生成时间',
+        value: chapterQualityMetrics?.generated_at
+          ? new Date(chapterQualityMetrics.generated_at).toLocaleString()
+          : '尚未生成',
+      },
+    ] : [];
+    const hasQualityAcceptanceData = Boolean(
+      normalizedChapterQualityMetrics
+      || checkerResult
+      || draftResult
+      || candidateDraft
+      || qualityProfileItems.length > 0,
+    );
+    const qualityAcceptancePending = contentMetaLoading && !hasQualityAcceptanceData;
+
+    return <Card
       title="质量验收"
       size={isMobile ? 'small' : 'default'}
       style={{ marginBottom: 16 }}
@@ -1243,40 +1385,15 @@ const ChapterAnalysis: React.FC = () => {
           )}
         </>
       )}
-    </Card>
-  ), [
-    analysisDetail?.checker_created_at,
+    </Card>;
+  }, [
+    analysisDetail,
     applyingCandidateDraft,
-    candidateApplyRisk,
-    candidateApplyRiskItems,
     candidateComparisonLoading,
-    candidateDraft,
-    candidateFailedMetricLabels,
-    candidatePreserveStrengths,
-    candidateRepairTargets,
-    candidateSelectionSummaryItems,
-    checkerCriticalCount,
-    checkerIssueTotal,
-    checkerMajorCount,
-    checkerMinorCount,
-    checkerPriorityActions,
-    checkerResult,
-    draftAppliedIssueCount,
-    draftPriorityIssueCount,
-    draftResult,
-    draftUnresolvedIssues,
+    contentMetaLoading,
     handleApplyCandidateDraft,
     handlePreviewCandidateDraftComparison,
-    hasQualityAcceptanceData,
-    hasQualityRepairBreakdown,
     isMobile,
-    normalizedChapterQualityMetrics,
-    qualityAcceptancePending,
-    qualityAcceptanceSummaryItems,
-    qualityMetricItems,
-    qualityProfileItems,
-    qualityRepairGuidance,
-    qualityRepairWeakestMetricHint,
     token.colorTextTertiary,
   ]);
 

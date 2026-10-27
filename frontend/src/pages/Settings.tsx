@@ -34,7 +34,7 @@ import {
   SaveOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
-import { settingsApi } from '../services/modularApi';
+import { settingsApi } from '../services/modules/settings';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { designDisplayFont } from '../theme/themeConfig';
 import type {

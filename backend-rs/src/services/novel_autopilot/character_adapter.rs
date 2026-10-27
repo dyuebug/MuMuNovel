@@ -52,7 +52,7 @@ impl CharacterAdapterError {
 pub(crate) enum CharacterAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -230,7 +230,7 @@ pub(crate) async fn execute_character_design_step(
     });
     Ok(CharacterAdapterOutcome::StepCompleted {
         result,
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 fn character_commit(generated: &GeneratedCharacterGraph) -> Option<NovelAutopilotCharacterCommit> {
@@ -354,12 +354,7 @@ async fn finish_waiting_human(
 ) -> Result<CharacterAdapterOutcome, CharacterAdapterError> {
     let terminal = NovelAutopilotRepository::complete_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         terminal_status,
         NovelAutopilotStepTerminalPatch {
             result_digest,

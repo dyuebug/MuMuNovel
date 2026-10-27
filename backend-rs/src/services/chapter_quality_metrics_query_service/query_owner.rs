@@ -1,7 +1,7 @@
 use chrono::NaiveDateTime;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::models::{chapter, chapter_draft_attempt, generation_history};
 use crate::services::chapter_access_service::load_accessible_chapter;
@@ -333,17 +333,17 @@ pub async fn load_latest_quality_metric_records_for_chapter_ids(
     let histories = generation_history::Entity::find()
         .filter(generation_history::Column::ChapterId.is_in(normalized_ids.clone()))
         .order_by_desc(generation_history::Column::CreatedAt)
+        .order_by_desc(generation_history::Column::Id)
         .all(db)
         .await
         .map_err(|error| error.to_string())?;
 
     let mut records_by_chapter = HashMap::new();
-    let mut seen = HashSet::new();
     for history in histories {
         let Some(chapter_id) = history.chapter_id.clone() else {
             continue;
         };
-        if !seen.insert(chapter_id.clone()) {
+        if records_by_chapter.contains_key(&chapter_id) {
             continue;
         }
         let Some(record) = ResolvedQualityMetricsSource::history_metrics(&history) else {
@@ -473,6 +473,7 @@ fn build_chapter_quality_metrics_query_owner_contract() -> Value {
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDateTime;
+    use sea_orm::{ConnectionTrait, Database, EntityTrait, IntoActiveModel, Schema};
     use serde_json::{json, Value};
 
     use crate::models::{chapter_draft_attempt, generation_history};
@@ -481,7 +482,8 @@ mod tests {
 
     use super::{
         build_chapter_analysis_quality_fragments, build_chapter_quality_metrics_fragments,
-        build_chapter_quality_metrics_query_owner_contract, ChapterQualityMetricsFragments,
+        build_chapter_quality_metrics_query_owner_contract,
+        load_latest_quality_metric_records_for_chapter_ids, ChapterQualityMetricsFragments,
         LoadChapterQualityMetricsPayloadError, ResolvedQualityMetricsSource,
     };
     use crate::services::chapter_generation_history_payload_service::build_generated_chapter_history_payload_with_quality_metrics;
@@ -573,6 +575,74 @@ mod tests {
             contract["rollback_boundary"],
             "chapter_quality_metrics_query_service_is_rust_owned_surviving_generation_history_and_chapter_draft_attempt_python_files_remain_shared_metadata_registration_and_regression_reference_only"
         );
+    }
+
+    #[tokio::test]
+    async fn should_skip_sparse_latest_history_and_use_stable_latest_usable_metrics() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect sqlite memory db");
+        let schema = Schema::new(sea_orm::DatabaseBackend::Sqlite);
+        let builder = db.get_database_backend();
+        db.execute(builder.build(&schema.create_table_from_entity(generation_history::Entity)))
+            .await
+            .expect("create history table");
+
+        let usable_created_at =
+            NaiveDateTime::parse_from_str("2026-05-17T12:30:45", "%Y-%m-%dT%H:%M:%S")
+                .expect("usable created_at");
+        let sparse_created_at =
+            NaiveDateTime::parse_from_str("2026-05-18T12:30:45", "%Y-%m-%dT%H:%M:%S")
+                .expect("sparse created_at");
+        for history in [
+            generation_history::Model {
+                id: "history-usable-a".to_string(),
+                project_id: "project-1".to_string(),
+                chapter_id: Some("chapter-1".to_string()),
+                prompt: None,
+                generated_content: Some(json!({"quality_metrics": {"score": 81}}).to_string()),
+                model: None,
+                tokens_used: None,
+                generation_time: None,
+                created_at: Some(usable_created_at),
+            },
+            generation_history::Model {
+                id: "history-usable-b".to_string(),
+                project_id: "project-1".to_string(),
+                chapter_id: Some("chapter-1".to_string()),
+                prompt: None,
+                generated_content: Some(json!({"quality_metrics": {"score": 87}}).to_string()),
+                model: None,
+                tokens_used: None,
+                generation_time: None,
+                created_at: Some(usable_created_at),
+            },
+            generation_history::Model {
+                id: "history-sparse".to_string(),
+                project_id: "project-1".to_string(),
+                chapter_id: Some("chapter-1".to_string()),
+                prompt: None,
+                generated_content: Some(json!({"attempt_state": "applied"}).to_string()),
+                model: None,
+                tokens_used: None,
+                generation_time: None,
+                created_at: Some(sparse_created_at),
+            },
+        ] {
+            generation_history::Entity::insert(history.into_active_model())
+                .exec(&db)
+                .await
+                .expect("insert history");
+        }
+
+        let records =
+            load_latest_quality_metric_records_for_chapter_ids(&db, &["chapter-1".to_string()])
+                .await
+                .expect("load latest usable metrics");
+        let record = records.get("chapter-1").expect("chapter metrics");
+
+        assert_eq!(record.history_id, "history-usable-b");
+        assert_eq!(record.latest_quality_metrics["score"], 87);
     }
 
     fn history(id: &str, metrics: Option<Value>) -> generation_history::Model {

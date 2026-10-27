@@ -49,7 +49,7 @@ impl OutlineExpansionAdapterError {
 pub(crate) enum OutlineExpansionAdapterOutcome {
     StepCompleted {
         result: Value,
-        run: novel_autopilot_run::Model,
+        run: Box<novel_autopilot_run::Model>,
     },
     WaitingHuman {
         result: Value,
@@ -263,7 +263,7 @@ pub(crate) async fn execute_outline_expansion_step(
             "model": model,
             "result_digest": committed.step.result_digest,
         }),
-        run: committed.run,
+        run: Box::new(committed.run),
     })
 }
 
@@ -301,47 +301,6 @@ fn expansion_commit(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expansion_commit_preserves_normalized_plan() {
-        let plan = json!({
-            "outline_id": "outline-1",
-            "sub_index": 1,
-            "title": "第一章",
-            "plot_summary": "主角进入遗迹。",
-            "narrative_goal": "建立冲突",
-            "key_events": ["进入遗迹"],
-            "character_focus": ["主角"],
-            "estimated_words": 3000,
-        });
-        let generated = GeneratedOutlineExpansion {
-            project_id: "project-1".to_string(),
-            outline_id: "outline-1".to_string(),
-            chapter_plans: vec![plan.clone()],
-            provider: "mock".to_string(),
-            model: "mock-model".to_string(),
-            result_digest: "sha256:test".to_string(),
-        };
-
-        let commit = expansion_commit(&generated).expect("normalized plan should commit");
-
-        assert_eq!(commit.outline_id, "outline-1");
-        assert_eq!(commit.result_digest, "sha256:test");
-        assert_eq!(commit.chapters.len(), 1);
-        assert_eq!(commit.chapters[0].title, "第一章");
-        assert_eq!(commit.chapters[0].summary, "主角进入遗迹。");
-        assert_eq!(commit.chapters[0].sub_index, 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&commit.chapters[0].expansion_plan)
-                .expect("serialized expansion plan"),
-            plan
-        );
-    }
-}
-
 async fn finish_waiting_human(
     db: &DatabaseConnection,
     record: &TaskRecord,
@@ -353,12 +312,7 @@ async fn finish_waiting_human(
 ) -> Result<OutlineExpansionAdapterOutcome, OutlineExpansionAdapterError> {
     let terminal = NovelAutopilotRepository::complete_step(
         db,
-        &claimed.step.id,
-        &record.user_id,
-        claimed.run.version,
-        claimed.run.epoch,
-        &step.step_key,
-        Some(&record.task_id),
+        claimed.execution_fence(&record.user_id, &step.step_key, Some(&record.task_id)),
         terminal_status,
         NovelAutopilotStepTerminalPatch {
             result_digest,
@@ -400,5 +354,46 @@ fn ensure_not_cancelled(
         Err(OutlineExpansionAdapterError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_commit_preserves_normalized_plan() {
+        let plan = json!({
+            "outline_id": "outline-1",
+            "sub_index": 1,
+            "title": "第一章",
+            "plot_summary": "主角进入遗迹。",
+            "narrative_goal": "建立冲突",
+            "key_events": ["进入遗迹"],
+            "character_focus": ["主角"],
+            "estimated_words": 3000,
+        });
+        let generated = GeneratedOutlineExpansion {
+            project_id: "project-1".to_string(),
+            outline_id: "outline-1".to_string(),
+            chapter_plans: vec![plan.clone()],
+            provider: "mock".to_string(),
+            model: "mock-model".to_string(),
+            result_digest: "sha256:test".to_string(),
+        };
+
+        let commit = expansion_commit(&generated).expect("normalized plan should commit");
+
+        assert_eq!(commit.outline_id, "outline-1");
+        assert_eq!(commit.result_digest, "sha256:test");
+        assert_eq!(commit.chapters.len(), 1);
+        assert_eq!(commit.chapters[0].title, "第一章");
+        assert_eq!(commit.chapters[0].summary, "主角进入遗迹。");
+        assert_eq!(commit.chapters[0].sub_index, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&commit.chapters[0].expansion_plan)
+                .expect("serialized expansion plan"),
+            plan
+        );
     }
 }

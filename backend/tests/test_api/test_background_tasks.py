@@ -9,7 +9,6 @@ from tests.test_support import (
 )
 
 
-pytestmark = pytest.mark.asyncio
 
 
 async def test_should_default_enable_mcp_true_for_career_background_task(monkeypatch, test_db: AsyncSession):

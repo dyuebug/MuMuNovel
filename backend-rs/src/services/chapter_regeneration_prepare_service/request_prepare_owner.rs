@@ -405,6 +405,7 @@ impl FullChapterRegenerationStreamRequest {
         self.version_note.as_deref()
     }
 
+    #[cfg(test)]
     pub fn auto_apply(&self) -> bool {
         self.auto_apply
     }
@@ -689,7 +690,7 @@ impl PartialRegenerationLengthMode {
                         format!("默认按接近原文长度处理，原文约 {} 字", original_word_count)
                     }),
                 target_words: target_word_count
-                    .unwrap_or_else(|| (original_word_count as f64 * 1.5) as usize),
+                    .unwrap_or((original_word_count as f64 * 1.5) as usize),
             },
             PartialRegenerationLengthMode::Similar => {
                 let min_words = (original_word_count as f64 * 0.8) as usize;

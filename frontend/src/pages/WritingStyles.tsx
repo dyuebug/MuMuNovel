@@ -25,7 +25,7 @@ import {
   BookOutlined,
 } from '@ant-design/icons';
 import { useStore } from '../store';
-import { writingStyleApi } from '../services/modularApi';
+import { writingStyleApi } from '../services/modules/writingStyles';
 import type { WritingStyle, WritingStyleCreate, WritingStyleUpdate } from '../types';
 import { designDisplayFont } from '../theme/themeConfig';
 
