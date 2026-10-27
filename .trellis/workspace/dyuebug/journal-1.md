@@ -662,3 +662,36 @@ Persist scoped chapter-repair retry candidates and quality feedback atomically, 
 ### Next Steps
 
 - None - task complete
+
+
+## Session 6: Inspiration intent and preference continuity repair
+
+**Date**: 2026-10-27
+**Task**: Inspiration intent and preference continuity repair
+**Branch**: `dev`
+
+### Summary
+
+Committed inspiration prompt/rendering repairs, bounded preferences and candidate history, truthful research labels, and retry/manual/background recovery fixes. Validation: 20 Rust inspiration tests and 20 browser regressions passed; frontend build/lint and Rust check/rustfmt passed. Real-model creative comparison not run. Only this task was archived; unrelated untracked files preserved; no push or deployment.
+
+### Main Changes
+
+(Add details)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `abd84e3258fb279e74d21c3c41001b4acce5371d` | (see git log) |
+
+### Testing
+
+- [OK] (Add test results)
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
