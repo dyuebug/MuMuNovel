@@ -1,5 +1,8 @@
 # 11 - Novel Generation Quality Roadmap
 
+> This proposal predates the Rust runtime. For active owners and validation, see the [architecture roadmap](architecture/evolution.zh-CN.md) and [chapter quality guide](12-novel-quality-runtime-architecture.zh-CN.md). Python examples describe the original implementation.
+
+
 > Chinese summary: [11-novel-quality-roadmap.zh-CN.md](./11-novel-quality-roadmap.zh-CN.md)
 
 ## Objective

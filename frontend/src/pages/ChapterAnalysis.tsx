@@ -18,11 +18,12 @@ import { useCompletedTaskRefresh } from '../features/background-tasks/hooks/useC
 import { isNovelAutopilotDataTaskType } from '../features/novel-autopilot/backgroundTaskSync';
 import { api } from '../services/core/httpClient';
 import { chapterApi } from '../services/modules/chapters';
+import { hasChapterContent } from '../features/chapters/chapterContent';
 import { getAxiosErrorStatus, isRequestCancelledError, silentRequestConfig } from '../services/core/httpClient';
 import type { MemoryAnnotation } from '../components/AnnotatedText';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import WorkflowEntryFallback from '../components/WorkflowEntryFallback';
-import type { ChapterAnalysisResponse, ChapterCandidateDraftQualityHighlights, ChapterQualityMetrics, ProjectChapterQualityTrendResponse } from '../types';
+import type { Chapter, ChapterAnalysisResponse, ChapterCandidateDraftQualityHighlights, ChapterQualityMetrics, ProjectChapterQualityTrendResponse } from '../types';
 import {
   renderCompactFactCard,
   renderCompactFactGrid,
@@ -60,30 +61,15 @@ const LazyChapterContentComparison = lazy(() => import('../components/ChapterCon
 const LazyAnnotatedText = lazy(() => import('../components/AnnotatedText'));
 const LazyMemorySidebar = lazy(() => import('../components/MemorySidebar'));
 
-const toChapterItem = (chapter: {
-  id: string;
-  chapter_number: number;
-  title: string;
-  content?: string | null;
-  word_count?: number | null;
-  status?: string | null;
-}): ChapterItem => ({
+type ChapterItem = Pick<Chapter, 'id' | 'chapter_number' | 'title' | 'word_count' | 'has_content'>;
+
+const toChapterItem = (chapter: Chapter): ChapterItem => ({
   id: chapter.id,
   chapter_number: chapter.chapter_number,
   title: chapter.title,
-  content: chapter.content ?? '',
+  has_content: hasChapterContent(chapter),
   word_count: chapter.word_count ?? 0,
-  status: chapter.status ?? 'draft',
 });
-
-interface ChapterItem {
-  id: string;
-  chapter_number: number;
-  title: string;
-  content: string;
-  word_count: number;
-  status: string;
-}
 
 interface AnnotationsData {
   chapter_id: string;
@@ -203,7 +189,7 @@ const ChapterAnalysis: React.FC = () => {
   );
   
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
-  const [selectedChapter, setSelectedChapter] = useState<ChapterItem | null>(null);
+  const [selectedChapter, setSelectedChapter] = useState<Chapter | null>(null);
   const [annotationsData, setAnnotationsData] = useState<AnnotationsData | null>(null);
   const [analysisDetail, setAnalysisDetail] = useState<ChapterAnalysisResponse | null>(null);
   const [projectQualityTrend, setProjectQualityTrend] = useState<ProjectChapterQualityTrendResponse | null>(null);
@@ -337,18 +323,15 @@ const ChapterAnalysis: React.FC = () => {
       setCandidateComparisonWordCount(0);
       const requestConfig = { signal: abortController.signal };
 
-      const chapterResponse = await api.get(`/chapters/${chapterId}`, requestConfig);
+      const chapter = await chapterApi.getChapter(chapterId, requestConfig);
 
       if (!isCurrentRequest()) {
         return;
       }
 
-      const normalizedChapterResponse = chapterResponse.data || chapterResponse;
-      setSelectedChapter(normalizedChapterResponse);
+      setSelectedChapter(chapter);
       setChapters((prev) => prev.map((item) => (
-        item.id === normalizedChapterResponse.id
-          ? { ...item, ...normalizedChapterResponse }
-          : item
+        item.id === chapter.id ? toChapterItem(chapter) : item
       )));
       setContentLoading(false);
 
@@ -474,8 +457,8 @@ const ChapterAnalysis: React.FC = () => {
     chapterListAbortRef.current = abortController;
     const targetProjectId = projectId;
     try {
-      const [response, trendResponse] = await Promise.all([
-        api.get(`/chapters/project/${targetProjectId}`, { signal: abortController.signal }),
+      const [summaries, trendResponse] = await Promise.all([
+        chapterApi.getChapterSummaries(targetProjectId, { signal: abortController.signal }),
         chapterApi.getProjectChapterQualityTrend(targetProjectId, 12),
       ]);
       if (
@@ -487,14 +470,13 @@ const ChapterAnalysis: React.FC = () => {
         return;
       }
 
-      const data = response.data || response;
-      const chapterList = (data.items || []) as ChapterItem[];
+      const chapterList = summaries.map(toChapterItem);
       setChapters(chapterList);
       setProjectQualityTrend(trendResponse);
 
       const selectedChapterId = selectedChapterIdRef.current;
       const targetChapter = chapterList.find((chapter) => chapter.id === selectedChapterId)
-        ?? chapterList.find((chapter) => chapter.content && chapter.content.trim() !== '');
+        ?? chapterList.find(hasChapterContent);
       if (!targetChapter) {
         setSelectedChapter(null);
         setAnnotationsData(null);
@@ -550,21 +532,19 @@ const ChapterAnalysis: React.FC = () => {
 
       try {
         setTrendLoading(true);
-        const response = await api.get(`/chapters/project/${projectId}`, { signal: abortController.signal });
+        const summaries = await chapterApi.getChapterSummaries(projectId, { signal: abortController.signal });
 
         if (abortController.signal.aborted || chapterListAbortRef.current !== abortController) {
           return;
         }
-        // API 拦截器已经解析了 response.data，所以直接使用
-        const data = response.data || response;
-        const chapterList = (data.items || []) as ChapterItem[];
+        const chapterList = summaries.map(toChapterItem);
         setChapters(chapterList);
 
         const currentSelectedChapterId = selectedChapterIdRef.current;
         const hasSelectedChapterInList = currentSelectedChapterId
           ? chapterList.some((chapter) => chapter.id === currentSelectedChapterId)
           : false;
-        const firstChapterWithContent = chapterList.find((ch: ChapterItem) => ch.content && ch.content.trim() !== '');
+        const firstChapterWithContent = chapterList.find(hasChapterContent);
         if (
           firstChapterWithContent
           && (!currentSelectedChapterId || !hasSelectedChapterInList)
@@ -833,7 +813,7 @@ const ChapterAnalysis: React.FC = () => {
               )}
               description={(
                 <Space size={4}>
-                  <Tag color={chapter.content && chapter.content.trim() !== '' ? 'success' : 'default'}>
+                  <Tag color={hasChapterContent(chapter) ? 'success' : 'default'}>
                     {chapter.word_count || 0}字
                   </Tag>
                 </Space>
@@ -1443,7 +1423,7 @@ const ChapterAnalysis: React.FC = () => {
                   })}
                 >
                   <LazyAnnotatedText
-                    content={selectedChapter.content}
+                    content={selectedChapter.content ?? ''}
                     annotations={annotationsData.annotations}
                     onAnnotationClick={(annotation) => handleAnnotationClick(annotation, 'content')}
                     activeAnnotationId={activeAnnotationId}

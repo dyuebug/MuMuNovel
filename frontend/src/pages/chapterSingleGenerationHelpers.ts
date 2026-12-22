@@ -38,6 +38,7 @@ export type GenerateChapterContentStream = (
   storyPreserveStrengths?: string[],
   onChunk?: (content: string) => void,
   onReasoningChunk?: (content: string) => void,
+  isSessionActive?: () => boolean,
 ) => Promise<GenerateChapterContentStreamResult>;
 
 export interface SingleStoryPresetStateLike {
@@ -164,14 +165,15 @@ export function trackSingleChapterGenerationResult({
   setChapterQualityRefreshToken: Dispatch<SetStateAction<number>>;
   isGenerationRunActive?: () => boolean;
 }) {
-  if (result.generation_task_id) {
+  const isCurrent = () => isPageActiveRef.current && (isGenerationRunActive?.() ?? true);
+  if (result.generation_task_id && isCurrent()) {
     setRunningSingleChapterTasks((prev) => ({
       ...prev,
       [chapterId]: result.generation_task_id,
     }));
   }
 
-  message.open({
+  if (isCurrent()) message.open({
     key: progressMessageKey,
     type: 'loading',
     content: 'Generation task is still running in the background...',
@@ -180,7 +182,7 @@ export function trackSingleChapterGenerationResult({
 
   result.completion
     .then(async (finalResult) => {
-      if (!isPageActiveRef.current) {
+      if (!isCurrent()) {
         return;
       }
 
@@ -225,7 +227,7 @@ export function trackSingleChapterGenerationResult({
       }
     })
     .catch((error) => {
-      if (!isPageActiveRef.current) {
+      if (!isCurrent()) {
         return;
       }
 
@@ -237,16 +239,15 @@ export function trackSingleChapterGenerationResult({
       });
     })
     .finally(() => {
-      if (isGenerationRunActive?.() ?? true) {
+      if (isCurrent()) {
         useChapterGenerationUiStore.getState().resetSingleOverlay();
+      } else {
+        message.destroy(progressMessageKey);
       }
-
-      if (!isPageActiveRef.current) {
-        return;
-      }
+      if (!isPageActiveRef.current) return;
 
       setRunningSingleChapterTasks((prev) => {
-        if (!(chapterId in prev)) return prev;
+        if (prev[chapterId] !== result.generation_task_id) return prev;
         const next = { ...prev };
         delete next[chapterId];
         return next;
@@ -343,7 +344,6 @@ export async function startSingleChapterGenerationWorkflow({
     return;
   }
 
-  const progressMessageKey = `chapter-generate-progress-${chapterId}`;
   let completionTracked = false;
   const shouldApplyGenerationUi = () => isGenerationRunActive?.() ?? true;
 
@@ -377,6 +377,7 @@ export async function startSingleChapterGenerationWorkflow({
       selectedQualityNotes,
     });
 
+    if (!shouldApplyGenerationUi()) return;
     const result = await generateChapterContentStream(
       chapterId,
       undefined,
@@ -406,11 +407,12 @@ export async function startSingleChapterGenerationWorkflow({
       (content) => {
         if (shouldApplyGenerationUi()) onModelReasoningChunk?.(content);
       },
+      shouldApplyGenerationUi,
     );
 
     trackSingleChapterGenerationResult({
       chapterId,
-      progressMessageKey,
+      progressMessageKey: `chapter-generate-progress-${result.generation_task_id}`,
       result,
       currentProjectId,
       isPageActiveRef,
@@ -424,12 +426,11 @@ export async function startSingleChapterGenerationWorkflow({
       isGenerationRunActive,
     });
     completionTracked = true;
-
-    message.success('Chapter generation completed.');
   } catch (error) {
+    if (!shouldApplyGenerationUi()) return;
     message.error(`Chapter generation failed: ${getApiErrorMessage(error, 'Unknown error')}`);
   } finally {
-    setIsContinuing(false);
+    if (shouldApplyGenerationUi()) setIsContinuing(false);
     if (!completionTracked && shouldApplyGenerationUi()) {
       useChapterGenerationUiStore.getState().resetSingleOverlay();
     }

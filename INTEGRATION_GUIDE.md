@@ -1,5 +1,7 @@
 # API 模型获取功能集成指南
 
+模型接口变更按[服务层约定](docs/architecture/frontend-service-layer-conventions.zh-CN.md)核对前端调用和[后端回归](docs/06-后端开发.md)。保持错误字段与手动输入能力，示例和日志使用脱敏数据。
+
 ## 概述
 
 MuMuNovel 当前通过 Rust settings API 提供“从 AI 提供商获取可用模型列表”功能。
@@ -185,13 +187,13 @@ frontend/src/components/SettingsCurrentTab.tsx
 ### Rust focused tests
 
 ```powershell
-cargo test api::settings --manifest-path "backend-rs/Cargo.toml" --target-dir "E:/Code/ProjectsCode/WorkSpace/Codex/NovelAi/MuMuNovel/.codex-targets/settings-fetch-models"
+cargo test --locked --manifest-path "backend-rs/Cargo.toml" api::settings
 ```
 
 ### Rust type check
 
 ```powershell
-cargo check --manifest-path "backend-rs/Cargo.toml" --target-dir "E:/Code/ProjectsCode/WorkSpace/Codex/NovelAi/MuMuNovel/.codex-targets/story-continuity-ledger-owner"
+cargo check --locked --workspace --manifest-path "backend-rs/Cargo.toml"
 ```
 
 ### Gateway manifest
@@ -237,5 +239,5 @@ curl -X POST http://localhost:8005/api/settings/fetch-models `
 
 ---
 
-**最后更新**：2026-06-25
+**最后更新** 2026-12-20
 **状态**：Rust-owned production API

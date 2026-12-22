@@ -135,10 +135,24 @@ impl std::error::Error for SnapshotPersistenceError {
     }
 }
 
-pub async fn load_from_disk(registry: &TaskRegistry) {
+pub async fn load_from_disk(registry: &TaskRegistry) -> Option<u64> {
     let outcome = load_from_dir(registry, Path::new(SNAPSHOT_DIR)).await;
     if outcome == LoadOutcome::Empty {
         info!("No valid background tasks snapshot found, starting fresh");
+    }
+    outcome.primary_revision(registry)
+}
+
+impl LoadOutcome {
+    fn primary_revision(self, registry: &TaskRegistry) -> Option<u64> {
+        // 从备份或临时文件启动时，仍需重建主快照。
+        match self {
+            Self::Loaded {
+                source: SnapshotSource::Primary,
+                ..
+            } => Some(registry.revision()),
+            _ => None,
+        }
     }
 }
 
@@ -189,17 +203,37 @@ async fn load_from_dir(registry: &TaskRegistry, dir: &Path) -> LoadOutcome {
     LoadOutcome::Empty
 }
 
-pub async fn save_to_disk(registry: &TaskRegistry) {
-    if let Err(error) = save_to_dir(registry, Path::new(SNAPSHOT_DIR)).await {
-        error!(error = %error, "Failed to persist background tasks snapshot");
+pub async fn save_to_disk(registry: &TaskRegistry, saved_revision: Option<u64>) -> Option<u64> {
+    save_if_changed(registry, Path::new(SNAPSHOT_DIR), saved_revision).await
+}
+
+async fn save_if_changed(
+    registry: &TaskRegistry,
+    dir: &Path,
+    saved_revision: Option<u64>,
+) -> Option<u64> {
+    if saved_revision == Some(registry.revision()) {
+        return saved_revision;
+    }
+    match save_to_dir(registry, dir).await {
+        Ok(revision) => Some(revision),
+        Err(error) => {
+            error!(error = %error, "Failed to persist background tasks snapshot");
+            saved_revision
+        }
     }
 }
 
-async fn save_to_dir(registry: &TaskRegistry, dir: &Path) -> Result<(), SnapshotPersistenceError> {
+async fn save_to_dir(registry: &TaskRegistry, dir: &Path) -> Result<u64, SnapshotPersistenceError> {
     let _write_guard = SNAPSHOT_WRITE_LOCK.lock().await;
 
-    let mut records = registry.all_records().await;
-    records.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    let (revision, mut records) = registry.snapshot().await;
+    records.sort_unstable_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.task_id.cmp(&right.task_id))
+    });
 
     let snapshot = Snapshot {
         version: SNAPSHOT_VERSION,
@@ -207,6 +241,7 @@ async fn save_to_dir(registry: &TaskRegistry, dir: &Path) -> Result<(), Snapshot
         items: records,
     };
     let serialized = serde_json::to_vec(&snapshot).map_err(SnapshotPersistenceError::Serialize)?;
+    drop(snapshot);
 
     let paths = SnapshotPaths::new(dir);
     tokio::fs::create_dir_all(&paths.dir)
@@ -224,7 +259,7 @@ async fn save_to_dir(registry: &TaskRegistry, dir: &Path) -> Result<(), Snapshot
         );
     }
 
-    Ok(())
+    Ok(revision)
 }
 
 async fn write_synced_temporary_snapshot(
@@ -376,11 +411,11 @@ async fn sync_snapshot_directory(_dir: &Path) -> io::Result<()> {
 }
 
 /// Start periodic auto-save (every 1.5 seconds, matching Python)
-pub fn start_periodic_save(registry: TaskRegistry) {
+pub fn start_periodic_save(registry: TaskRegistry, mut saved_revision: Option<u64>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-            save_to_disk(&registry).await;
+            saved_revision = save_to_disk(&registry, saved_revision).await;
         }
     });
 }
@@ -388,8 +423,8 @@ pub fn start_periodic_save(registry: TaskRegistry) {
 #[cfg(test)]
 mod tests {
     use super::{
-        load_from_dir, read_snapshot, save_to_dir, LoadOutcome, SnapshotPaths, SnapshotSource,
-        SNAPSHOT_FILE,
+        load_from_dir, read_snapshot, save_if_changed, save_to_dir, LoadOutcome, SnapshotPaths,
+        SnapshotSource, SNAPSHOT_FILE,
     };
     use crate::tasks::registry::TaskRegistry;
     use crate::tasks::types::TaskRecord;
@@ -505,6 +540,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_startup_and_periodic_saves_preserve_previous_backup() {
+        let dir = TestSnapshotDir::new();
+        let paths = SnapshotPaths::new(dir.path());
+        let registry = registry_with(&["old"]).await;
+        save_to_dir(&registry, dir.path()).await.unwrap();
+        registry.insert(build_record("new")).await;
+        save_to_dir(&registry, dir.path()).await.unwrap();
+
+        let restored = TaskRegistry::new();
+        let loaded = load_from_dir(&restored, dir.path()).await;
+        let saved = loaded.primary_revision(&restored);
+        assert_eq!(saved, Some(restored.revision()));
+        assert_eq!(save_if_changed(&restored, dir.path(), saved).await, saved);
+        assert_eq!(snapshot_task_ids(&paths.backup).await, ["old"]);
+
+        restored.insert(build_record("latest")).await;
+        let updated = save_if_changed(&restored, dir.path(), saved).await;
+        assert_eq!(updated, Some(restored.revision()));
+        assert_eq!(
+            save_if_changed(&restored, dir.path(), updated).await,
+            updated
+        );
+        assert_eq!(
+            snapshot_task_ids(&paths.primary).await,
+            ["latest", "new", "old"]
+        );
+        assert_eq!(snapshot_task_ids(&paths.backup).await, ["new", "old"]);
+    }
+
+    #[tokio::test]
+    async fn failed_periodic_save_retries_without_another_edit() {
+        let dir = TestSnapshotDir::new();
+        let paths = SnapshotPaths::new(dir.path());
+        let registry = registry_with(&["old"]).await;
+        let saved = save_if_changed(&registry, dir.path(), None).await;
+        assert_eq!(saved, Some(registry.revision()));
+        registry.insert(build_record("new")).await;
+        tokio::fs::create_dir(&paths.temporary).await.unwrap();
+
+        let failed = save_if_changed(&registry, dir.path(), saved).await;
+        assert_eq!(failed, saved);
+        assert_eq!(snapshot_task_ids(&paths.primary).await, ["old"]);
+        tokio::fs::remove_dir(&paths.temporary).await.unwrap();
+        let retried = save_if_changed(&registry, dir.path(), failed).await;
+        assert_eq!(retried, Some(registry.revision()));
+        assert_eq!(snapshot_task_ids(&paths.primary).await, ["new", "old"]);
+    }
+
+    #[tokio::test]
     async fn corrupted_primary_is_quarantined_and_backup_is_loaded() {
         let dir = TestSnapshotDir::new();
         let registry = registry_with(&["task-1"]).await;
@@ -534,6 +618,12 @@ mod tests {
         assert!(restored.get("task-2").await.is_none());
         assert!(!paths.primary.exists());
         assert_eq!(corrupt_files(dir.path()).await.len(), 1);
+        let saved = outcome.primary_revision(&restored);
+        assert_eq!(saved, None);
+        let rebuilt = save_if_changed(&restored, dir.path(), saved).await;
+        assert_eq!(rebuilt, Some(restored.revision()));
+        assert_eq!(snapshot_task_ids(&paths.primary).await, ["task-1"]);
+        assert_eq!(snapshot_task_ids(&paths.backup).await, ["task-1"]);
     }
 
     #[tokio::test]

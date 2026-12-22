@@ -16,6 +16,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import type { Chapter, AnalysisTask } from '../types';
+import { hasChapterContent } from '../features/chapters/chapterContent';
 import { useChapterAnalysisUiStore } from '../store/chapterAnalysisUi';
 import { designDisplayFont } from '../theme/themeConfig';
 
@@ -114,7 +115,9 @@ const areChapterPropsEqual = (left: Chapter, right: Chapter): boolean => (
   left.id === right.id
   && left.chapter_number === right.chapter_number
   && left.title === right.title
-  && (left.content ?? '') === (right.content ?? '')
+  && left.content === right.content
+  && left.has_content === right.has_content
+  && left.content_preview === right.content_preview
   && (left.word_count ?? 0) === (right.word_count ?? 0)
   && (left.status ?? '') === (right.status ?? '')
   && (left.outline_id ?? null) === (right.outline_id ?? null)
@@ -142,11 +145,12 @@ function ChapterListItem({
   const alphaColor = (color: string, alpha: number) =>
     `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const analysisTask = useChapterAnalysisUiStore((state) => state.tasksMap[chapter.id]);
-  const hasContent = Boolean(chapter.content?.trim());
+  const hasContent = hasChapterContent(chapter);
   const isAnalyzing = isAnalysisTaskInProgress(analysisTask);
   const previewLimit = isMobile ? 80 : 150;
-  const previewText = chapter.content ? chapter.content.substring(0, previewLimit) : '';
-  const hasMorePreview = Boolean(chapter.content && chapter.content.length > previewLimit);
+  const preview = chapter.content ?? chapter.content_preview ?? '';
+  const previewText = preview.substring(0, previewLimit) || '点击阅读查看正文';
+  const hasMorePreview = preview.length > previewLimit;
   const titleText = variant === 'flat'
     ? `#${chapter.chapter_number} ${chapter.title}`
     : `第${chapter.chapter_number}章：${chapter.title}`;

@@ -1,5 +1,6 @@
+use crate::models::batch_generation_task;
 use chrono::Utc;
-use sea_orm::{ConnectionTrait, DatabaseConnection};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde_json::{json, Value};
 
 use crate::services::chapter_generation_runtime_service::snapshot_persistence_owner::{
@@ -89,6 +90,31 @@ pub(crate) fn project_merged_batch_generation_runtime_state(
     )
 }
 
+/// 仅用于没有伴随任务更新的进度通知，与取消、完成采用相同的加锁顺序。
+pub(super) async fn persist_running_snapshot(
+    db: &DatabaseConnection,
+    task_id: &str,
+    patch: Value,
+) -> Result<(), String> {
+    let txn = db.begin().await.map_err(|error| error.to_string())?;
+    let task = batch_generation_task::Entity::find_by_id(task_id)
+        .select_only()
+        .column(batch_generation_task::Column::Status)
+        .column(batch_generation_task::Column::StartedAt)
+        .lock_exclusive()
+        .into_tuple::<(String, Option<chrono::NaiveDateTime>)>()
+        .one(&txn)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !task.is_some_and(|(status, started)| {
+        status == "running" && super::chapter_commit::matches_run(started)
+    }) {
+        return Err("Batch generation progress rejected by inactive task status".into());
+    }
+    upsert_batch_generation_runtime_snapshot(&txn, task_id, patch).await?;
+    txn.commit().await.map_err(|error| error.to_string())
+}
+
 pub(crate) async fn upsert_batch_generation_runtime_snapshot(
     db: &impl ConnectionTrait,
     task_id: &str,
@@ -108,11 +134,13 @@ pub(crate) async fn persist_batch_generation_runtime_plan(
     task_id: &str,
     persistence_plan: BatchGenerationRuntimePersistencePlan,
 ) {
-    let _ = persistence_plan.persist(db, task_id).await;
+    if persistence_plan.persist(db, task_id).await.is_err() {
+        tracing::warn!("批量生成终态写入失败或任务已结束");
+    }
 }
 
 pub(crate) async fn persist_batch_generation_runtime_snapshot_replace(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     task_id: &str,
     workflow_runtime_state: Value,
 ) -> Result<(), String> {

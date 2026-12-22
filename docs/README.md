@@ -1,562 +1,69 @@
-# MuMuNovel 开发指南索引
-
-欢迎使用 MuMuNovel 开发指南！本系列文档将帮助你从零开始学习和掌握项目开发。
-
-## 📚 文档目录
-
-### 入门篇
-
-#### [01 - 项目概览](./01-项目概览.md)
-- 项目定位与核心功能
-- 技术架构图
-- 项目目录结构
-- 学习路径建议
-- 预备知识清单
-
-**适合人群**：所有开发者
-**阅读时间**：15 分钟
-
----
-
-#### [02 - 环境搭建](./02-环境搭建.md)
-- 系统要求
-- 必需软件安装（Git、Python、Node.js、Docker）
-- 克隆项目
-- 后端环境配置
-- 前端环境配置
-- 验证环境
-- 常见问题解决
-
-**适合人群**：所有开发者
-**阅读时间**：30 分钟
-**前置要求**：阅读 01-项目概览
-
----
-
-#### [03 - 快速开始](./03-快速开始.md)
-- 第一次运行
-- 创建第一个项目
-- 使用智能向导
-- 管理角色
-- 编写章节
-- 管理伏笔
-- 使用提示词工坊
-- 配置职业等级体系
-- 数据导入导出
-- 探索 API 文档
-- 实践任务
-
-**适合人群**：所有开发者
-**阅读时间**：45 分钟
-**前置要求**：完成环境搭建
-
----
-
-### 工具篇
-
-#### [04 - 开发工具](./04-开发工具.md)
-- 代码编辑器（VS Code、PyCharm）
-- VS Code 插件推荐
-- API 测试工具（Postman、Thunder Client、REST Client）
-- 数据库管理工具（DBeaver、pgAdmin）
-- Git 工具
-- 终端工具
-- Python 开发工具（Black、Flake8、pytest）
-- 前端开发工具（React DevTools、Vite）
-- Docker 工具
-- 性能分析工具
-- 文档工具
-- 协作工具
-- 工具配置最佳实践
-
-**适合人群**：所有开发者
-**阅读时间**：40 分钟
-**前置要求**：完成快速开始
-
----
-
-### 架构篇
-
-#### [05 - 代码结构](./05-代码结构.md)
-- 项目整体结构
-- 后端代码结构详解
-  - API 路由层
-  - 数据库模型
-  - Pydantic 模型
-  - 业务逻辑层
-  - 中间件
-  - 应用入口
-- 前端代码结构详解
-  - 页面组件
-  - 通用组件
-  - API 调用服务
-  - 状态管理
-  - TypeScript 类型定义
-- 数据流向
-- 运行产物与临时目录入口
-
-**适合人群**：所有开发者
-**阅读时间**：35 分钟
-**前置要求**：完成快速开始
-
-#### [13 - 目录治理与产物归档](./13-project-structure-governance.zh-CN.md)
-- 根目录保留原则
-- `tmp/`、`logs/`、`backend/tools/` 的职责边界
-- live / smoke 历史产物归档约定
-- 新增脚本、日志、文档时的放置建议
-
-**适合人群**：所有开发者
-**阅读时间**：15 分钟
-**前置要求**：理解代码结构
-
-
-#### [前端服务层约定](./architecture/frontend-service-layer-conventions.zh-CN.md)
-- `core/httpClient.ts`、`modules/*`、`modularApi.ts`、`api.ts` 的职责边界
-- 新运行时代码的推荐导入方式
-- 服务层变更时的维护与验证清单
-
-**适合人群**：前端开发者、全栈开发者
-**阅读时间**：10 分钟
-**前置要求**：理解代码结构
----
-
-
-### 后端开发篇
-
-#### [06 - 后端开发](./06-后端开发.md)
-- FastAPI 基础
-  - 路由定义
-  - 依赖注入
-  - 请求体验证
-  - 响应模型
-- 数据库操作
-  - 基本 CRUD 操作
-  - 分页查询
-  - 事务处理
-- AI 服务集成
-  - AI Provider 基类
-  - OpenAI Provider 实现
-  - SSE 流式响应
-- 错误处理
-- 日志记录
-- 测试
-- 性能优化
-
-**适合人群**：后端开发者、全栈开发者
-**阅读时间**：60 分钟
-**前置要求**：理解代码结构
-
----
-
-### 前端开发篇
-
-#### [07 - 前端开发](./07-前端开发.md)
-- React 基础
-  - 函数组件和 Hooks
-  - 自定义 Hooks
-  - 组件通信
-- Zustand 状态管理
-  - 创建 Store
-  - 使用 Store
-- API 调用
-  - Axios 配置
-  - API 封装
-  - SSE 流式请求
-- Ant Design 组件使用
-  - 表单处理
-  - 表格展示
-  - 模态框
-- 路由管理
-- 性能优化
-  - React.memo
-  - useMemo 和 useCallback
-  - 懒加载
-- 错误处理
-
-**适合人群**：前端开发者、全栈开发者
-**阅读时间**：55 分钟
-**前置要求**：理解代码结构
-
----
-
-### 数据库篇
-
-#### [08 - 数据库设计](./08-数据库设计.md)
-- 数据库架构
-- 核心表结构
-- ER 图
-- 表结构详解
-  - users（用户表）
-  - projects（项目表）
-  - characters（角色表）
-  - character_relationships（角色关系表）
-  - chapters（章节表）
-  - foreshadowing（伏笔表）
-  - prompts（提示词表）
-  - organizations（组织表）
-  - level_systems（等级体系表）
-- 数据库迁移（Alembic）
-- 数据库优化
-  - 索引优化
-  - 查询优化
-  - 连接池配置
-- 数据备份与恢复
-
-**适合人群**：后端开发者、全栈开发者、DBA
-**阅读时间**：50 分钟
-**前置要求**：理解后端开发
-
----
-
-### 部署篇
-
-#### [09 - 部署指南](./09-部署指南.md)
-- 部署方式概览
-- Docker Compose 部署（推荐）
-  - 准备工作
-  - 克隆项目
-  - 配置环境变量
-  - 启动服务
-  - 初始化数据库
-  - 验证部署
-  - 配置反向代理（Nginx）
-  - 配置 SSL 证书
-- 传统部署
-  - 后端部署
-  - 前端部署
-- 性能优化
-  - 数据库优化
-  - 应用优化
-  - 缓存配置
-- 监控与日志
-- 备份策略
-- 安全加固
-- 故障排查
-
-**适合人群**：运维工程师、全栈开发者
-**阅读时间**：70 分钟
-**前置要求**：完成开发学习
-
----
-
-### 问题排查篇
-
-#### [10 - 常见问题](./10-常见问题.md)
-- 环境搭建问题
-  - Python 虚拟环境激活失败
-  - pip 安装依赖超时
-  - npm 安装依赖失败
-  - Docker 端口被占用
-- 数据库问题
-  - 数据库连接失败
-  - Alembic 迁移失败
-  - 数据库连接池耗尽
-- API 问题
-  - 401 Unauthorized 错误
-  - CORS 错误
-  - SSE 流式响应中断
-- AI 服务问题
-  - OpenAI API 调用失败
-  - AI 生成内容为空
-- 前端问题
-  - 页面刷新后状态丢失
-  - 路由跳转后页面不更新
-  - Ant Design 组件样式不生效
-- 性能问题
-  - 页面加载缓慢
-  - 列表渲染卡顿
-- 部署问题
-  - Docker 容器无法启动
-  - Nginx 502 Bad Gateway
-  - SSL 证书问题
-- 开发工具问题
-- 数据问题
-- 获取帮助
-
-**适合人群**：所有开发者
-**阅读时间**：根据问题查阅
-**使用方式**：遇到问题时查阅
-
----
-
-
-### 质量专题篇
-
-#### [11 - 小说质量路线图（中文）](./11-novel-quality-roadmap.zh-CN.md)
-- 高质量小说生成的总体分层架构
-- 中短期工程路线图
-- 质量指标与优先级建议
-
-**适合人群**：后端开发者、产品/架构设计者
-**阅读时间**：25 分钟
-
----
-
-#### [12 - 小说质量运行时架构](./12-novel-quality-runtime-architecture.zh-CN.md)
-- 运行时 hard gate 的职责边界
-- candidate / apply / analysis / history 的数据流
-- 当前已落地能力与后续演进方向
-
-**适合人群**：后端开发者、架构设计者、质量治理负责人
-**阅读时间**：20 分钟
-
----
-
-## 🎯 学习路径推荐
-
-### 路径 1：前端开发者
-
-```
-01 项目概览 → 02 环境搭建 → 03 快速开始 → 04 开发工具
-    ↓
-05 代码结构 → 07 前端开发 → 06 后端开发（了解）
-    ↓
-08 数据库设计（了解）→ 09 部署指南 → 10 常见问题
-```
-
-**预计学习时间**：2-3 天
-
----
-
-### 路径 2：后端开发者
-
-```
-01 项目概览 → 02 环境搭建 → 03 快速开始 → 04 开发工具
-    ↓
-05 代码结构 → 06 后端开发 → 08 数据库设计
-    ↓
-07 前端开发（了解）→ 09 部署指南 → 10 常见问题
-```
-
-**预计学习时间**：2-3 天
-
----
-
-### 路径 3：全栈开发者
-
-```
-01 项目概览 → 02 环境搭建 → 03 快速开始 → 04 开发工具
-    ↓
-05 代码结构 → 06 后端开发 → 07 前端开发
-    ↓
-08 数据库设计 → 09 部署指南 → 10 常见问题
-```
-
-**预计学习时间**：3-5 天
-
----
-
-### 路径 4：运维工程师
-
-```
-01 项目概览 → 02 环境搭建 → 03 快速开始
-    ↓
-05 代码结构（了解）→ 08 数据库设计（了解）
-    ↓
-09 部署指南 → 10 常见问题
-```
-
-**预计学习时间**：1-2 天
-
----
-
-## 📖 快速查找
-
-### 按主题查找
-
-**环境配置**
-- [系统要求](./02-环境搭建.md#系统要求)
-- [软件安装](./02-环境搭建.md#必需软件安装)
-- [环境变量配置](./02-环境搭建.md#3-配置环境变量)
-
-**开发工具**
-- [VS Code 配置](./04-开发工具.md#visual-studio-code强烈推荐)
-- [API 测试工具](./04-开发工具.md#api-测试工具)
-- [数据库工具](./04-开发工具.md#数据库管理工具)
-
-**后端开发**
-- [FastAPI 路由](./06-后端开发.md#1-路由定义)
-- [数据库操作](./06-后端开发.md#数据库操作)
-- [AI 服务集成](./06-后端开发.md#ai-服务集成)
-
-**前端开发**
-- [React Hooks](./07-前端开发.md#1-函数组件和-hooks)
-- [状态管理](./07-前端开发.md#zustand-状态管理)
-- [API 调用](./07-前端开发.md#api-调用)
-
-**数据库**
-- [表结构设计](./08-数据库设计.md#表结构详解)
-- [数据库迁移](./08-数据库设计.md#数据库迁移)
-- [性能优化](./08-数据库设计.md#数据库优化)
-
-**部署**
-- [Docker 部署](./09-部署指南.md#docker-compose-部署)
-- [Nginx 配置](./09-部署指南.md#8-配置反向代理nginx)
-- [SSL 证书](./09-部署指南.md#9-配置-ssl-证书lets-encrypt)
-
-**问题排查**
-- [环境问题](./10-常见问题.md#环境搭建问题)
-- [数据库问题](./10-常见问题.md#数据库问题)
-- [API 问题](./10-常见问题.md#api-问题)
-- [部署问题](./10-常见问题.md#部署问题)
-
----
-
-## 🔧 实践建议
-
-### 第一周：基础入门
-
-**Day 1-2**：环境搭建和快速开始
-- 阅读 01-项目概览
-- 完成 02-环境搭建
-- 完成 03-快速开始 中的所有实践任务
-
-**Day 3-4**：工具配置和代码理解
-- 配置 04-开发工具 中的必要工具
-- 阅读 05-代码结构，理解项目架构
-- 尝试修改一个简单的功能
-
-**Day 5-7**：专项学习
-- 前端方向：深入学习 07-前端开发
-- 后端方向：深入学习 06-后端开发
-- 全栈方向：同时学习前后端
-
-### 第二周：深入开发
-
-**Day 8-10**：数据库和 API
-- 学习 08-数据库设计
-- 实践：添加一个新的数据表
-- 实践：创建对应的 API 接口
-
-**Day 11-12**：完整功能开发
-- 选择一个功能模块（如角色管理）
-- 从数据库到前端完整实现
-- 参考现有代码，保持风格一致
-
-**Day 13-14**：测试和优化
-- 编写单元测试
-- 性能优化
-- 代码审查
-
-### 第三周：部署和运维
-
-**Day 15-17**：本地部署
-- 学习 09-部署指南
-- 使用 Docker Compose 本地部署
-- 配置 Nginx 反向代理
-
-**Day 18-19**：生产部署
-- 部署到云服务器
-- 配置 SSL 证书
-- 设置监控和日志
-
-**Day 20-21**：问题排查和总结
-- 阅读 10-常见问题
-- 总结学习心得
-- 贡献代码或文档
-
----
-
-## 💡 学习技巧
-
-### 1. 边学边做
-不要只看文档，一定要动手实践。每学完一个章节，尝试修改或添加相关功能。
-
-### 2. 善用调试工具
-- 后端：使用 VS Code 调试器、日志
-- 前端：使用 React DevTools、Chrome DevTools
-- 数据库：使用 DBeaver 查看数据
-
-### 3. 阅读源码
-遇到不理解的地方，直接阅读源码往往比查文档更有效。
-
-### 4. 记录笔记
-记录学习过程中的问题和解决方案，建立自己的知识库。
-
-### 5. 参与社区
-- 在 GitHub Issues 提问和回答问题
-- 在 Linux DO 社区交流经验
-- 贡献代码和文档
-
----
-
-## 📝 贡献指南
-
-如果你发现文档中的错误或有改进建议，欢迎：
-
-1. 在 GitHub 提交 Issue
-2. 提交 Pull Request
-3. 在社区讨论
-
-**文档贡献规范**：
-- 保持文档结构清晰
-- 提供完整的代码示例
-- 包含必要的截图或图表
-- 使用简洁明了的语言
-
----
-
-## 🔗 相关资源
-
-### 官方资源
-- **项目仓库**：https://github.com/dyuebug/MuMuNovel
-- **API 文档**：http://localhost:8005/docs
-- **Linux DO 讨论**：https://linux.do/t/topic/1106333
-
-### 技术文档
-- **FastAPI**：https://fastapi.tiangolo.com/
-- **React**：https://react.dev/
-- **Ant Design**：https://ant.design/
-- **PostgreSQL**：https://www.postgresql.org/docs/
-- **SQLAlchemy**：https://docs.sqlalchemy.org/
-
-### 学习资源
-- **Python 异步编程**：https://docs.python.org/3/library/asyncio.html
-- **TypeScript**：https://www.typescriptlang.org/docs/
-- **Docker**：https://docs.docker.com/
-
----
-
-## 📞 获取帮助
-
-### 遇到问题时
-
-1. **查阅文档**：先查看 [10-常见问题](./10-常见问题.md)
-2. **搜索 Issues**：在 GitHub Issues 中搜索类似问题
-3. **提问**：如果找不到答案，创建新的 Issue
-4. **社区讨论**：在 Linux DO 社区发帖讨论
-
-### 提问模板
-
-```markdown
-## 问题描述
-[简要描述问题]
-
-## 环境信息
-- 操作系统：
-- Python 版本：
-- Node.js 版本：
-- 项目版本：
-
-## 复现步骤
-1.
-2.
-3.
-
-## 错误信息
-[粘贴完整错误日志]
-
-## 已尝试的解决方法
--
-
-## 期望结果
-[描述期望的正确行为]
-```
-
----
-
-**最后更新**：2026-02-25
-**文档版本**：1.0.0
-
-**祝你学习愉快！🎉**
-
+# MuMuNovel 文档导航
+
+先按目的选入口。[架构与优化路线](architecture/evolution.zh-CN.md)区分当前实现与后续改进，记录任务状态来源和分阶段验收条件。运行配置以 [Compose](../docker-compose.strangler.yml) 和[根 README](../README.md) 为准。
+
+| 想做什么 | 阅读顺序 |
+| --- | --- |
+| 第一次运行 | [项目概览](01-项目概览.md) → [环境搭建](02-环境搭建.md) → [快速开始](03-快速开始.md) |
+| 修改代码 | [开发工具](04-开发工具.md) → [代码结构](05-代码结构.md) → [后端开发](06-后端开发.md)或[前端开发](07-前端开发.md) |
+| 发布与排障 | [数据库设计](08-数据库设计.md) → [部署指南](09-部署指南.md) → [常见问题](10-常见问题.md) |
+| 调整章节生成 | [生成运行时](12-novel-quality-runtime-architecture.zh-CN.md) · [章节 API](architecture/chapter-api-gateway-seams.zh-CN.md) · [生成弹窗回归](generation-modal-regression-checklist.md) · [渲染排查](chapter-render-profile-checklist.md) |
+| 调整前端与模型接入 | [服务层约定](architecture/frontend-service-layer-conventions.zh-CN.md) · [界面规范](../DESIGN.md) · [模型列表集成](../INTEGRATION_GUIDE.md) · [速查](../QUICK_REFERENCE.md) · [实现说明](../IMPLEMENTATION_SUMMARY.md) |
+| 验证行为 | [登录回归](14-auth-login-regression-checklist.zh-CN.md) · [提示词验收](11-第三版提示词融合验收.md) · [推理面板](23-model-reasoning-content-stream-panel-acceptance.zh-CN.md) |
+| 构建和维护 | [Rust 能力组合](../backend-rs/BUILDING.md) · [前端构建](../frontend/README.md) · [产物归档](13-project-structure-governance.zh-CN.md) · [本地清理](maintenance/project-cleanup.md) |
+
+## 维护文档时
+
+- 修改路由、数据格式或任务状态时，同时核对[后端约定](../backend-rs/CLAUDE.md)、[前端约定](../frontend/CLAUDE.md)、[支撑工具](../backend/CLAUDE.md)和对应回归清单。
+- 架构取舍集中写在路线文档。操作指南给出当前可用路径与验证方式，记录计划时注明尚未实施。历史发布说明、阶段验收和原始数据保留当时结论。
+- 更新本索引中的相对链接，检查 UTF-8 编码、命令执行目录和截图脱敏。代码相关规范见 [Rust](../.trellis/spec/backend/index.md)、[前端](../.trellis/spec/frontend/index.md)及[跨层检查](../.trellis/spec/guides/index.md)。
+
+## 方案与历史证据
+
+下列资料解释过去的选择。旧路由、Python 服务、阶段开关、回滚指令和验收结果仅适用于对应版本。发布时重新验证当前代码。历史评审的通过结论不覆盖新改动。
+
+### 产品与质量提案
+
+- [11 - Novel Generation Quality Roadmap](11-novel-quality-roadmap.md)
+- [11 - 小说生成质量优化路线图（中文版）](11-novel-quality-roadmap.zh-CN.md)
+- [15 - ainovel-cli 对比分析与 MuMuNovel 优化路线](15-ainovel-cli-comparison-and-mumunovel-optimization.zh-CN.md)
+- [叙事规则 DSL 标准库 v1.1](DSL_Standard_Library_v1.1.md)
+- [MuMuAINovel 架构优化方案 - 基于《写书方法论》](architecture/架构优化方案_基于写书方法论.md)
+- [Claude + Notion + Mintlify 融合设计提示词](claude-design-md-codex-prompt.zh-CN.md)
+- [小说创作操作系统：完整方案文档 v1.0](小说创作操作系统_完整方案_v1.0.md)
+- [小说创作操作系统：成果方案合集（最接近落地）](方案合集_最接近落地_v1.0.md)
+
+### 阶段决策与验收
+
+- [16 - R0.1 PostgreSQL Auth Schema Compatibility 授权与实施证据包](16-r0.1-auth-schema-authorization-package.zh-CN.md)
+- [17 - R0.2 本地 PostgreSQL + Rust + Playwright 真实 E2E 证据](17-r0.2-local-real-e2e-evidence.zh-CN.md)
+- [18 - R0.3 GitHub Runner 本地合同与采证准备](18-r0.3-local-runner-contract-evidence.zh-CN.md)
+- [G1 统一契约门禁审查报告](19-g1-contract-gate-review.zh-CN.md)
+- [R7 Controlled Autopilot MVP 最终验收评审](20-r7-controlled-autopilot-mvp-acceptance-review.zh-CN.md)
+- [G2 Autopilot Safety Gate Review（2026-07-16）](21-g2-autopilot-safety-gate-review.zh-CN.md)
+- [MuMuNovel 优化路线完成审计（R0.1–R9）](22-mumunovel-optimization-route-completion-audit.zh-CN.md)
+
+### 迁移、发布与交付记录
+
+- [后端重构变更清单（2026-04-21）](architecture/backend-refactor-change-inventory-2026-04-21.zh-CN.md)
+- [后端重构提交批次建议（2026-04-21）](architecture/backend-refactor-commit-batches-2026-04-21.zh-CN.md)
+- [后端重构里程碑总结（2026-04-21）](architecture/backend-refactor-milestone-summary-2026-04-21.zh-CN.md)
+- [后端重构分阶段命令清单（2026-04-21）](architecture/backend-refactor-staging-commands-2026-04-21.zh-CN.md)
+- [编码治理交付总结（2026-04-22）](architecture/encoding-governance-delivery-summary-2026-04-22.zh-CN.md)
+- [前端重构变更清单（2026-04-21）](architecture/frontend-refactor-change-inventory-2026-04-21.zh-CN.md)
+- [前端重构提交批次建议（2026-04-21）](architecture/frontend-refactor-commit-batches-2026-04-21.zh-CN.md)
+- [前端重构里程碑总结（2026-04-21）](architecture/frontend-refactor-milestone-summary-2026-04-21.zh-CN.md)
+- [前端重构分阶段命令清单（2026-04-21）](architecture/frontend-refactor-staging-commands-2026-04-21.zh-CN.md)
+- [重构最终交付总结（2026-04-21）](architecture/refactor-final-delivery-summary-2026-04-21.zh-CN.md)
+- [重构团队发布说明 / MR 备注（2026-04-21）](architecture/refactor-team-release-note-2026-04-21.zh-CN.md)
+- [Rust Phase 2 运行时收口总结（2026-05-17）](architecture/rust-phase2-runtime-hardening-summary-2026-05-17.zh-CN.md)
+- [Rust Phase 5 P0 route-group rollback runbook（2026-05-19）](architecture/rust-phase5-p0-route-group-rollback-runbook-2026-05-19.zh-CN.md)
+- [Rust Phase 5 P1 route-group rollback runbook（2026-05-20）](architecture/rust-phase5-p1-route-group-rollback-runbook-2026-05-20.zh-CN.md)
+- [Rust / Python API parity matrix（2026-05-19）](architecture/rust-python-api-parity-matrix-2026-05-19.zh-CN.md)
+- [Rust route-group ownership and cutover checklist（2026-05-19）](architecture/rust-route-group-ownership-and-cutover-checklist-2026-05-19.zh-CN.md)
+- [Rust 运行时热点表字段级差异矩阵（2026-05-17）](architecture/rust-runtime-table-field-matrix-2026-05-17.zh-CN.md)
+- [Rust Schema Ownership 审计（2026-05-17）](architecture/rust-schema-ownership-audit-2026-05-17.zh-CN.md)
+- [Rust Strangler 重构规划（2026-05-17）](architecture/rust-strangler-refactor-plan-2026-05-17.zh-CN.md)
+- [MuMuNovel v1.3.8 发布公告](releases/v1.3.8.md)
+- [MuMuNovel v1.3.9 发布公告](releases/v1.3.9.md)
+- [仓库命名与品牌残留审计（2026-03-25）](repo-brand-audit-2026-03-25.md)

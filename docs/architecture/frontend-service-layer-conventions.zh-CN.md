@@ -1,139 +1,33 @@
 # 前端服务层约定
 
-## 1. 目标
+运行时代码从具体的 `services/modules/*` 导入业务 API，底层传输复用 `services/core/httpClient.ts`。已有 `api.ts` 和 `modularApi.ts` 保留兼容导出。功能模块协调请求与状态，store 接收领域数据，服务层不反向依赖 store 或 features。
 
-前端服务层的设计目标是：
-
-- 统一请求入口
-- 明确模块边界
-- 避免页面直接依赖底层请求细节
-- 为后续重构与兼容迁移提供稳定出口
-
-## 2. 分层结构
-
-推荐分层如下：
+## 依赖方向
 
 ```text
-core/httpClient.ts
-    ↓
-modules/*
-    ↓
-modularApi.ts
-    ↓
-api.ts（兼容门面）
-    ↓
-pages / hooks / store / components
+页面与组件 → feature 的 hook / 协调器 → services/modules → services/core
+                             └→ store → 选择器 → 界面
 ```
 
-### 2.1 `core/httpClient.ts`
+| 入口 | 负责 | 避免 |
+| --- | --- | --- |
+| [HTTP 客户端](../../frontend/src/services/core/httpClient.ts) | 请求配置、错误、取消识别 | 页面各自创建客户端 |
+| [领域 API](../../frontend/src/services/modules/) | 请求路径、服务契约、响应类型 | 从 store 或 feature 读取当前用户操作 |
+| [功能模块](../../frontend/src/features/) | 参数组装、请求归属、轮询停止和刷新 | 重复提交后用最后到达的响应覆盖新状态 |
+| [store](../../frontend/src/store/) | 状态、选择器、同步变更 | 直接导入服务、发起远端 I/O |
+| [兼容导出](../../frontend/src/services/modularApi.ts)与[旧入口](../../frontend/src/services/api.ts) | 维持已有命名导出和默认转发 | 新增运行时依赖或业务实现 |
 
-职责：
+## 修改示例
 
-- 封装底层 HTTP 请求能力
-- 提供统一的错误处理辅助能力
-- 提供请求配置与公共类型
-
-不负责：
-
-- 具体业务领域 API 命名
-- 跨模块业务聚合
-
-### 2.2 `modules/*`
-
-职责：
-
-- 按业务领域组织 API 调用
-- 暴露领域级命名函数
-- 维持领域内的相对内聚
-
-建议按领域拆分，例如：
-
-- chapters
-- outlines
-- characters
-- projects
-- background tasks
-
-### 2.3 `modularApi.ts`
-
-职责：
-
-- 汇总 `modules/*` 的命名导出
-- 汇总 `core/httpClient.ts` 中需要对外暴露的核心能力
-- 作为新的统一导入出口
-
-要求：
-
-- 只做聚合，不写业务逻辑
-- 只保留受约定保护的导出来源
-
-### 2.4 `api.ts`
-
-职责：
-
-- 作为兼容门面保留旧调用入口
-- 避免旧代码一次性大面积替换
-
-要求：
-
-- 必须显式标注兼容层性质
-- 不直接从 `modules/*` 拼装业务实现
-- 后续新代码优先依赖 `modularApi.ts`
-
-## 3. 导入约定
-
-推荐：
+在页面或功能模块中按所在目录调整相对路径。
 
 ```ts
-import { projectApi, chapterApi } from '../services/modularApi'
+import { chapterBatchTaskApi } from '../services/modules/chapterBatchTasks'
+import type { ChapterBatchGenerateResponse } from '../services/modules/chapterTaskTypes'
 ```
 
-兼容场景下允许：
+变更一个任务字段时，先核对 Rust 路由和服务输出，更新模块类型与解析，追踪状态同步和展示。回归缺省字段、失败、重复响应、切换项目和取消后的晚到响应。禁止把服务层返回的临时状态直接当作最终写入结果。
 
-```ts
-import api from '../services/api'
-```
+## 现有检查
 
-不推荐：
-
-```ts
-import { ... } from '../services/modules/some-module'
-```
-
-除非是在服务层内部，否则页面、组件、store、hooks 不应绕过统一出口直接依赖 `modules/*`。
-
-## 4. 命名约定
-
-- 聚合对象统一采用 `xxxApi`
-- 请求配置与公共能力放在 `core/httpClient.ts`
-- 兼容导出保持最小集合，不扩大 `api.ts` 的职责
-
-## 5. 反模式
-
-以下做法应避免：
-
-- 在 `api.ts` 中直接实现新业务逻辑
-- 页面层直接依赖底层 HTTP client
-- 在多个页面中复制粘贴相同的请求包装逻辑
-- 为兼容旧接口而无限扩大兼容层职责
-
-## 6. 校验与治理
-
-当前已接入以下治理措施：
-
-- 服务层兼容门面语义校验
-- 前端可见文本编码校验
-
-推荐在合并前至少执行：
-
-```bash
-cd frontend
-npm run build
-```
-
-## 7. 后续建议
-
-- 新增 API 能力时，优先落在 `modules/*`
-- 需要对外暴露时，再通过 `modularApi.ts` 聚合
-- 只有在兼容旧代码时，才允许经过 `api.ts`
-- 当兼容层使用点收敛到足够少时，再考虑逐步清理 `api.ts`
+在 `frontend/` 执行 `npm run validate:services`。它检查[兼容导出与依赖方向](../../frontend/scripts/check-service-facade.mjs)。`npm run lint` 和 `npm run build` 还会运行文本检查。涉及用户交互时补充对应 Playwright 用例。详见[前端指南](../07-前端开发.md)。

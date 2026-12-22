@@ -13,7 +13,7 @@ Hooks in this repository are used for three main purposes:
 - page/runtime lifecycle helpers
 
 The repo is moving away from dumping every async action into pages and toward
-feature or store hook modules.
+feature hooks with explicit synchronization responsibilities.
 
 ---
 
@@ -21,8 +21,7 @@ feature or store hook modules.
 
 - Put generic app hooks in `src/hooks/` when they are not strongly tied to one
   domain.
-- Put store synchronization hooks in `src/store/hooks.ts` or nearby store
-  helpers when the main purpose is "fetch and write into Zustand".
+- Keep remote synchronization in feature hooks. Pass domain results to Zustand actions. Store code cannot import services.
 - Put domain-specific query/command/workflow hooks under
   `src/features/<domain>/`.
 - Put component-local reusable workflow hooks next to the owning component if
@@ -51,7 +50,7 @@ feature or store hook modules.
   calling service methods directly in many pages.
 - For long-running workflows, preserve cancellation and stale-request handling.
 - Examples:
-  `frontend/src/store/hooks.ts`,
+  `frontend/src/features/projects/storeSync.ts`,
   `frontend/src/components/GenerationExecutionSettings.tsx`.
 
 ---
@@ -67,8 +66,8 @@ feature or store hook modules.
 
 ## Examples
 
-- Store sync façade hooks:
-  `frontend/src/store/hooks.ts`
+- Feature-owned store synchronization:
+  `frontend/src/features/projects/storeSync.ts`
 - Feature query/command usage:
   `frontend/src/features/projects/`,
   `frontend/src/features/chapters/`

@@ -375,9 +375,9 @@ impl PromptTemplateService {
         while let Some(start) = remaining.find('{') {
             output.push_str(&remaining[..start]);
             let token = &remaining[start..];
-            if token.starts_with("{{") {
+            if let Some(rest) = token.strip_prefix("{{") {
                 output.push_str("{{");
-                remaining = &token[2..];
+                remaining = rest;
                 continue;
             }
             let Some(end) = token.find('}') else {

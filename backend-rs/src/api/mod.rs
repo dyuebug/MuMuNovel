@@ -29,6 +29,7 @@ pub mod prompt_templates;
 pub mod prompt_workshop;
 pub mod relationships;
 pub mod router;
+mod runtime_metrics;
 pub mod settings;
 pub(crate) mod user_admin_shared_owner;
 pub mod users;

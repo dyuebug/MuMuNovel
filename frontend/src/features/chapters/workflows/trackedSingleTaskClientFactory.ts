@@ -2,11 +2,12 @@ import type { chapterSingleTaskApi } from '../../../services/modules/chapterSing
 import type { BackgroundTaskUpdate } from '../../../services/modules/backgroundTaskTypes';
 import type { ChapterTaskStoreUpdateInput } from '../../background-tasks/model/chapterTaskProjection';
 import { normalizeChapterTaskStatus } from '../../background-tasks/model/chapterTaskProjection';
-import { shouldTrackResponse, type TrackedResponseGuard } from '../../background-tasks/trackedResponseGuard';
+import { shouldTrackResponse, StaleChapterTaskReadError, type TrackedResponseGuard } from '../../background-tasks/trackedResponseGuard';
 
 export type ChapterSingleTaskTransport = typeof chapterSingleTaskApi;
 
 export interface ChapterSingleTaskTrackingOperations {
+  captureReadGuard?: () => (taskId: string) => boolean;
   syncChapterTask: (input: ChapterTaskStoreUpdateInput) => BackgroundTaskUpdate;
   syncTaskUpdate: (input: BackgroundTaskUpdate) => BackgroundTaskUpdate;
 }
@@ -42,8 +43,10 @@ export const createTrackedChapterSingleTaskApi = (
     projectId?: string,
     guard?: TrackedResponseGuard,
   ) => {
+    const accept = tracking.captureReadGuard?.();
     const status = await transport.getSingleGenerateTaskStatus(taskId);
-    if (!shouldTrackResponse(guard)) {
+    if (accept?.(taskId) === false) throw new StaleChapterTaskReadError();
+    if (status.batch_id !== taskId || !shouldTrackResponse(guard)) {
       return status;
     }
     tracking.syncChapterTask({

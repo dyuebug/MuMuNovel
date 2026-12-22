@@ -222,6 +222,7 @@ pub fn build(
                     |response: &axum::http::Response<_>,
                      latency: std::time::Duration,
                      _span: &tracing::Span| {
+                        super::runtime_metrics::http(response.status(), latency);
                         tracing::info!(
                             status = %response.status(),
                             latency_ms = latency.as_millis(),
@@ -233,7 +234,8 @@ pub fn build(
         .layer(cors)
         .layer(AuthLayer::new(&cfg.jwt_secret));
 
-    let task_stream_hub = TaskStreamHub::new();
+    let mut task_stream_hub = TaskStreamHub::new();
+    task_stream_hub.shared = task_registry.shared.clone();
     let book_import_service = Arc::new(BookImportService::new());
     let chapter_candidate_route_gateway_config =
         build_chapter_candidate_route_gateway_config_from_app_config(cfg);
@@ -244,6 +246,14 @@ pub fn build(
         chapter_candidate_route_gateway_config.clone(),
     );
     if let Some(startup_db) = db.clone() {
+        if let Some(store) = task_registry.shared.clone() {
+            background_tasks::shared::start_worker(
+                startup_db.clone(),
+                store,
+                book_import_service.clone(),
+                novel_autopilot_dispatch_runtime.clone(),
+            );
+        }
         novel_autopilot_runs::spawn_startup_reconciliation(
             startup_db,
             novel_autopilot_dispatch_runtime.clone(),
@@ -266,6 +276,10 @@ pub fn build(
         .merge(writing_styles::routes())
         .merge(foreshadows::routes())
         .merge(admin::routes())
+        .route(
+            "/admin/runtime-metrics",
+            axum::routing::get(super::runtime_metrics::runtime),
+        )
         .merge(changelog::routes())
         .merge(ai_test::routes())
         .merge(background_tasks::routes())

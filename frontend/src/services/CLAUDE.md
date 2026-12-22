@@ -1,6 +1,6 @@
 # Services 子模块文档
 
-[根目录](../../CLAUDE.md) > [frontend](../CLAUDE.md) > **src/services**
+[根目录](../../../CLAUDE.md) > [frontend](../../CLAUDE.md) > **src/services**
 
 ---
 
@@ -20,6 +20,8 @@
 ---
 
 ## 模块职责
+
+直接使用领域模块和共享传输。在 frontend 下运行 `npm run validate:services` 检查依赖方向。 见[前端开发](../../../docs/07-前端开发.md)。
 
 `frontend/src/services/` 负责前端侧 HTTP 业务客户端与少量业务辅助服务，负责：
 - 统一封装 `/api` 请求与错误处理

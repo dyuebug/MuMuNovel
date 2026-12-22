@@ -112,7 +112,7 @@ impl From<PrepareOwnedBatchGenerationResumeError> for ResumeBatchGenerationTaskC
 mod tests {
     use chrono::Utc;
     use sea_orm::{
-        ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
+        ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
         IntoActiveModel, Schema, Set,
     };
 
@@ -447,22 +447,12 @@ mod tests {
     }
 
     async fn setup_resume_settings_db() -> DatabaseConnection {
-        let db = Database::connect("sqlite::memory:")
-            .await
-            .expect("connect sqlite memory db");
+        let db = crate::services::chapter_generation_test_support::task_db().await;
         let builder = DbBackend::Sqlite;
         let schema = Schema::new(builder);
         db.execute(builder.build(&schema.create_table_from_entity(settings::Entity)))
             .await
             .expect("create settings table");
-        db.execute(builder.build(&schema.create_table_from_entity(batch_generation_task::Entity)))
-            .await
-            .expect("create batch generation tasks table");
-        db.execute(
-            builder.build(&schema.create_table_from_entity(batch_generation_snapshot::Entity)),
-        )
-        .await
-        .expect("create batch generation snapshots table");
         db.execute(builder.build(&schema.create_table_from_entity(project::Entity)))
             .await
             .expect("create projects table");
@@ -661,6 +651,30 @@ mod tests {
         .insert(db)
         .await
         .expect("insert resume db smoke snapshot");
+    }
+
+    #[test]
+    fn resume_preserves_commit_position_across_repeated_resets() {
+        use super::resume_launch_owner::committed_resume_ids;
+        let mut task = build_task("failed");
+        task.chapter_ids = json!(["first", "second", "third"]);
+        task.chapter_count = 3;
+        for count in [1, 0] {
+            task.completed_chapters = count;
+            let state = ResumeBatchGenerationCommandState::from_task(&task);
+            let select = |runtime: &serde_json::Value| committed_resume_ids(&state, Some(runtime));
+            assert_eq!(select(&json!({"batch_chapter_commit_v1":{"chapter_id":"second"},"batch_last_completed_chapter_id":"first"})).unwrap().unwrap(),["second","third"]);
+            assert_eq!(
+                select(&json!({"batch_last_completed_chapter_id":"second"}))
+                    .unwrap()
+                    .unwrap(),
+                ["third"]
+            );
+            assert!(select(&json!({"batch_last_completed_chapter_id":"third"})).is_err());
+            assert!(select(&json!({"batch_chapter_commit_v1":{"chapter_id":"foreign"}})).is_err());
+            assert!(select(&json!({"batch_chapter_commit_v1":{}})).is_err());
+            assert!(select(&json!({})).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -1799,8 +1813,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn should_prepare_db_backed_owned_resume_launch_from_rust_owner() {
+    async fn resumable_db() -> DatabaseConnection {
         let db = setup_resume_settings_db().await;
         seed_resume_settings(&db, "user-resume-db-smoke").await;
         seed_resume_project_and_chapters(&db, "user-resume-db-smoke").await;
@@ -1820,6 +1833,81 @@ mod tests {
             .expect("mark prerequisite chapter completed");
         seed_owned_resume_task_and_snapshot(&db, "user-resume-db-smoke").await;
 
+        db
+    }
+
+    #[tokio::test]
+    async fn resume_is_atomic_and_only_one_reset_can_commit() {
+        let db = resumable_db().await;
+        let plan = super::prepare_owned_batch_generation_resume(
+            &db,
+            "batch-resume-db-smoke",
+            "user-resume-db-smoke",
+            test_single_generation_gateway_config(),
+        )
+        .await
+        .expect("db-backed owned resume plan");
+        let reset = plan.reset_persistence_plan().clone();
+        let task = || batch_generation_task::Entity::find_by_id("batch-resume-db-smoke").one(&db);
+        let original = task().await.unwrap().unwrap();
+        db.execute_unprepared("CREATE TRIGGER fail_resume BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT, 'resume rejected'); END").await.unwrap();
+        assert!(reset
+            .clone()
+            .persist(&db)
+            .await
+            .unwrap_err()
+            .contains("resume rejected"));
+        assert_eq!(task().await.unwrap().unwrap(), original);
+        db.execute_unprepared("DROP TRIGGER fail_resume")
+            .await
+            .unwrap();
+        reset.clone().persist(&db).await.unwrap();
+        assert_eq!(task().await.unwrap().unwrap().status, "pending");
+        assert!(reset
+            .clone()
+            .persist(&db)
+            .await
+            .unwrap_err()
+            .contains("changed before resume"));
+        let mut next = task().await.unwrap().unwrap().into_active_model();
+        next.status = Set("failed".into());
+        next.completed_at = Set(original
+            .completed_at
+            .map(|t| t + chrono::Duration::seconds(1)));
+        let failed_again = next.update(&db).await.unwrap();
+        assert!(reset.persist(&db).await.is_err());
+        assert_eq!(task().await.unwrap().unwrap(), failed_again);
+    }
+
+    #[tokio::test]
+    async fn resume_accepts_legacy_terminal_task_without_completion_time() {
+        let db = resumable_db().await;
+        let mut task = batch_generation_task::Entity::find_by_id("batch-resume-db-smoke")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        task.completed_at = Set(None);
+        task.update(&db).await.unwrap();
+        let plan = super::prepare_owned_batch_generation_resume(
+            &db,
+            "batch-resume-db-smoke",
+            "user-resume-db-smoke",
+            test_single_generation_gateway_config(),
+        )
+        .await
+        .unwrap();
+        plan.reset_persistence_plan()
+            .clone()
+            .persist(&db)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn should_prepare_db_backed_owned_resume_launch_from_rust_owner() {
+        let db = resumable_db().await;
         let plan = super::prepare_owned_batch_generation_resume(
             &db,
             "batch-resume-db-smoke",
@@ -1999,6 +2087,33 @@ mod tests {
             resumed_runtime_state["business_checkpoint"]["schema_version"],
             "business-checkpoint/v1"
         );
+    }
+
+    #[tokio::test]
+    async fn should_reject_db_backed_resume_when_committed_chapter_was_edited() {
+        let user_id = "user-resume-checkpoint-edited";
+        let db = setup_owned_resume_checkpoint_db(user_id).await;
+        replace_resume_snapshot_runtime_state(
+            &db,
+            json!({"batch_chapter_commit_v1":{"chapter_id":"chapter-1","applied":true,"digest":"old"}}),
+        )
+        .await;
+
+        let error = super::prepare_owned_batch_generation_resume(
+            &db,
+            "batch-resume-db-smoke",
+            user_id,
+            test_single_generation_gateway_config(),
+        )
+        .await
+        .expect_err("edited chapter must block resume");
+
+        assert!(matches!(
+            error,
+            PrepareOwnedBatchGenerationResumeError::Domain(
+                ResumeBatchGenerationDomainError::PrerequisitesBlocked(message)
+            ) if message == "Committed chapter changed or checkpoint is invalid"
+        ));
     }
 
     #[tokio::test]

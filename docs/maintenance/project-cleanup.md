@@ -1,5 +1,8 @@
 # Windows project cleanup
 
+> Keep the PostgreSQL volume, environment files and `backend-rs/data/runtime/` snapshots outside disposable outputs. Refer to the [backup procedure](../09-部署指南.md) before upgrading.
+
+
 `cleanup-project.ps1` inventories a fixed allowlist of generated MuMuNovel files.
 It supports Windows PowerShell 5.1 and PowerShell 7. Run it from any working
 directory; it always targets the primary checkout containing the script.

@@ -191,6 +191,7 @@ pub fn map_apply_partial_regenerate_error(error: ApplyPartialRegenerateError) ->
             detail_error(StatusCode::BAD_REQUEST, "改写位置非法")
         }
         ApplyPartialRegenerateError::Chapter(error) => map_load_accessible_chapter_error(error),
+        ApplyPartialRegenerateError::Conflict => super::chapter_crud_routes::conflict(),
         ApplyPartialRegenerateError::Internal(detail) => internal_detail_error(detail),
     }
 }

@@ -1,7 +1,7 @@
 import { Modal, Form, Input, InputNumber, Select, Tag, Space, Button, message, Divider, Card, Typography, theme } from 'antd';
 import { PlusOutlined } from '@ant-design/icons';
 import { useState, useEffect, useCallback, useRef } from 'react';
-import type { ExpansionPlanData, Character } from '../types';
+import type { ChapterPlanUpdate, Character, ExpansionPlanData } from '../types';
 import { characterApi } from '../services/modules/characters';
 import { renderCompactSettingHint } from './storyCreationCommonUi';
 
@@ -13,7 +13,7 @@ interface ExpansionPlanEditorProps {
   planData: ExpansionPlanData | null;
   chapterSummary: string | null;
   projectId: string;
-  onSave: (data: ExpansionPlanData & { summary?: string }) => Promise<void>;
+  onSave: (data: ChapterPlanUpdate) => Promise<void>;
   onCancel: () => void;
 }
 
@@ -177,7 +177,8 @@ export default function ExpansionPlanEditor({
         return;
       }
       
-      const updatedPlan: ExpansionPlanData & { summary?: string } = {
+      const updatedPlan: ChapterPlanUpdate = {
+        ...planData,
         summary: values.summary,
         key_events: keyEvents,
         character_focus: characters,
@@ -188,11 +189,9 @@ export default function ExpansionPlanEditor({
         scenes: planData?.scenes || null
       };
       
-      await onSave(updatedPlan);
-      if (!mountedRef.current || submitRequestIdRef.current !== requestId) {
-        return;
+      if (mountedRef.current && submitRequestIdRef.current === requestId) {
+        await onSave(updatedPlan);
       }
-      // message.success('规划信息保存成功');
     } catch (error) {
       if (!mountedRef.current || submitRequestIdRef.current !== requestId) {
         return;

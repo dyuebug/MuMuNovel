@@ -1,5 +1,5 @@
 use chrono::NaiveDateTime;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -363,13 +363,16 @@ impl BatchGenerationCreateLaunchPersistencePlan {
         let task_id = task_seed.id.clone();
         let task = task_seed.into_active_model(now);
 
-        task.insert(db).await.map_err(|error| {
+        let db_error = |error: sea_orm::DbErr| {
             CreateBatchGenerationWriteWorkflowError::Internal(error.to_string())
-        })?;
+        };
+        let txn = db.begin().await.map_err(db_error)?;
+        task.insert(&txn).await.map_err(db_error)?;
         startup_snapshot_plan
-            .persist(db, &task_id)
+            .persist(&txn, &task_id)
             .await
             .map_err(CreateBatchGenerationWriteWorkflowError::Internal)?;
+        txn.commit().await.map_err(db_error)?;
         dispatch_batch_generation_runtime(db.clone(), task_id, runtime_input);
 
         Ok(response_payload)

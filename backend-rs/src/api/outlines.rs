@@ -31,6 +31,7 @@ use self::contract_prepare_owner::{
     prepare_outline_generate_contract, OutlineExpandContractInput, OutlineExpandContractMode,
     OutlineGenerateContractInput, OutlineGenerateContractMode,
 };
+use crate::ai::execution_trace::TrackedAIStream;
 use crate::ai::service::AIService;
 use crate::api::wizard::OutlineRequest;
 use crate::models::{chapter, outline, project};
@@ -42,6 +43,7 @@ use crate::services::generation_execution_audit_service::{
 };
 use crate::services::outline_service::OutlineService;
 use crate::services::prompt_template_service::PromptTemplateService;
+use crate::services::role_model_policy_service::ResolvedRoleModelPolicyV1;
 use crate::services::settings_service::SettingsService;
 use crate::services::wizard_service;
 use crate::services::wizard_service::{
@@ -796,6 +798,46 @@ fn chapter_model_to_result(chapter_model: &chapter::Model) -> Value {
     })
 }
 
+async fn parse_continuation<F: std::future::Future<Output = Result<String, String>>>(
+    channel: &SseChannel,
+    response: &str,
+    retry: impl FnOnce() -> F,
+) -> Result<Vec<Value>, String> {
+    channel
+        .progress("解析续写大纲数据...", 55, "processing")
+        .await;
+    let cleaned = clean_json_response(response);
+    let data = match serde_json::from_str::<Value>(&cleaned) {
+        Ok(data) => data,
+        Err(_) => {
+            let message = if cleaned.trim().is_empty() {
+                "AI返回为空，自动重试..."
+            } else {
+                "JSON解析失败，自动重试..."
+            };
+            channel.progress(message, 56, "processing").await;
+            let retry_cleaned = clean_json_response(&retry().await?);
+            if retry_cleaned.trim().is_empty() {
+                return Err("续写大纲生成失败（AI重试后仍返回为空）".into());
+            }
+            let data = serde_json::from_str(&retry_cleaned)
+                .map_err(|error| format!("续写大纲JSON解析失败（已重试）: {error}"))?;
+            channel
+                .progress("已自动修复返回格式，继续保存...", 58, "processing")
+                .await;
+            data
+        }
+    };
+    let items = normalize_outline_items(&data);
+    if items.is_empty() {
+        return Err("续写大纲生成失败，AI返回为空".into());
+    }
+    channel
+        .progress("保存续写大纲到数据库...", 60, "processing")
+        .await;
+    Ok(items)
+}
+
 async fn execute_continue_outline_request(
     db: &DatabaseConnection,
     channel: &SseChannel,
@@ -828,7 +870,6 @@ async fn execute_continue_outline_request(
     let resolved_policy = prepared_ai.resolved_policy;
     let allow_model_fallback = prepared_ai.allow_model_fallback;
     let ai_service = AIService::new(prepared_ai.ai_config);
-    let mut generation_execution_audit: Vec<GenerationExecutionAuditV1> = Vec::new();
 
     channel
         .progress("准备续写大纲提示词...", 5, "processing")
@@ -1010,337 +1051,233 @@ async fn execute_continue_outline_request(
     channel
         .progress("AI正在续写大纲...", 10, "processing")
         .await;
-    let progress = Mutex::new(10u32);
-    let mut accumulated = String::new();
-    let mut chunk_count = 0u64;
-
-    let tracked_stream = ai_service.generate_text_stream_tracked(
-        prompt.clone(),
-        Some(sys_prompt.clone()),
-        None,
-        allow_model_fallback,
-    );
-    let mut rx = tracked_stream.stream;
-    let execution_completion = tracked_stream.completion;
-    while let Some(chunk_result) = rx.next().await {
-        match chunk_result {
-            Ok(chunk) => {
-                if let Some(reasoning) = chunk.reasoning_content {
-                    channel.reasoning_chunk(&reasoning).await;
-                }
-                if let Some(text) = chunk.content {
-                    accumulated.push_str(&text);
-                    channel.chunk(&text).await;
-                    chunk_count += 1;
-
-                    if chunk_count.is_multiple_of(10) {
-                        let pct = (*progress.lock().await + 1).min(55);
-                        channel
-                            .progress(
-                                &format!("续写大纲中... ({}字符)", accumulated.len()),
-                                pct,
-                                "processing",
-                            )
-                            .await;
-                        *progress.lock().await = pct;
-                    }
-                }
-
-                if chunk.done {
-                    break;
-                }
-            }
-            Err(error) => {
-                channel
-                    .progress(
-                        &format!("⚠ 续写警告: {}", error),
-                        *progress.lock().await,
-                        "processing",
-                    )
-                    .await;
-            }
-        }
+    OutlineContinuation {
+        db,
+        channel,
+        user_id,
+        project_model,
+        chapter_count: request.chapter_count,
+        start_chapter,
+        policy: &resolved_policy,
     }
-    let primary_execution = match execution_completion.await {
-        Ok(execution) => execution,
-        Err(_) => {
-            channel.error("续写大纲执行审计通道已关闭", 500).await;
-            return;
-        }
-    };
-    match build_generation_execution_audit(&resolved_policy, &primary_execution) {
-        Ok(audit) => generation_execution_audit.push(audit),
-        Err(error) => {
-            channel
-                .error(&format!("构建续写大纲执行审计失败: {}", error), 500)
-                .await;
-            return;
-        }
-    }
-
-    channel
-        .progress("解析续写大纲数据...", 55, "processing")
-        .await;
-    let cleaned = clean_json_response(&accumulated);
-    let outline_data = if cleaned.trim().is_empty() {
-        channel
-            .progress("AI返回为空，自动重试...", 56, "processing")
-            .await;
-        let mut retry_acc = String::new();
-        let tracked_retry = ai_service.generate_text_stream_tracked(
-            prompt,
-            Some(sys_prompt),
+    .run(|| {
+        ai_service.generate_text_stream_tracked(
+            prompt.clone(),
+            Some(sys_prompt.clone()),
             None,
             allow_model_fallback,
-        );
-        let mut retry_rx = tracked_retry.stream;
-        let retry_completion = tracked_retry.completion;
-        while let Some(chunk_result) = retry_rx.next().await {
-            if let Ok(chunk) = chunk_result {
-                if let Some(reasoning) = chunk.reasoning_content {
-                    channel.reasoning_chunk(&reasoning).await;
-                }
-                if let Some(text) = chunk.content {
-                    retry_acc.push_str(&text);
-                    channel.chunk(&text).await;
-                }
-                if chunk.done {
-                    break;
-                }
-            }
-        }
-        let retry_execution = match retry_completion.await {
-            Ok(execution) => execution,
-            Err(_) => {
-                channel.error("续写大纲重试执行审计通道已关闭", 500).await;
-                return;
-            }
-        };
-        match build_generation_execution_audit(&resolved_policy, &retry_execution) {
-            Ok(audit) => generation_execution_audit.push(audit),
-            Err(error) => {
-                channel
-                    .error(&format!("构建续写大纲重试执行审计失败: {}", error), 500)
-                    .await;
-                return;
-            }
-        }
-        let retry_cleaned = clean_json_response(&retry_acc);
-        if retry_cleaned.trim().is_empty() {
-            channel
-                .error("续写大纲生成失败（AI重试后仍返回为空）", 500)
-                .await;
-            return;
-        }
-        match serde_json::from_str::<Value>(&retry_cleaned) {
-            Ok(data) => {
-                channel
-                    .progress("已自动修复返回格式，继续保存...", 58, "processing")
-                    .await;
-                normalize_outline_items(&data)
-            }
-            Err(error) => {
-                channel
-                    .error(&format!("续写大纲JSON解析失败（已重试）: {}", error), 500)
-                    .await;
-                return;
-            }
-        }
-    } else {
-        match serde_json::from_str::<Value>(&cleaned) {
-            Ok(data) => normalize_outline_items(&data),
-            Err(_error) => {
-                channel
-                    .progress("JSON解析失败，自动重试...", 56, "processing")
-                    .await;
-                let mut retry_acc = String::new();
-                let tracked_retry = ai_service.generate_text_stream_tracked(
-                    prompt,
-                    Some(sys_prompt),
-                    None,
-                    allow_model_fallback,
-                );
-                let mut retry_rx = tracked_retry.stream;
-                let retry_completion = tracked_retry.completion;
-                while let Some(chunk_result) = retry_rx.next().await {
-                    if let Ok(chunk) = chunk_result {
-                        if let Some(reasoning) = chunk.reasoning_content {
-                            channel.reasoning_chunk(&reasoning).await;
-                        }
-                        if let Some(text) = chunk.content {
-                            retry_acc.push_str(&text);
-                            channel.chunk(&text).await;
-                        }
-                        if chunk.done {
-                            break;
-                        }
-                    }
-                }
-                let retry_execution = match retry_completion.await {
-                    Ok(execution) => execution,
-                    Err(_) => {
-                        channel.error("续写大纲重试执行审计通道已关闭", 500).await;
-                        return;
-                    }
-                };
-                match build_generation_execution_audit(&resolved_policy, &retry_execution) {
-                    Ok(audit) => generation_execution_audit.push(audit),
-                    Err(error) => {
-                        channel
-                            .error(&format!("构建续写大纲重试执行审计失败: {}", error), 500)
-                            .await;
-                        return;
-                    }
-                }
-                let retry_cleaned = clean_json_response(&retry_acc);
-                if retry_cleaned.trim().is_empty() {
-                    channel
-                        .error("续写大纲生成失败（AI重试后仍返回为空）", 500)
-                        .await;
-                    return;
-                }
-                match serde_json::from_str::<Value>(&retry_cleaned) {
-                    Ok(data) => {
-                        channel
-                            .progress("已自动修复返回格式，继续保存...", 58, "processing")
-                            .await;
-                        normalize_outline_items(&data)
-                    }
-                    Err(error) => {
-                        channel
-                            .error(&format!("续写大纲JSON解析失败（已重试）: {}", error), 500)
-                            .await;
-                        return;
-                    }
-                }
-            }
-        }
-    };
+        )
+    })
+    .await;
+}
 
-    if outline_data.is_empty() {
-        channel.error("续写大纲生成失败，AI返回为空", 500).await;
-        return;
+struct OutlineContinuation<'a> {
+    db: &'a DatabaseConnection,
+    channel: &'a SseChannel,
+    user_id: &'a str,
+    project_model: &'a project::Model,
+    chapter_count: usize,
+    start_chapter: i32,
+    policy: &'a ResolvedRoleModelPolicyV1,
+}
+
+impl OutlineContinuation<'_> {
+    async fn collect(
+        &self,
+        mut tracked: TrackedAIStream,
+        retry: bool,
+        audits: &mut Vec<GenerationExecutionAuditV1>,
+    ) -> Result<String, String> {
+        let mut progress = 10;
+        let mut accumulated = String::new();
+        let mut chunk_count = 0u64;
+        while let Some(result) = tracked.stream.next().await {
+            let chunk = match result {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    if !retry {
+                        self.channel
+                            .progress(&format!("⚠ 续写警告: {error}"), progress, "processing")
+                            .await;
+                    }
+                    continue;
+                }
+            };
+            if let Some(reasoning) = chunk.reasoning_content {
+                self.channel.reasoning_chunk(&reasoning).await;
+            }
+            if let Some(text) = chunk.content {
+                accumulated.push_str(&text);
+                self.channel.chunk(&text).await;
+                chunk_count += 1;
+                if !retry && chunk_count.is_multiple_of(10) {
+                    progress = (progress + 1).min(55);
+                    self.channel
+                        .progress(
+                            &format!("续写大纲中... ({}字符)", accumulated.len()),
+                            progress,
+                            "processing",
+                        )
+                        .await;
+                }
+            }
+            if chunk.done {
+                break;
+            }
+        }
+        let stage = if retry {
+            "续写大纲重试"
+        } else {
+            "续写大纲"
+        };
+        let execution = tracked
+            .completion
+            .await
+            .map_err(|_| format!("{stage}执行审计通道已关闭"))?;
+        audits.push(
+            build_generation_execution_audit(self.policy, &execution)
+                .map_err(|error| format!("构建{stage}执行审计失败: {error}"))?,
+        );
+        Ok(accumulated)
     }
 
-    channel
-        .progress("保存续写大纲到数据库...", 60, "processing")
-        .await;
-
-    let mut created_outlines = Vec::new();
-    let mut created_chapters = Vec::new();
-    for (index, item) in outline_data
-        .iter()
-        .take(request.chapter_count.min(outline_data.len()))
-        .enumerate()
-    {
-        let fallback_number = start_chapter + index as i32;
-        let chapter_number = item
-            .get("chapter_number")
-            .and_then(Value::as_i64)
-            .map(|value| value as i32)
-            .unwrap_or(fallback_number);
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("第{}章", chapter_number));
-        let content = build_outline_content(item);
-        let structure = serde_json::to_string(item).unwrap_or_default();
-
-        let created_outline = match OutlineService::create(
-            db,
-            &request.project_id,
-            user_id,
-            &title,
-            Some(&content),
-            Some(chapter_number),
-            Some(&structure),
-        )
-        .await
-        {
-            Ok(Some(model)) => model,
-            Ok(None) => {
-                channel.error("无权创建续写大纲", 403).await;
-                return;
-            }
-            Err(error) => {
-                channel
-                    .error(&format!("保存续写大纲失败: {}", error), 500)
-                    .await;
+    async fn run(&self, mut start: impl FnMut() -> TrackedAIStream) {
+        let mut audits = Vec::with_capacity(2);
+        let response = match self.collect(start(), false, &mut audits).await {
+            Ok(response) => response,
+            Err(message) => {
+                self.channel.error(&message, 500).await;
                 return;
             }
         };
+        match parse_continuation(self.channel, &response, || {
+            self.collect(start(), true, &mut audits)
+        })
+        .await
+        {
+            Ok(items) => self.save(items, audits).await,
+            Err(message) => self.channel.error(&message, 500).await,
+        }
+    }
 
-        if project_model.outline_mode == "one-to-one" {
-            match ChapterService::create(
+    async fn save(
+        &self,
+        outline_data: Vec<Value>,
+        generation_execution_audit: Vec<GenerationExecutionAuditV1>,
+    ) {
+        let (db, channel, user_id, project_model) =
+            (self.db, self.channel, self.user_id, self.project_model);
+        let mut created_outlines = Vec::new();
+        let mut created_chapters = Vec::new();
+        for (index, item) in outline_data.iter().take(self.chapter_count).enumerate() {
+            let fallback_number = self.start_chapter + index as i32;
+            let chapter_number = item
+                .get("chapter_number")
+                .and_then(Value::as_i64)
+                .map(|value| value as i32)
+                .unwrap_or(fallback_number);
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("第{}章", chapter_number));
+            let content = build_outline_content(item);
+            let structure = serde_json::to_string(item).unwrap_or_default();
+
+            let created_outline = match OutlineService::create(
                 db,
-                &request.project_id,
+                &project_model.id,
                 user_id,
-                ChapterCreateAttributes {
-                    title: &title,
-                    chapter_number,
-                    content: None,
-                    summary: Some(&content),
-                    status: Some("pending"),
-                    outline_id: None,
-                    sub_index: Some(1),
-                    expansion_plan: None,
-                },
+                &title,
+                Some(&content),
+                Some(chapter_number),
+                Some(&structure),
             )
             .await
             {
-                Ok(Some(chapter_model)) => created_chapters.push(chapter_model),
+                Ok(Some(model)) => model,
                 Ok(None) => {
-                    channel.error("无权创建续写章节", 403).await;
+                    channel.error("无权创建续写大纲", 403).await;
                     return;
                 }
                 Err(error) => {
                     channel
-                        .progress(&format!("⚠ 创建章节失败: {}", error), 80, "processing")
+                        .error(&format!("保存续写大纲失败: {}", error), 500)
                         .await;
+                    return;
+                }
+            };
+
+            if project_model.outline_mode == "one-to-one" {
+                match ChapterService::create(
+                    db,
+                    &project_model.id,
+                    user_id,
+                    ChapterCreateAttributes {
+                        title: &title,
+                        chapter_number,
+                        content: None,
+                        summary: Some(&content),
+                        status: Some("pending"),
+                        outline_id: None,
+                        sub_index: Some(1),
+                        expansion_plan: None,
+                    },
+                )
+                .await
+                {
+                    Ok(Some(chapter_model)) => created_chapters.push(chapter_model),
+                    Ok(None) => {
+                        channel.error("无权创建续写章节", 403).await;
+                        return;
+                    }
+                    Err(error) => {
+                        channel
+                            .progress(&format!("⚠ 创建章节失败: {}", error), 80, "processing")
+                            .await;
+                    }
                 }
             }
+
+            created_outlines.push(created_outline);
         }
 
-        created_outlines.push(created_outline);
-    }
-
-    channel
-        .progress(
-            &format!("已续写{}个大纲节点", created_outlines.len()),
-            78,
-            "processing",
-        )
-        .await;
-
-    if project_model.outline_mode == "one-to-one" {
         channel
             .progress(
-                &format!("已自动创建{}个续写章节", created_chapters.len()),
-                85,
+                &format!("已续写{}个大纲节点", created_outlines.len()),
+                78,
                 "processing",
             )
             .await;
-    }
 
-    let all_outlines = match OutlineService::list(db, &request.project_id, user_id).await {
-        Ok(Some(items)) => items,
-        Ok(None) => {
-            channel.error("项目不存在或无权限", 404).await;
-            return;
-        }
-        Err(error) => {
+        if project_model.outline_mode == "one-to-one" {
             channel
-                .error(&format!("加载续写结果失败: {}", error), 500)
+                .progress(
+                    &format!("已自动创建{}个续写章节", created_chapters.len()),
+                    85,
+                    "processing",
+                )
                 .await;
-            return;
         }
-    };
 
-    channel.progress("续写完成", 100, "success").await;
-    channel
+        let all_outlines = match OutlineService::list(db, &project_model.id, user_id).await {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                channel.error("项目不存在或无权限", 404).await;
+                return;
+            }
+            Err(error) => {
+                channel
+                    .error(&format!("加载续写结果失败: {}", error), 500)
+                    .await;
+                return;
+            }
+        };
+
+        channel.progress("续写完成", 100, "success").await;
+        channel
         .result(&json!({
             "message": format!(
                 "续写完成！新增{}章，总计{}章",
@@ -1356,7 +1293,8 @@ async fn execute_continue_outline_request(
             "generation_execution_audit": generation_execution_audit,
         }))
         .await;
-    channel.done().await;
+        channel.done().await;
+    }
 }
 
 pub(crate) async fn execute_outline_expand_request(
@@ -2164,6 +2102,185 @@ mod tests {
             created_at: NaiveDateTime::parse_from_str("1970-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
                 .unwrap(),
             updated_at: None,
+        }
+    }
+
+    #[test]
+    fn expansion_fields_keep_defaults_and_business_context() {
+        let mut project = project_model();
+        project.genre = None;
+        project.narrative_perspective = None;
+        let fields =
+            crate::services::outline_expansion_generation_service::build_expansion_prompt_fields(
+                &project,
+                &outline_model("1", 5, "起点", None),
+                "人物",
+                "上下文",
+                "策略",
+                3,
+            );
+        assert_eq!(fields.len(), 16);
+        for (key, value) in [
+            ("project_genre", "通用"),
+            ("project_narrative_perspective", "第三人称"),
+            ("outline_order_index", "5"),
+            ("outline_title", "起点"),
+            ("outline_content", "章节内容"),
+            ("characters_info", "人物"),
+            ("context_info", "上下文"),
+            ("strategy_instruction", "策略"),
+            ("target_chapter_count", "3"),
+            ("scene_field", ""),
+            ("scene_instruction", ""),
+        ] {
+            assert_eq!(fields[key], value);
+        }
+    }
+
+    pub(super) fn planner_policy() -> super::ResolvedRoleModelPolicyV1 {
+        use crate::services::role_model_policy_service::{
+            GenerationRole, ModelSelectionSource, ResolvedRoleModelPolicyV1,
+            ROLE_MODEL_POLICY_SCHEMA_VERSION,
+        };
+        ResolvedRoleModelPolicyV1 {
+            role: GenerationRole::Planner,
+            policy_schema_version: ROLE_MODEL_POLICY_SCHEMA_VERSION.to_string(),
+            policy_digest: "planner-policy-digest".to_string(),
+            requested_provider: Some("openai".to_string()),
+            requested_model: Some("planner-requested".to_string()),
+            resolved_provider: "openai".to_string(),
+            resolved_model: "planner-resolved".to_string(),
+            provider_source: ModelSelectionSource::GlobalSettings,
+            model_source: ModelSelectionSource::RoleOverride,
+        }
+    }
+
+    fn outline_stream(text: Option<&str>) -> super::TrackedAIStream {
+        use crate::ai::{
+            execution_trace::{build_ai_execution_trace, AIExecutionOutcome},
+            types::AIStreamChunk,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (finish, completion) = tokio::sync::oneshot::channel();
+        if let Some(text) = text {
+            tx.try_send(Ok(AIStreamChunk {
+                content: Some(text.to_string()),
+                reasoning_content: Some("思考".into()),
+                done: true,
+                tool_calls: None,
+                finish_reason: None,
+            }))
+            .unwrap();
+            finish
+                .send(build_ai_execution_trace(
+                    "openai",
+                    "planner-resolved",
+                    "planner-resolved",
+                    AIExecutionOutcome::Succeeded,
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+        super::TrackedAIStream {
+            stream: tokio_stream::wrappers::ReceiverStream::new(rx),
+            completion,
+        }
+    }
+
+    #[tokio::test]
+    async fn continuation_only_retries_malformed_output_once_before_saving() {
+        use crate::utils::sse::{SseChannel, SseTaskCapture};
+        let valid = r#"{"chapters":[{"title":"新章"}]}"#;
+        for (first, second, reason, failure) in [
+            (valid, "", "", ""),
+            (" ", valid, "AI返回为空", ""),
+            ("{", valid, "JSON解析失败", ""),
+            (
+                "{",
+                "",
+                "JSON解析失败",
+                "续写大纲生成失败（AI重试后仍返回为空）",
+            ),
+            ("", "{", "AI返回为空", "续写大纲JSON解析失败（已重试）"),
+            ("[]", "", "", "续写大纲生成失败，AI返回为空"),
+            (
+                "{",
+                "closed",
+                "JSON解析失败",
+                "续写大纲重试执行审计通道已关闭",
+            ),
+        ] {
+            let capture = std::sync::Arc::new(tokio::sync::Mutex::new(SseTaskCapture::default()));
+            let channel = SseChannel::for_task(capture.clone());
+            use sea_orm::{
+                ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel, Schema,
+            };
+            let db = Database::connect("sqlite::memory:").await.unwrap();
+            let backend = db.get_database_backend();
+            let schema = Schema::new(backend);
+            for table in [
+                schema.create_table_from_entity(project::Entity),
+                schema.create_table_from_entity(outline::Entity),
+            ] {
+                db.execute(backend.build(&table)).await.unwrap();
+            }
+            let project = project_model()
+                .into_active_model()
+                .insert(&db)
+                .await
+                .unwrap();
+            let mut calls = 0;
+            super::OutlineContinuation {
+                db: &db,
+                channel: &channel,
+                user_id: "user-1",
+                project_model: &project,
+                chapter_count: 1,
+                start_chapter: 2,
+                policy: &planner_policy(),
+            }
+            .run(|| {
+                calls += 1;
+                if calls == 1 {
+                    return outline_stream(Some(first));
+                }
+                let state = capture.try_lock().unwrap();
+                assert_eq!(state.progress, Some(56));
+                assert!(state.message.as_deref().unwrap().starts_with(reason));
+                outline_stream((second != "closed").then_some(second))
+            })
+            .await;
+            assert_eq!(calls, if reason.is_empty() { 1 } else { 2 });
+            let rows = outline::Entity::find().all(&db).await.unwrap();
+            let state = capture.lock().await;
+            if failure.is_empty() {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].title, "新章");
+                assert_eq!(rows[0].order_index, Some(2));
+                let result = state.result.as_ref().unwrap();
+                assert_eq!(
+                    result["generation_execution_audit"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    calls
+                );
+                assert_eq!(result["new_chapters"], 1);
+                let progress = if calls == 1 {
+                    vec![55, 60, 78, 100]
+                } else {
+                    vec![55, 56, 58, 60, 78, 100]
+                };
+                assert_eq!(state.progress_events, progress);
+                assert_eq!(state.progress, Some(100));
+                assert!(state.done);
+            } else {
+                assert!(rows.is_empty());
+                assert!(state.error.as_deref().unwrap().starts_with(failure));
+                assert!(state.result.is_none());
+                assert!(state.progress.unwrap() < 60);
+            }
         }
     }
 

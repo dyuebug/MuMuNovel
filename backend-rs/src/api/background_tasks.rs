@@ -9,9 +9,11 @@ use futures::StreamExt;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
-use tokio::task::JoinHandle;
+mod channel;
+pub(crate) mod shared;
+#[cfg(test)]
+mod shared_tests;
+use channel::run_channel_task;
 use uuid::Uuid;
 
 use crate::api::careers::execute_career_system_request;
@@ -61,14 +63,13 @@ use crate::services::novel_autopilot::{
     repository::{NovelAutopilotRepository, NovelAutopilotRepositoryError},
     types::NovelAutopilotRunStatus,
 };
+use crate::tasks::catalog::{definition_for, ProjectRequirement, TaskExecutor};
 use crate::tasks::checkpoint::touch_checkpoint_at;
 use crate::tasks::registry::TaskRegistry;
 use crate::tasks::stream::TaskStreamHub;
 use crate::tasks::types::{
     TaskCreateRequest, TaskEvent, TaskListQuery, TaskRecord, TaskStatus, TaskWorkflowUpdate,
 };
-use crate::utils::sse::{SseChannel, SseTaskCapture, SseTaskOutputEvent};
-
 const BACKGROUND_TASKS_LIST_CREATE_ROUTE: &str = "/background-tasks";
 const BACKGROUND_TASKS_DETAIL_ROUTE: &str = "/background-tasks/{task_id}";
 const BACKGROUND_TASKS_STREAM_ROUTE: &str = "/background-tasks/{task_id}/stream";
@@ -436,22 +437,14 @@ fn adapt_organization_generation_task_request(
 }
 
 fn task_type_allows_empty_project(task_type: &str) -> bool {
-    matches!(
-        task_type,
-        "wizard_world_building"
-            | "inspiration_generate_options"
-            | "inspiration_refine_options"
-            | "inspiration_quick_generate"
-            | "book_import_apply"
-            | "book_import_retry_failed_steps"
-            | "polish_text"
-            | "polish_batch"
-    )
+    definition_for(task_type).is_some_and(|entry| entry.project == ProjectRequirement::Optional)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthenticatedTaskCreateError {
     ProjectRequired,
+    Capacity(&'static str),
+    StorageUnavailable,
     AutopilotAuditUnavailable,
 }
 
@@ -487,6 +480,10 @@ pub(crate) enum NovelBookAutopilotTaskScheduleError {
 impl NovelBookAutopilotTaskScheduleError {
     pub(crate) const fn code(&self) -> &'static str {
         match self {
+            Self::TaskCreate(AuthenticatedTaskCreateError::Capacity(_)) => "task_capacity_exceeded",
+            Self::TaskCreate(AuthenticatedTaskCreateError::StorageUnavailable) => {
+                "task_store_unavailable"
+            }
             Self::TaskCreate(AuthenticatedTaskCreateError::ProjectRequired) => {
                 "novel_autopilot_project_required"
             }
@@ -497,6 +494,27 @@ impl NovelBookAutopilotTaskScheduleError {
             Self::Repository(error) => error.code(),
         }
     }
+}
+
+async fn audit_before_admission(
+    db: &impl sea_orm::ConnectionTrait,
+    record: &TaskRecord,
+    payload: &Value,
+) -> Result<(), AuthenticatedTaskCreateError> {
+    if record.task_type != "novel_autopilot" {
+        return Ok(());
+    }
+    create_queued_autopilot_invocation_audit(db, record, payload)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                event = "autopilot_invocation_audit_queue_failed",
+                task_id = %record.task_id,
+                error_code = error.code(),
+                "autopilot task was not spawned because its durable audit could not be created"
+            );
+            AuthenticatedTaskCreateError::AutopilotAuditUnavailable
+        })
 }
 
 async fn prepare_task_for_authenticated_user(
@@ -515,25 +533,6 @@ async fn prepare_task_for_authenticated_user(
         format!("{:x}", md5::compute(json_str.as_bytes()))
     });
 
-    // Deduplication remains owned by the generic task lifecycle.
-    if let Some(ref fingerprint) = fingerprint {
-        if let Some(existing) = registry
-            .find_active(user_id, &req.task_type, &req.project_id, Some(fingerprint))
-            .await
-        {
-            let mut payload = compatible_task_payload(&existing);
-            if let Some(map) = payload.as_object_mut() {
-                map.insert("message".to_string(), json!("相同任务已在执行中"));
-            }
-            return Ok(AuthenticatedTaskPreparation::Existing(
-                AuthenticatedTaskCreateResponse {
-                    status: StatusCode::OK,
-                    payload,
-                },
-            ));
-        }
-    }
-
     let mut record = TaskRecord::new(
         task_id,
         req.task_type,
@@ -545,26 +544,30 @@ async fn prepare_task_for_authenticated_user(
     record.stage_code = req.stage_code;
     record.workflow_scope = req.workflow_scope;
     record.payload_fingerprint = fingerprint;
-    if let Some(checkpoint) = req.checkpoint {
-        record.checkpoint = Some(checkpoint);
-    }
-
+    record.checkpoint = req.checkpoint;
     let payload = req.payload.unwrap_or_else(|| json!({}));
-    if record.task_type == "novel_autopilot" {
-        create_queued_autopilot_invocation_audit(db, &record, &payload)
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    event = "autopilot_invocation_audit_queue_failed",
-                    task_id = %record.task_id,
-                    error_code = error.code(),
-                    "autopilot task was not spawned because its durable audit could not be created"
-                );
-                AuthenticatedTaskCreateError::AutopilotAuditUnavailable
-            })?;
+    let existing = if let Some(store) = &registry.shared {
+        shared::admit(store, &record, &payload).await?
+    } else {
+        registry
+            .admit_bounded(
+                &record,
+                audit_before_admission(db, &record, &payload),
+                AuthenticatedTaskCreateError::Capacity,
+            )
+            .await?
+    };
+    if let Some(existing) = existing {
+        let mut payload = compatible_task_payload(&existing);
+        payload["message"] = json!("相同任务已在执行中");
+        return Ok(AuthenticatedTaskPreparation::Existing(
+            AuthenticatedTaskCreateResponse {
+                status: StatusCode::OK,
+                payload,
+            },
+        ));
     }
 
-    registry.insert(record.clone()).await;
     let execution_payload = prepare_task_execution_payload(&record, payload);
     let response = AuthenticatedTaskCreateResponse {
         status: StatusCode::CREATED,
@@ -767,6 +770,12 @@ pub async fn create_task(
     .await
     {
         Ok(response) => (response.status, Json(response.payload)).into_response(),
+        Err(AuthenticatedTaskCreateError::Capacity(scope)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(crate::tasks::capacity::rejected(scope)),
+        )
+            .into_response(),
+        Err(AuthenticatedTaskCreateError::StorageUnavailable) => shared::unavailable(),
         Err(AuthenticatedTaskCreateError::ProjectRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"success": false, "message": "project_id is required for this task type"})),
@@ -795,54 +804,64 @@ fn spawn_task_execution(
             record.task_id.clone(),
         );
         let cancellation_token = cancellation_registration.token();
-        match wait_for_task_not_before(&payload, &cancellation_token).await {
-            Ok(true) => {}
-            Ok(false) => {
-                cancellation_registration.cleanup();
-                return;
-            }
-            Err(error) => {
-                if mark_task_running(&registry, &stream_hub, &record.task_id, "任务调度时间无效")
-                    .await
-                {
-                    best_effort_wait_for_human_after_execution_failure(
-                        &db,
-                        &record,
-                        &payload,
-                        NOVEL_BOOK_AUTOPILOT_EXECUTION_FAILED,
-                    )
-                    .await;
-                    fail_task(&registry, &stream_hub, &record.task_id, &error).await;
+        let execution = async {
+            match wait_for_task_not_before(&payload, &cancellation_token).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return;
                 }
-                cancellation_registration.cleanup();
+                Err(error) => {
+                    if mark_task_running(
+                        &registry,
+                        &stream_hub,
+                        &record.task_id,
+                        "任务调度时间无效",
+                    )
+                    .await
+                    {
+                        best_effort_wait_for_human_after_execution_failure(
+                            &db,
+                            &record,
+                            &payload,
+                            NOVEL_BOOK_AUTOPILOT_EXECUTION_FAILED,
+                        )
+                        .await;
+                        fail_task(&registry, &stream_hub, &record.task_id, &error).await;
+                    }
+
+                    return;
+                }
+            }
+            if !mark_task_running(&registry, &stream_hub, &record.task_id, "任务已开始执行").await
+            {
                 return;
             }
-        }
-        if !mark_task_running(&registry, &stream_hub, &record.task_id, "任务已开始执行").await
-        {
-            cancellation_registration.cleanup();
-            return;
-        }
 
-        let result = tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => None,
-            result = execute_task(
-                TaskExecutorDependencies {
-                    db: &db,
-                    registry: &registry,
-                    stream_hub: &stream_hub,
-                    book_import_service: book_import_service.clone(),
-                    candidate_gateway_config: candidate_gateway_config.clone(),
-                },
-                &record,
-                payload,
-                cancellation_token.clone(),
-            ) => Some(result),
+            let result = tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => None,
+                result = execute_task(
+                    TaskExecutorDependencies {
+                        db: &db,
+                        registry: &registry,
+                        stream_hub: &stream_hub,
+                        book_import_service: book_import_service.clone(),
+                        candidate_gateway_config: candidate_gateway_config.clone(),
+                    },
+                    &record,
+                    payload,
+                    cancellation_token.clone(),
+                ) => Some(result),
+            };
+
+            if let Some(Err(error)) = result {
+                fail_task(&registry, &stream_hub, &record.task_id, &error).await;
+            }
         };
-
-        if let Some(Err(error)) = result {
-            fail_task(&registry, &stream_hub, &record.task_id, &error).await;
+        tokio::select! {
+            biased;
+            _=shared::watch_lease(&registry,&record.task_id)=>{cancellation_token.cancel();}
+            _=execution=>{}
         }
         cancellation_registration.cleanup();
     });
@@ -1062,199 +1081,6 @@ async fn fail_task(
     }
 }
 
-async fn fanout_channel_output_events_if_active(
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
-    task_id: &str,
-    output_events: Vec<SseTaskOutputEvent>,
-) -> bool {
-    if output_events.is_empty() {
-        return registry
-            .get(task_id)
-            .await
-            .is_some_and(|record| record.status.is_active());
-    }
-
-    let is_active = registry
-        .get(task_id)
-        .await
-        .is_some_and(|record| record.status.is_active());
-    if !is_active {
-        return false;
-    }
-
-    for output_event in output_events {
-        stream_hub
-            .fanout(
-                task_id,
-                &TaskEvent {
-                    event_type: output_event.event_type().to_string(),
-                    task_id: Some(task_id.to_string()),
-                    message: None,
-                    progress: None,
-                    status: None,
-                    content: Some(output_event.content().to_string()),
-                    data: None,
-                    error: None,
-                },
-            )
-            .await;
-    }
-
-    true
-}
-
-async fn sync_channel_state_to_task(
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
-    task_id: &str,
-    state_capture: Arc<Mutex<SseTaskCapture>>,
-    result_capture: Arc<Mutex<Option<serde_json::Value>>>,
-) -> Result<serde_json::Value, String> {
-    let (state, output_events) = {
-        let mut capture = state_capture.lock().await;
-        let output_events = capture.drain_output_events();
-        (capture.clone(), output_events)
-    };
-    let result = result_capture.lock().await.clone().or(state.result.clone());
-
-    fanout_channel_output_events_if_active(registry, stream_hub, task_id, output_events).await;
-
-    if let Some(error) = state.error {
-        return Err(error);
-    }
-
-    let now = Utc::now();
-    let updated = registry
-        .update_if(
-            task_id,
-            |record| record.status.is_active(),
-            |record| {
-                if let Some(message) = &state.message {
-                    record.message = message.clone();
-                }
-                if let Some(progress) = state.progress {
-                    record.progress = progress as i32;
-                }
-                record.updated_at = now;
-            },
-        )
-        .await;
-
-    if let Some(record) = updated {
-        stream_hub
-            .fanout(
-                task_id,
-                &TaskEvent {
-                    event_type: "progress".into(),
-                    task_id: Some(task_id.to_string()),
-                    message: Some(record.message),
-                    progress: Some(record.progress),
-                    status: Some(record.status.to_string()),
-                    content: None,
-                    data: None,
-                    error: None,
-                },
-            )
-            .await;
-    }
-
-    result.ok_or_else(|| "后台任务未返回结果".to_string())
-}
-
-fn spawn_channel_progress_bridge(
-    registry: TaskRegistry,
-    stream_hub: TaskStreamHub,
-    task_id: String,
-    state_capture: Arc<Mutex<SseTaskCapture>>,
-    cancellation_token: CooperativeCancellationToken,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut last_message: Option<String> = None;
-        let mut last_progress: Option<i32> = None;
-        let mut last_status: Option<String> = None;
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-            }
-
-            let (state, output_events) = {
-                let mut capture = state_capture.lock().await;
-                let output_events = capture.drain_output_events();
-                (capture.clone(), output_events)
-            };
-            if !fanout_channel_output_events_if_active(
-                &registry,
-                &stream_hub,
-                &task_id,
-                output_events,
-            )
-            .await
-            {
-                break;
-            }
-
-            let progress = state.progress.map(|value| value.clamp(0, 100) as i32);
-            let has_update =
-                state.message.is_some() || progress.is_some() || state.status.is_some();
-            let changed = state.message != last_message
-                || progress != last_progress
-                || state.status != last_status;
-            let should_stop = state.done || state.error.is_some();
-
-            if has_update && changed {
-                let now = Utc::now();
-                let updated = registry
-                    .update_if(
-                        &task_id,
-                        |record| record.status.is_active(),
-                        |record| {
-                            if let Some(message) = &state.message {
-                                record.message = message.clone();
-                            }
-                            if let Some(progress) = progress {
-                                record.progress = record.progress.max(progress);
-                            }
-                            record.updated_at = now;
-                        },
-                    )
-                    .await;
-
-                if let Some(record) = updated {
-                    stream_hub
-                        .fanout(
-                            &task_id,
-                            &TaskEvent {
-                                event_type: "progress".into(),
-                                task_id: Some(task_id.clone()),
-                                message: Some(record.message),
-                                progress: Some(record.progress),
-                                status: Some(record.status.to_string()),
-                                content: None,
-                                data: None,
-                                error: None,
-                            },
-                        )
-                        .await;
-                } else {
-                    break;
-                }
-
-                last_message = state.message.clone();
-                last_progress = progress;
-                last_status = state.status.clone();
-            }
-
-            if should_stop {
-                break;
-            }
-        }
-    })
-}
-
 pub(crate) async fn best_effort_wait_for_human_after_schedule_failure(
     db: &DatabaseConnection,
     lease: &NovelAutopilotNextTickLease,
@@ -1396,580 +1222,296 @@ async fn execute_task(
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<(), String> {
-    let TaskExecutorDependencies {
-        db,
-        registry,
-        stream_hub,
-        book_import_service,
-        candidate_gateway_config,
-    } = dependencies;
-    match record.task_type.as_str() {
-        "novel_autopilot" => {
-            let result = execute_novel_autopilot_task(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("小说自动驾驶已执行确认操作".to_string()),
-            )
-            .await;
+    let db = dependencies.db;
+    let registry = dependencies.registry;
+    let stream_hub = dependencies.stream_hub;
+    let executor = definition_for(&record.task_type).map(|definition| definition.executor);
+    let Some(executor) = executor else {
+        return Err(format!("unsupported task type: {}", record.task_type));
+    };
+    let (result, message): (Value, String) = match executor {
+        TaskExecutor::Independent => {
+            return Err(format!("unsupported task type: {}", record.task_type))
         }
-        "novel_book_autopilot" => {
-            let candidate_gateway_config = candidate_gateway_config
-                .as_ref()
-                .ok_or_else(|| NOVEL_BOOK_AUTOPILOT_SCHEDULE_FAILED.to_string())?;
-            let output_observer =
-                NovelAutopilotOutputObserver::new(stream_hub.clone(), record.task_id.clone());
-            let outcome = match execute_novel_book_autopilot_tick(
-                db,
-                record,
-                payload.clone(),
-                candidate_gateway_config,
-                &output_observer,
-                cancellation_token.clone(),
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if !is_novel_autopilot_execution_cancelled(&error) {
-                        best_effort_wait_for_human_after_execution_failure(
-                            db,
-                            record,
-                            &payload,
-                            NOVEL_BOOK_AUTOPILOT_EXECUTION_FAILED,
-                        )
-                        .await;
-                    }
-                    return Err(error);
-                }
-            };
-            let task_result = match outcome {
-                NovelAutopilotTickOutcome::Completed { task_result }
-                | NovelAutopilotTickOutcome::AwaitingHuman { task_result } => task_result,
-                NovelAutopilotTickOutcome::ScheduleNext {
-                    mut task_result,
-                    lease,
-                } => {
-                    match schedule_owned_novel_book_autopilot_tick(
-                        db.clone(),
-                        registry.clone(),
-                        stream_hub.clone(),
-                        book_import_service.clone(),
-                        candidate_gateway_config.clone(),
-                        &lease,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(NovelBookAutopilotTaskScheduleOutcome::Scheduled { task }) => {
-                            if let Some(result) = task_result.as_object_mut() {
-                                result.insert("next_task".to_string(), task);
-                            }
-                        }
-                        Ok(NovelBookAutopilotTaskScheduleOutcome::Superseded) => {
-                            if let Some(result) = task_result.as_object_mut() {
-                                result.insert(
-                                    "next_dispatch_status".to_string(),
-                                    json!("superseded"),
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            let error_code = error.code();
-                            tracing::error!(
-                                event = "novel_book_autopilot_next_tick_schedule_failed",
-                                error_code,
-                                run_id = %lease.run_id,
-                                run_epoch = lease.epoch,
-                                run_version = lease.version,
-                                parent_task_id = %record.task_id,
-                                "durable novel autopilot could not schedule its next tick"
-                            );
-                            best_effort_wait_for_human_after_schedule_failure(
-                                db, &lease, error_code,
-                            )
-                            .await;
-                            return Err(NOVEL_BOOK_AUTOPILOT_SCHEDULE_FAILED.to_string());
-                        }
-                    }
-                    task_result
-                }
-            };
-            let completion_message = novel_book_autopilot_completion_message(&task_result);
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                task_result,
-                Some(completion_message),
-            )
-            .await;
+        TaskExecutor::NovelAutopilot => (
+            execute_novel_autopilot_task(db, record, payload).await?,
+            "小说自动驾驶已执行确认操作".into(),
+        ),
+        TaskExecutor::NovelBookAutopilot => {
+            let result =
+                run_book_autopilot_tick(&dependencies, record, payload, cancellation_token).await?;
+            let message = novel_book_autopilot_completion_message(&result);
+            (result, message)
         }
-        "wizard_world_building" => {
-            let result = run_wizard_world_building(
-                db,
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("世界观生成完成".to_string()),
-            )
-            .await;
-        }
-        "wizard_career_system" | "careers_generate_system" => {
-            let result = run_wizard_career_system(
-                db,
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("职业体系生成完成".to_string()),
-            )
-            .await;
-        }
-        "wizard_characters" => {
-            let result = run_wizard_characters(
-                db,
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("角色生成完成".to_string()),
-            )
-            .await;
-        }
-        "wizard_outline" | "outline_generate" => {
-            let result = run_wizard_outline(
-                db,
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("大纲生成完成".to_string()),
-            )
-            .await;
-        }
-        "world_regenerate" => {
-            let result = run_world_regenerate(
-                db,
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("世界观重生成完成".to_string()),
-            )
-            .await;
-        }
-        "outline_expand" => {
-            let result = run_outline_expand(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("大纲展开完成".to_string()),
-            )
-            .await;
-        }
-        "outline_batch_expand" => {
-            let result = run_outline_batch_expand(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("批量展开完成".to_string()),
-            )
-            .await;
-        }
-        "character_generate" => {
-            let result = run_character_generate(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("角色生成完成".to_string()),
-            )
-            .await;
-        }
-        "organization_generate" => {
-            let result = run_organization_generate(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("组织生成完成".to_string()),
-            )
-            .await;
-        }
-        "inspiration_generate_options" => {
-            let result = run_inspiration_generate_options(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("灵感选项生成完成".to_string()),
-            )
-            .await;
-        }
-        "inspiration_refine_options" => {
-            let result = run_inspiration_refine_options(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("灵感选项优化完成".to_string()),
-            )
-            .await;
-        }
-        "inspiration_quick_generate" => {
-            let result = run_inspiration_quick_generate(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("灵感补全完成".to_string()),
-            )
-            .await;
-        }
-        "chapter_partial_regenerate" => {
-            let result = run_chapter_partial_regenerate(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("局部重写完成".to_string()),
-            )
-            .await;
-        }
-        "chapter_regenerate" => {
-            let result = run_chapter_regenerate(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("章节重生成完成".to_string()),
-            )
-            .await;
-        }
-        "book_import_apply" => {
-            let result = run_book_import_apply(
-                db,
-                book_import_service.as_ref(),
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("拆书导入完成".to_string()),
-            )
-            .await;
-        }
-        "book_import_retry_failed_steps" => {
-            let result = run_book_import_retry_failed_steps(
-                db,
-                book_import_service.as_ref(),
-                registry,
-                stream_hub,
-                record,
-                payload,
-                cancellation_token.clone(),
-            )
-            .await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("拆书失败步骤重试完成".to_string()),
-            )
-            .await;
-        }
-        "polish_text" => {
-            let result = run_polish_text(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("AI 去味完成".to_string()),
-            )
-            .await;
-        }
-        "polish_batch" => {
-            let result = run_polish_batch(db, record, payload).await?;
-            complete_task(
-                registry,
-                stream_hub,
-                &record.task_id,
-                result,
-                Some("批量 AI 去味完成".to_string()),
-            )
-            .await;
-        }
-        other => {
-            return Err(format!("unsupported task type: {}", other));
-        }
-    }
-
+        TaskExecutor::WizardWorldBuilding => (
+            run_wizard_world_building(&dependencies, record, payload, cancellation_token).await?,
+            "世界观生成完成".into(),
+        ),
+        TaskExecutor::WizardCareerSystem => (
+            run_wizard_career_system(&dependencies, record, payload, cancellation_token).await?,
+            "职业体系生成完成".into(),
+        ),
+        TaskExecutor::WizardCharacters => (
+            run_wizard_characters(&dependencies, record, payload, cancellation_token).await?,
+            "角色生成完成".into(),
+        ),
+        TaskExecutor::WizardOutline => (
+            run_wizard_outline(&dependencies, record, payload, cancellation_token).await?,
+            "大纲生成完成".into(),
+        ),
+        TaskExecutor::WorldRegenerate => (
+            run_world_regenerate(&dependencies, record, payload, cancellation_token).await?,
+            "世界观重生成完成".into(),
+        ),
+        TaskExecutor::OutlineExpand => (
+            run_outline_expand(db, record, payload).await?,
+            "大纲展开完成".into(),
+        ),
+        TaskExecutor::OutlineBatchExpand => (
+            run_outline_batch_expand(db, record, payload).await?,
+            "批量展开完成".into(),
+        ),
+        TaskExecutor::CharacterGenerate => (
+            run_character_generate(db, record, payload).await?,
+            "角色生成完成".into(),
+        ),
+        TaskExecutor::OrganizationGenerate => (
+            run_organization_generate(db, record, payload).await?,
+            "组织生成完成".into(),
+        ),
+        TaskExecutor::InspirationGenerateOptions => (
+            run_inspiration_generate_options(db, record, payload).await?,
+            "灵感选项生成完成".into(),
+        ),
+        TaskExecutor::InspirationRefineOptions => (
+            run_inspiration_refine_options(db, record, payload).await?,
+            "灵感选项优化完成".into(),
+        ),
+        TaskExecutor::InspirationQuickGenerate => (
+            run_inspiration_quick_generate(db, record, payload).await?,
+            "灵感补全完成".into(),
+        ),
+        TaskExecutor::ChapterPartialRegenerate => (
+            run_chapter_partial_regenerate(db, record, payload).await?,
+            "局部重写完成".into(),
+        ),
+        TaskExecutor::ChapterRegenerate => (
+            run_chapter_regenerate(db, record, payload).await?,
+            "章节重生成完成".into(),
+        ),
+        TaskExecutor::BookImportApply => (
+            run_book_import_apply(&dependencies, record, payload, cancellation_token).await?,
+            "拆书导入完成".into(),
+        ),
+        TaskExecutor::BookImportRetryFailedSteps => (
+            run_book_import_retry_failed_steps(&dependencies, record, payload, cancellation_token)
+                .await?,
+            "拆书失败步骤重试完成".into(),
+        ),
+        TaskExecutor::PolishText => (
+            run_polish_text(db, record, payload).await?,
+            "AI 去味完成".into(),
+        ),
+        TaskExecutor::PolishBatch => (
+            run_polish_batch(db, record, payload).await?,
+            "批量 AI 去味完成".into(),
+        ),
+    };
+    complete_task(registry, stream_hub, &record.task_id, result, Some(message)).await;
     Ok(())
 }
 
+async fn run_book_autopilot_tick(
+    dependencies: &TaskExecutorDependencies<'_>,
+    record: &TaskRecord,
+    payload: Value,
+    cancellation_token: CooperativeCancellationToken,
+) -> Result<Value, String> {
+    let db = dependencies.db;
+    let registry = dependencies.registry;
+    let stream_hub = dependencies.stream_hub;
+    let candidate_gateway_config = dependencies
+        .candidate_gateway_config
+        .as_ref()
+        .ok_or_else(|| NOVEL_BOOK_AUTOPILOT_SCHEDULE_FAILED.to_string())?;
+    let output_observer =
+        NovelAutopilotOutputObserver::new(stream_hub.clone(), record.task_id.clone());
+    let outcome = match execute_novel_book_autopilot_tick(
+        db,
+        record,
+        payload.clone(),
+        candidate_gateway_config,
+        &output_observer,
+        cancellation_token,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if !is_novel_autopilot_execution_cancelled(&error) {
+                best_effort_wait_for_human_after_execution_failure(
+                    db,
+                    record,
+                    &payload,
+                    NOVEL_BOOK_AUTOPILOT_EXECUTION_FAILED,
+                )
+                .await;
+            }
+            return Err(error);
+        }
+    };
+    let task_result = match outcome {
+        NovelAutopilotTickOutcome::Completed { task_result }
+        | NovelAutopilotTickOutcome::AwaitingHuman { task_result } => task_result,
+        NovelAutopilotTickOutcome::ScheduleNext {
+            mut task_result,
+            lease,
+        } => {
+            match schedule_owned_novel_book_autopilot_tick(
+                db.clone(),
+                registry.clone(),
+                stream_hub.clone(),
+                dependencies.book_import_service.clone(),
+                candidate_gateway_config.clone(),
+                &lease,
+                None,
+            )
+            .await
+            {
+                Ok(NovelBookAutopilotTaskScheduleOutcome::Scheduled { task }) => {
+                    if let Some(result) = task_result.as_object_mut() {
+                        result.insert("next_task".to_string(), task);
+                    }
+                }
+                Ok(NovelBookAutopilotTaskScheduleOutcome::Superseded) => {
+                    if let Some(result) = task_result.as_object_mut() {
+                        result.insert("next_dispatch_status".to_string(), json!("superseded"));
+                    }
+                }
+                Err(error) => {
+                    let error_code = error.code();
+                    tracing::error!(
+                        event = "novel_book_autopilot_next_tick_schedule_failed",
+                        error_code,
+                        run_id = %lease.run_id,
+                        run_epoch = lease.epoch,
+                        run_version = lease.version,
+                        parent_task_id = %record.task_id,
+                        "durable novel autopilot could not schedule its next tick"
+                    );
+                    best_effort_wait_for_human_after_schedule_failure(db, &lease, error_code).await;
+                    return Err(NOVEL_BOOK_AUTOPILOT_SCHEDULE_FAILED.to_string());
+                }
+            }
+            task_result
+        }
+    };
+    Ok(task_result)
+}
+
 async fn run_wizard_world_building(
-    db: &DatabaseConnection,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<serde_json::Value, String> {
     let body = serde_json::from_value::<WorldBuildingRequest>(payload)
         .map_err(|error| format!("无效的世界观任务参数: {}", error))?;
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    execute_world_building_request(db, &channel, &record.user_id, body).await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            execute_world_building_request(dependencies.db, &channel, &record.user_id, body).await;
+        },
     )
     .await
 }
 
 async fn run_wizard_career_system(
-    db: &DatabaseConnection,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<serde_json::Value, String> {
     let body = serde_json::from_value::<CareerSystemRequest>(payload)
         .map_err(|error| format!("无效的职业体系任务参数: {}", error))?;
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    execute_career_system_request(db, &channel, &record.user_id, body).await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            execute_career_system_request(dependencies.db, &channel, &record.user_id, body).await;
+        },
     )
     .await
 }
 
 async fn run_wizard_characters(
-    db: &DatabaseConnection,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<serde_json::Value, String> {
     let body = serde_json::from_value::<CharactersRequest>(payload)
         .map_err(|error| format!("无效的角色任务参数: {}", error))?;
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    execute_characters_request(db, &channel, &record.user_id, body).await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            execute_characters_request(dependencies.db, &channel, &record.user_id, body).await;
+        },
     )
     .await
 }
 
 async fn run_wizard_outline(
-    db: &DatabaseConnection,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<serde_json::Value, String> {
     let body = serde_json::from_value::<OutlineRequest>(payload)
         .map_err(|error| format!("无效的大纲任务参数: {}", error))?;
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    execute_outline_request(db, &channel, &record.user_id, body).await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            execute_outline_request(dependencies.db, &channel, &record.user_id, body).await;
+        },
     )
     .await
 }
 
 async fn run_world_regenerate(
-    db: &DatabaseConnection,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
 ) -> Result<serde_json::Value, String> {
     let body =
         serde_json::from_value::<RegenerateWorldBuildingRequest>(payload).unwrap_or_default();
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    execute_regenerate_world_building_request(
-        db,
-        &channel,
-        &record.user_id,
-        &record.project_id,
-        body,
-    )
-    .await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            execute_regenerate_world_building_request(
+                dependencies.db,
+                &channel,
+                &record.user_id,
+                &record.project_id,
+                body,
+            )
+            .await;
+        },
     )
     .await
 }
@@ -2113,10 +1655,7 @@ async fn run_chapter_regenerate(
 }
 
 async fn run_book_import_apply(
-    db: &DatabaseConnection,
-    service: &BookImportService,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     mut payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
@@ -2151,40 +1690,23 @@ async fn run_book_import_apply(
         import_mode,
     );
 
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    service.apply_import_stream(db, input, &channel).await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            dependencies
+                .book_import_service
+                .apply_import_stream(dependencies.db, input, &channel)
+                .await;
+        },
     )
     .await
 }
 
 async fn run_book_import_retry_failed_steps(
-    db: &DatabaseConnection,
-    service: &BookImportService,
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
+    dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
     mut payload: serde_json::Value,
     cancellation_token: CooperativeCancellationToken,
@@ -2209,33 +1731,23 @@ async fn run_book_import_retry_failed_steps(
         return Err("steps is required for book_import_retry_failed_steps".to_string());
     }
 
-    let (tx, mut rx) = mpsc::channel(256);
-    let result_capture = Arc::new(Mutex::new(None));
-    let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-    let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-    let progress_bridge_handle = spawn_channel_progress_bridge(
-        registry.clone(),
-        stream_hub.clone(),
-        record.task_id.clone(),
-        state_capture.clone(),
-        cancellation_token.clone(),
-    );
-    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-    service
-        .retry_stream(db, &book_import_task_id, &record.user_id, &steps, &channel)
-        .await;
-
-    drop(channel);
-    let _ = drain_handle.await;
-    progress_bridge_handle.abort();
-    let _ = progress_bridge_handle.await;
-    sync_channel_state_to_task(
-        registry,
-        stream_hub,
+    run_channel_task(
+        dependencies.registry,
+        dependencies.stream_hub,
         &record.task_id,
-        state_capture,
-        result_capture,
+        cancellation_token,
+        |channel| async move {
+            dependencies
+                .book_import_service
+                .retry_stream(
+                    dependencies.db,
+                    &book_import_task_id,
+                    &record.user_id,
+                    &steps,
+                    &channel,
+                )
+                .await;
+        },
     )
     .await
 }
@@ -2291,16 +1803,31 @@ pub async fn list_tasks(
         Err(error) => return map_task_list_query_request_error(error).into_response(),
     };
 
-    let tasks = registry
-        .list_for_user(
-            &claims.sub,
-            request.project_id(),
-            request.statuses(),
-            request.active_only(),
-            Some(request.limit()),
-        )
-        .await;
-
+    let tasks = if let Some(store) = &registry.shared {
+        match store
+            .list(
+                &claims.sub,
+                request.project_id(),
+                request.statuses(),
+                request.active_only(),
+                request.limit(),
+            )
+            .await
+        {
+            Ok(tasks) => tasks,
+            Err(_) => return shared::unavailable(),
+        }
+    } else {
+        registry
+            .list_for_user(
+                &claims.sub,
+                request.project_id(),
+                request.statuses(),
+                request.active_only(),
+                Some(request.limit()),
+            )
+            .await
+    };
     (StatusCode::OK, Json(build_task_list_response(tasks))).into_response()
 }
 
@@ -2328,7 +1855,10 @@ pub async fn get_task(
     Extension(registry): Extension<TaskRegistry>,
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
-    match registry.get(&task_id).await {
+    let Ok(task) = registry.try_get(&task_id).await else {
+        return shared::unavailable();
+    };
+    match task {
         Some(record) => {
             if record.user_id != claims.sub {
                 return (
@@ -2343,14 +1873,25 @@ pub async fn get_task(
     }
 }
 
+#[cfg(test)]
 async fn cancel_active_task(
     registry: &TaskRegistry,
     task_id: &str,
     user_id: &str,
 ) -> Option<TaskRecord> {
+    try_cancel_active_task(registry, task_id, user_id)
+        .await
+        .unwrap()
+}
+
+async fn try_cancel_active_task(
+    registry: &TaskRegistry,
+    task_id: &str,
+    user_id: &str,
+) -> Result<Option<TaskRecord>, sea_orm::DbErr> {
     let now = Utc::now();
     registry
-        .update_if(
+        .control_update(
             task_id,
             |record| record.user_id == user_id && record.status.is_active(),
             |record| {
@@ -2377,8 +1918,10 @@ pub(crate) async fn cancel_task_runtime(
     stream_hub: &TaskStreamHub,
     task_id: &str,
     user_id: &str,
-) -> Option<TaskRecord> {
-    let updated = cancel_active_task(registry, task_id, user_id).await?;
+) -> Result<Option<TaskRecord>, sea_orm::DbErr> {
+    let Some(updated) = try_cancel_active_task(registry, task_id, user_id).await? else {
+        return Ok(None);
+    };
     global_cooperative_cancellation_registry()
         .cancel(CooperativeCancellationScope::BackgroundTask, task_id);
     let event = TaskEvent {
@@ -2392,7 +1935,7 @@ pub(crate) async fn cancel_task_runtime(
         error: None,
     };
     stream_hub.fanout_terminal(task_id, &event).await;
-    Some(updated)
+    Ok(Some(updated))
 }
 
 /// POST /api/background-tasks/:task_id/cancel
@@ -2403,11 +1946,17 @@ pub async fn cancel_task(
     Extension(stream_hub): Extension<TaskStreamHub>,
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
-    match registry.get(&task_id).await {
+    let Ok(task) = registry.try_get(&task_id).await else {
+        return shared::unavailable();
+    };
+    match task {
         Some(record) if record.user_id == claims.sub && record.status.is_active() => {
-            let Some(updated) =
-                cancel_task_runtime(&registry, &stream_hub, &task_id, &claims.sub).await
-            else {
+            let updated =
+                match cancel_task_runtime(&registry, &stream_hub, &task_id, &claims.sub).await {
+                    Ok(value) => value,
+                    Err(_) => return shared::unavailable(),
+                };
+            let Some(updated) = updated else {
                 return (
                     StatusCode::OK,
                     Json(json!({"success": false, "message": "任务不存在或已完成"})),
@@ -2459,60 +2008,65 @@ pub async fn update_workflow_state(
     Path(task_id): Path<String>,
     Json(update): Json<TaskWorkflowUpdate>,
 ) -> impl IntoResponse {
-    match registry.get(&task_id).await {
-        Some(record) if record.user_id == claims.sub => {
-            registry
-                .update(&task_id, |r| {
-                    if let Some(sc) = &update.stage_code {
-                        r.stage_code = Some(sc.clone());
-                    }
-                    if let Some(em) = &update.execution_mode {
-                        r.execution_mode = em.clone();
-                    }
-                    if let Some(ws) = &update.workflow_scope {
-                        r.workflow_scope = Some(ws.clone());
-                    }
-                    if let Some(msg) = &update.message {
-                        r.message = msg.clone();
-                    }
-                    if let Some(prog) = update.progress {
-                        r.progress = prog.clamp(0, 100);
-                    }
-                    if let Some(cp) = &update.checkpoint {
-                        r.checkpoint = Some(cp.clone());
-                    }
-                    r.updated_at = Utc::now();
-                })
-                .await;
+    let update_result = registry
+        .control_update(
+            &task_id,
+            |r| r.user_id == claims.sub && r.status.is_active(),
+            |r| {
+                if let Some(sc) = &update.stage_code {
+                    r.stage_code = Some(sc.clone());
+                }
+                if let Some(em) = &update.execution_mode {
+                    r.execution_mode = em.clone();
+                }
+                if let Some(ws) = &update.workflow_scope {
+                    r.workflow_scope = Some(ws.clone());
+                }
+                if let Some(msg) = &update.message {
+                    r.message = msg.clone();
+                }
+                if let Some(prog) = update.progress {
+                    r.progress = prog.clamp(0, 100);
+                }
+                if let Some(cp) = &update.checkpoint {
+                    r.checkpoint = Some(cp.clone());
+                }
+                r.updated_at = Utc::now();
+            },
+        )
+        .await;
 
-            if let Some(updated) = registry.get(&task_id).await {
-                let event = TaskEvent {
-                    event_type: "progress".into(),
-                    task_id: Some(task_id.clone()),
-                    message: Some(updated.message.clone()),
-                    progress: Some(updated.progress),
-                    status: Some(updated.status.to_string()),
-                    content: None,
-                    data: None,
-                    error: None,
-                };
-                stream_hub.fanout(&task_id, &event).await;
+    let Ok(updated) = update_result else {
+        return shared::unavailable();
+    };
+    if let Some(updated) = updated {
+        let event = TaskEvent {
+            event_type: "progress".into(),
+            task_id: Some(task_id.clone()),
+            message: Some(updated.message.clone()),
+            progress: Some(updated.progress),
+            status: Some(updated.status.to_string()),
+            content: None,
+            data: None,
+            error: None,
+        };
+        stream_hub.fanout(&task_id, &event).await;
 
-                return (StatusCode::OK, Json(compatible_task_payload(&updated))).into_response();
-            }
+        return (StatusCode::OK, Json(compatible_task_payload(&updated))).into_response();
+    }
 
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"success": false, "message": "任务不存在"})),
-            )
-                .into_response()
+    // 迟到的 PATCH 不改终态，也不把已完成的任务误报为不存在。
+    match registry.try_get(&task_id).await {
+        Err(_) => shared::unavailable(),
+        Ok(Some(record)) if record.user_id == claims.sub => {
+            (StatusCode::OK, Json(compatible_task_payload(&record))).into_response()
         }
-        Some(_) => (
+        Ok(Some(_)) => (
             StatusCode::FORBIDDEN,
             Json(json!({"success": false, "message": "无权限修改此任务"})),
         )
             .into_response(),
-        None => (
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"success": false, "message": "任务不存在"})),
         )
@@ -2528,7 +2082,10 @@ pub async fn stream_task(
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
     // Verify task exists and belongs to user, capture current state
-    let record = match registry.get(&task_id).await {
+    let Ok(task) = registry.try_get(&task_id).await else {
+        return shared::unavailable();
+    };
+    let record = match task {
         Some(r) if r.user_id != claims.sub => {
             return (
                 StatusCode::FORBIDDEN,
@@ -2546,6 +2103,9 @@ pub async fn stream_task(
         Some(r) => r,
     };
 
+    if let Some(store) = registry.shared.clone() {
+        return shared::stream(store, task_id, claims.sub).await;
+    }
     // Subscribe before refreshing the snapshot so a transition after authorization is represented
     // either by the latest connected snapshot or by the queued broadcast stream.
     let (rx, record) =
@@ -2564,13 +2124,16 @@ pub async fn stream_task(
         axum::response::sse::Event::default().data(initial_json),
     ));
 
-    Sse::new(init.chain(events))
-        .keep_alive(
-            axum::response::sse::KeepAlive::new()
-                .interval(std::time::Duration::from_secs(10))
-                .text("ping"),
-        )
-        .into_response()
+    let subscription = crate::api::runtime_metrics::Subscription::open();
+    Sse::new(init.chain(events).inspect(move |_| {
+        let _ = &subscription;
+    }))
+    .keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(std::time::Duration::from_secs(10))
+            .text("ping"),
+    )
+    .into_response()
 }
 
 pub fn routes() -> axum::Router {
@@ -2605,8 +2168,9 @@ mod tests {
         Schema, Set, Statement,
     };
     use serde_json::json;
-    use tokio::sync::{mpsc, Barrier, Mutex};
+    use tokio::sync::{Barrier, Mutex};
 
+    use super::channel::{run_channel_task, sync_channel_state_to_task};
     use super::{
         adapt_character_generation_task_request, adapt_organization_generation_task_request,
         build_background_tasks_route_owner_contract, build_connected_task_event,
@@ -2614,8 +2178,7 @@ mod tests {
         compatible_task_payload, complete_task, enrich_task_payload, execute_task, fail_task,
         map_task_list_query_request_error, mark_task_running, next_task_stream_data,
         normalize_task_statuses_query, novel_book_autopilot_completion_message,
-        prepare_task_execution_payload, spawn_channel_progress_bridge, spawn_task_execution,
-        subscribe_task_with_latest_snapshot, sync_channel_state_to_task,
+        prepare_task_execution_payload, spawn_task_execution, subscribe_task_with_latest_snapshot,
         task_type_allows_empty_project, wait_for_task_not_before, TaskExecutorDependencies,
         TaskListQueryRequestError, TaskListRequest, TaskStreamState, BACKGROUND_TASKS_CANCEL_ROUTE,
         BACKGROUND_TASKS_DETAIL_ROUTE, BACKGROUND_TASKS_LIST_CREATE_ROUTE,
@@ -2635,7 +2198,7 @@ mod tests {
     use crate::tasks::registry::TaskRegistry;
     use crate::tasks::stream::TaskStreamHub;
     use crate::tasks::types::{TaskEvent, TaskListQuery, TaskRecord, TaskStatus};
-    use crate::utils::sse::{SseChannel, SseTaskCapture};
+    use crate::utils::sse::SseTaskCapture;
 
     async fn setup_project_db() -> DatabaseConnection {
         let db = Database::connect("sqlite::memory:")
@@ -2896,6 +2459,49 @@ mod tests {
                 "{task_type} should require a project"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_creations_share_one_task_and_queued_audit() {
+        let db = setup_project_db().await;
+        insert_project(&db, "project-1", "owner-1", "foundation").await;
+        let registry = TaskRegistry::new();
+        let request = || super::TaskCreateRequest {
+            task_type: "novel_autopilot".into(),
+            project_id: "project-1".into(),
+            payload: Some(json!({
+                "tool_name": "transition_project_workflow",
+                "arguments": r#"{"project_id":"project-1","expected_phase":"foundation","target_phase":"world_building"}"#,
+                "confirmed_by_user": true
+            })),
+            stage_code: None,
+            execution_mode: "interactive".into(),
+            workflow_scope: None,
+            checkpoint: None,
+        };
+        let prepare =
+            || super::prepare_task_for_authenticated_user(&db, &registry, "owner-1", request());
+        let (first, second) = tokio::join!(prepare(), prepare());
+        let (created, reused) = match (first.unwrap(), second.unwrap()) {
+            (
+                super::AuthenticatedTaskPreparation::Ready { response, .. },
+                super::AuthenticatedTaskPreparation::Existing(existing),
+            )
+            | (
+                super::AuthenticatedTaskPreparation::Existing(existing),
+                super::AuthenticatedTaskPreparation::Ready { response, .. },
+            ) => (response, existing),
+            _ => panic!("only one request may schedule execution"),
+        };
+        assert_eq!(created.status, StatusCode::CREATED);
+        assert_eq!(reused.status, StatusCode::OK);
+        assert_eq!(created.payload["task_id"], reused.payload["task_id"]);
+        assert_eq!(registry.revision(), 1);
+        let audits = list_project_autopilot_invocation_audits(&db, "project-1", 10)
+            .await
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].task_id, created.payload["task_id"]);
     }
 
     #[tokio::test]
@@ -3426,17 +3032,9 @@ mod tests {
             capture.done = true;
             capture
         }));
-        let result_capture = Arc::new(Mutex::new(None));
-
-        let result = sync_channel_state_to_task(
-            &registry,
-            &stream_hub,
-            "task-1",
-            state_capture,
-            result_capture,
-        )
-        .await
-        .expect("channel result should be returned");
+        let result = sync_channel_state_to_task(&registry, &stream_hub, "task-1", state_capture)
+            .await
+            .expect("channel result should be returned");
 
         let active = registry.get("task-1").await.expect("task should remain");
         assert_eq!(active.status, TaskStatus::Running);
@@ -3482,15 +3080,9 @@ mod tests {
             capture
         }));
 
-        let result = sync_channel_state_to_task(
-            &registry,
-            &stream_hub,
-            "task-1",
-            state_capture,
-            Arc::new(Mutex::new(None)),
-        )
-        .await
-        .expect("captured result remains available to the executor");
+        let result = sync_channel_state_to_task(&registry, &stream_hub, "task-1", state_capture)
+            .await
+            .expect("captured result remains available to the executor");
         assert_eq!(result, json!({"late": true}));
 
         let unchanged = registry.get("task-1").await.expect("task should remain");
@@ -3508,21 +3100,18 @@ mod tests {
         let stream_hub = TaskStreamHub::new();
         registry.insert(task_record()).await;
         let mut receiver = stream_hub.subscribe("task-1").await;
-        let (tx, _rx) = mpsc::channel(8);
-        let result_capture = Arc::new(Mutex::new(None));
-        let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-        let channel = SseChannel::with_captures(tx, result_capture.clone(), state_capture.clone());
-
-        channel.reasoning_chunk("显式推理").await;
-        channel.chunk("生成正文").await;
-        channel.result(&json!({"saved": true})).await;
-
-        let result = sync_channel_state_to_task(
+        let registration = CooperativeCancellationRegistry::default()
+            .register(CooperativeCancellationScope::BackgroundTask, "task-1");
+        let result = run_channel_task(
             &registry,
             &stream_hub,
             "task-1",
-            state_capture,
-            result_capture,
+            registration.token(),
+            |channel| async move {
+                channel.reasoning_chunk("显式推理").await;
+                channel.chunk("生成正文").await;
+                channel.result(&json!({"saved": true})).await;
+            },
         )
         .await
         .expect("captured result should be returned");
@@ -3562,31 +3151,22 @@ mod tests {
         let cancelled = cancel_active_task(&registry, "task-1", "user-1")
             .await
             .expect("running task should be cancelled");
-        let state_capture = Arc::new(Mutex::new({
-            let mut capture = SseTaskCapture::default();
-            capture.message = Some("迟到的进度事件".to_string());
-            capture.progress = Some(99);
-            capture.status = Some("processing".to_string());
-            capture
-        }));
-
-        let cancellation_registry = CooperativeCancellationRegistry::default();
-        let registration =
-            cancellation_registry.register(CooperativeCancellationScope::BackgroundTask, "task-1");
-        let mut bridge = spawn_channel_progress_bridge(
-            registry.clone(),
-            stream_hub,
-            "task-1".to_string(),
-            state_capture,
+        let registration = CooperativeCancellationRegistry::default()
+            .register(CooperativeCancellationScope::BackgroundTask, "task-1");
+        let work = run_channel_task(
+            &registry,
+            &stream_hub,
+            "task-1",
             registration.token(),
+            |channel| async move {
+                channel.progress("迟到的进度事件", 99, "processing").await;
+                std::future::pending::<()>().await;
+            },
         );
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut bridge)
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), work)
             .await
-            .is_err()
-        {
-            bridge.abort();
-            panic!("terminal task must stop the channel progress bridge");
-        }
+            .expect("terminal task must stop the channel progress bridge");
+        assert_eq!(result.unwrap_err(), "后台任务已结束");
 
         let unchanged = registry.get("task-1").await.expect("task should remain");
         assert_eq!(unchanged.status, TaskStatus::Cancelled);
@@ -3606,19 +3186,101 @@ mod tests {
         let registration =
             cancellation_registry.register(CooperativeCancellationScope::BackgroundTask, "task-1");
         let token = registration.token();
-        let bridge = spawn_channel_progress_bridge(
-            registry,
-            stream_hub,
-            "task-1".to_string(),
-            Arc::new(Mutex::new(SseTaskCapture::default())),
-            token.clone(),
-        );
-
+        let work = run_channel_task(&registry, &stream_hub, "task-1", token.clone(), |_| {
+            std::future::pending()
+        });
         assert!(token.cancel());
-        tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), work)
             .await
-            .expect("cancelled bridge should exit before timeout")
-            .expect("cancelled bridge should not panic");
+            .expect("cancelled bridge should exit before timeout");
+        assert_eq!(result.unwrap_err(), "后台任务已取消");
+    }
+
+    #[tokio::test]
+    async fn channel_final_sync_does_not_regress_progress_or_mark_missing_result_successful() {
+        let registry = TaskRegistry::new();
+        let hub = TaskStreamHub::new();
+        let mut record = task_record();
+        record.progress = 90;
+        registry.insert(record).await;
+        let registration = CooperativeCancellationRegistry::default()
+            .register(CooperativeCancellationScope::BackgroundTask, "task-1");
+        let result = run_channel_task(
+            &registry,
+            &hub,
+            "task-1",
+            registration.token(),
+            |channel| async move {
+                channel.progress("延迟更新", 20, "processing").await;
+                channel.done().await;
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "后台任务未返回结果");
+        let stored = registry.get("task-1").await.unwrap();
+        assert_eq!(stored.progress, 90);
+        assert_eq!(stored.status, TaskStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn channel_publishes_live_progress_then_flushes_the_last_chunk_once() {
+        let registry = TaskRegistry::new();
+        let hub = TaskStreamHub::new();
+        registry.insert(task_record()).await;
+        let mut receiver = hub.subscribe("task-1").await;
+        let registration = CooperativeCancellationRegistry::default()
+            .register(CooperativeCancellationScope::BackgroundTask, "task-1");
+        let work = run_channel_task(
+            &registry,
+            &hub,
+            "task-1",
+            registration.token(),
+            |channel| async move {
+                channel.progress("处理中", 75, "processing").await;
+                let event: TaskEvent =
+                    serde_json::from_str(&receiver.recv().await.unwrap()).unwrap();
+                assert_eq!(event.event_type, "progress");
+                assert_eq!(event.progress, Some(75));
+                channel.chunk("最后一段").await;
+                channel.result(&json!({"saved": true})).await;
+            },
+        );
+        let mut observer = hub.subscribe("task-1").await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), work)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({"saved": true}));
+        let mut chunks = Vec::new();
+        while let Ok(raw) = observer.try_recv() {
+            let event: TaskEvent = serde_json::from_str(&raw).unwrap();
+            if event.event_type == "chunk" {
+                chunks.push(event.content.unwrap());
+            }
+        }
+        assert_eq!(chunks, ["最后一段"]);
+    }
+
+    #[tokio::test]
+    async fn channel_error_takes_precedence_over_partial_result() {
+        let registry = TaskRegistry::new();
+        let hub = TaskStreamHub::new();
+        registry.insert(task_record()).await;
+        let registration = CooperativeCancellationRegistry::default()
+            .register(CooperativeCancellationScope::BackgroundTask, "task-1");
+        let result = run_channel_task(
+            &registry,
+            &hub,
+            "task-1",
+            registration.token(),
+            |channel| async move {
+                channel.result(&json!({"partial": true})).await;
+                channel.error("导入失败", 500).await;
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "导入失败");
+        assert_eq!(registry.get("task-1").await.unwrap().result, None);
     }
 
     #[test]

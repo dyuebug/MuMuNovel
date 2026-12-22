@@ -6,6 +6,8 @@
 
 ## Overview
 
+Read the [service boundaries](../../../docs/architecture/frontend-service-layer-conventions.zh-CN.md) and [architecture roadmap](../../../docs/architecture/evolution.zh-CN.md). Run `npm run validate:services` under `frontend/` to check imports and compatibility exports.
+
 This directory contains project-specific frontend conventions extracted from
 the current MuMuNovel codebase. The goal is to describe how frontend code
 actually works today, including the real route tree, modular service/store

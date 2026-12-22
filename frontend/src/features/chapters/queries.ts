@@ -1,4 +1,5 @@
 import { useCallback } from 'react';
+import { silentRequestConfig } from '../../services/core/httpClient';
 import { chapterApi } from '../../services/modules/chapters';
 import { useStore } from '../../store';
 import {
@@ -16,7 +17,7 @@ export async function loadProjectChapters(projectId?: string, options: RefreshCo
     options,
     refreshPromises: chapterRefreshPromises,
     collection: 'chapters',
-    request: (id) => chapterApi.getChapters(id),
+    request: (id) => chapterApi.getChapterSummaries(id, silentRequestConfig()),
     updateStore: (chapters) => useStore.getState().setChapters(chapters),
     errorLogLabel: 'Failed to load chapters:',
     errorMessage: 'Failed to load chapters',

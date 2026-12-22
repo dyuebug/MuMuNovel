@@ -6,6 +6,7 @@ use axum::{
     Router,
 };
 use sea_orm::DatabaseConnection;
+use serde::Deserialize;
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
@@ -82,6 +83,7 @@ fn build_chapter_crud_route_owner_contract() -> Value {
         "request_contract": {
             "create": "project_id/title/chapter_number are route payload fields; optional content/summary/status/outline/sub_index/expansion_plan stay compatible",
             "list": "project_id remains required query input",
+            "project_list": "include_content is optional and defaults to true; false omits chapter bodies and returns has_content",
             "update": "title/content/summary/status remain optional partial update fields",
             "expansion_plan": "plan remains required route body field",
             "quality_trend": "limit defaults to 12 and must stay within 1..=50"
@@ -160,10 +162,11 @@ fn build_chapter_crud_route_owner_contract() -> Value {
 }
 
 mod crud_workflow {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
-    use chrono::NaiveDateTime;
-    use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+    use sea_orm::{
+        ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QuerySelect,
+    };
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
 
@@ -312,24 +315,16 @@ mod crud_workflow {
     #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
     pub(crate) struct UpdateExpansionPlanRouteRequest {
         pub(crate) plan: String,
+        pub(crate) summary: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct UpdateExpansionPlanRequest {
         plan: String,
+        summary: Option<String>,
     }
 
     impl UpdateExpansionPlanRequest {
-        pub(crate) fn new(plan: &str) -> Self {
-            Self {
-                plan: plan.to_owned(),
-            }
-        }
-
-        fn from_route_request(route_request: UpdateExpansionPlanRouteRequest) -> Self {
-            Self::new(&route_request.plan)
-        }
-
         pub(crate) fn plan(&self) -> &str {
             &self.plan
         }
@@ -338,7 +333,10 @@ mod crud_workflow {
     pub(crate) fn build_update_expansion_plan_request_from_route_payload(
         route_request: UpdateExpansionPlanRouteRequest,
     ) -> UpdateExpansionPlanRequest {
-        UpdateExpansionPlanRequest::from_route_request(route_request)
+        UpdateExpansionPlanRequest {
+            plan: route_request.plan,
+            summary: route_request.summary,
+        }
     }
 
     #[derive(Debug)]
@@ -364,7 +362,10 @@ mod crud_workflow {
     pub type ListChaptersPayloadError = ProjectCrudPayloadError;
     pub type ListChaptersByProjectPathPayloadError = ProjectCrudPayloadError;
     pub type GetChapterPayloadError = ChapterCrudPayloadError;
-    pub type UpdateChapterPayloadError = ChapterCrudPayloadError;
+    pub enum UpdateChapterPayloadError {
+        Conflict,
+        Crud(ChapterCrudPayloadError),
+    }
     pub type DeleteChapterPayloadError = ChapterCrudPayloadError;
     pub type UpdateExpansionPlanPayloadError = ChapterCrudPayloadError;
 
@@ -400,62 +401,30 @@ mod crud_workflow {
         ListChaptersRequest::from_route_query(route_query)
     }
 
-    #[derive(Debug, Clone, Serialize)]
-    struct ChapterResponseItem {
+    #[derive(FromQueryResult)]
+    struct OutlineMetadata {
         id: String,
-        project_id: String,
-        chapter_number: i32,
         title: String,
-        content: Option<String>,
-        summary: Option<String>,
-        word_count: i32,
-        status: String,
-        outline_id: Option<String>,
-        sub_index: i32,
-        expansion_plan: Option<String>,
-        outline_title: Option<String>,
+        order_index: Option<i32>,
+    }
+
+    #[derive(Serialize)]
+    struct ChapterResponseItem<'a, T> {
+        #[serde(flatten)]
+        chapter: &'a T,
+        outline_title: Option<&'a str>,
         outline_order: Option<i32>,
-        created_at: NaiveDateTime,
-        updated_at: Option<NaiveDateTime>,
     }
 
-    fn chapter_response_item(
-        chapter: &chapter::Model,
-        outline: Option<&outline::Model>,
-    ) -> ChapterResponseItem {
+    fn chapter_response_item<'a, T>(
+        chapter: &'a T,
+        outline: Option<&'a OutlineMetadata>,
+    ) -> ChapterResponseItem<'a, T> {
         ChapterResponseItem {
-            id: chapter.id.clone(),
-            project_id: chapter.project_id.clone(),
-            chapter_number: chapter.chapter_number,
-            title: chapter.title.clone(),
-            content: chapter.content.clone(),
-            summary: chapter.summary.clone(),
-            word_count: chapter.word_count,
-            status: chapter.status.clone(),
-            outline_id: chapter.outline_id.clone(),
-            sub_index: chapter.sub_index,
-            expansion_plan: chapter.expansion_plan.clone(),
-            outline_title: outline.map(|item| item.title.clone()),
+            chapter,
+            outline_title: outline.map(|item| item.title.as_str()),
             outline_order: outline.and_then(|item| item.order_index),
-            created_at: chapter.created_at,
-            updated_at: chapter.updated_at,
         }
-    }
-
-    fn chapter_response_items(
-        chapters: &[chapter::Model],
-        outlines: &HashMap<String, outline::Model>,
-    ) -> Vec<ChapterResponseItem> {
-        chapters
-            .iter()
-            .map(|chapter| {
-                let outline = chapter
-                    .outline_id
-                    .as_deref()
-                    .and_then(|outline_id| outlines.get(outline_id));
-                chapter_response_item(chapter, outline)
-            })
-            .collect()
     }
 
     fn serialize_value<T: Serialize + ?Sized>(value: &T, fallback: Value) -> Value {
@@ -463,8 +432,10 @@ mod crud_workflow {
     }
 
     fn compatible_chapter_list_payload(chapters: &[chapter::Model]) -> Value {
-        let outlines = HashMap::new();
-        let chapter_items = chapter_response_items(chapters, &outlines);
+        let chapter_items = chapters
+            .iter()
+            .map(|chapter| chapter_response_item(chapter, None))
+            .collect::<Vec<_>>();
         let items = serialize_value(&chapter_items, json!([]));
         json!({
             "success": true,
@@ -483,15 +454,48 @@ mod crud_workflow {
         })
     }
 
-    fn project_path_chapter_list_payload_with_outlines(
-        chapters: &[chapter::Model],
-        outlines: &HashMap<String, outline::Model>,
-    ) -> Value {
-        let items = chapter_response_items(chapters, outlines);
-        json!({
-            "items": serialize_value(&items, json!([])),
+    async fn project_path_chapter_list_payload_with_outlines<T: Serialize>(
+        db: &DatabaseConnection,
+        project_id: &str,
+        chapters: Result<Option<Vec<T>>, String>,
+        outline_id: impl Fn(&T) -> Option<&str>,
+    ) -> Result<Value, ListChaptersByProjectPathPayloadError> {
+        let chapters = chapters.map_err(ProjectCrudPayloadError::Internal)?.ok_or(
+            CrudPayloadError::NotFound(ProjectCrudNotFound::ProjectNotFound),
+        )?;
+        let ids = chapters
+            .iter()
+            .filter_map(&outline_id)
+            .collect::<HashSet<_>>();
+        let outlines = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            outline::Entity::find()
+                .select_only()
+                .column(outline::Column::Id)
+                .column(outline::Column::Title)
+                .column(outline::Column::OrderIndex)
+                .filter(outline::Column::ProjectId.eq(project_id))
+                .filter(outline::Column::Id.is_in(ids))
+                .into_model::<OutlineMetadata>()
+                .all(db)
+                .await
+                .map_err(|error| ProjectCrudPayloadError::Internal(error.to_string()))?
+                .into_iter()
+                .map(|outline| (outline.id.clone(), outline))
+                .collect()
+        };
+        let items = chapters
+            .iter()
+            .map(|chapter| {
+                let outline = outline_id(chapter).and_then(|id| outlines.get(id));
+                chapter_response_item(chapter, outline)
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "items": items,
             "total": chapters.len()
-        })
+        }))
     }
 
     fn compatible_chapter_payload(chapter: chapter::Model) -> Value {
@@ -499,6 +503,10 @@ mod crud_workflow {
         let chapter_value = serialize_value(&chapter_item, json!({}));
         match chapter_value {
             Value::Object(mut map) => {
+                map.insert(
+                    "revision".into(),
+                    json!(crate::services::chapter_service::revision(&chapter)),
+                );
                 let data = Value::Object(map.clone());
                 map.insert("success".to_string(), json!(true));
                 map.insert("data".to_string(), data);
@@ -544,33 +552,24 @@ mod crud_workflow {
         db: &DatabaseConnection,
         project_id: &str,
         user_id: &str,
+        include_content: bool,
     ) -> Result<Value, ListChaptersByProjectPathPayloadError> {
-        match ChapterService::list_by_project(db, project_id, user_id).await {
-            Ok(Some(chapters)) => {
-                let outline_ids = chapters
-                    .iter()
-                    .filter_map(|chapter| chapter.outline_id.clone())
-                    .collect::<Vec<_>>();
-                let outlines = if outline_ids.is_empty() {
-                    HashMap::new()
-                } else {
-                    outline::Entity::find()
-                        .filter(outline::Column::Id.is_in(outline_ids))
-                        .all(db)
-                        .await
-                        .map_err(|error| ProjectCrudPayloadError::Internal(error.to_string()))?
-                        .into_iter()
-                        .map(|outline| (outline.id.clone(), outline))
-                        .collect::<HashMap<_, _>>()
-                };
-                Ok(project_path_chapter_list_payload_with_outlines(
-                    &chapters, &outlines,
-                ))
-            }
-            Ok(None) => Err(CrudPayloadError::NotFound(
-                ProjectCrudNotFound::ProjectNotFound,
-            )),
-            Err(error) => Err(ProjectCrudPayloadError::Internal(error)),
+        if include_content {
+            project_path_chapter_list_payload_with_outlines(
+                db,
+                project_id,
+                ChapterService::list_by_project(db, project_id, user_id).await,
+                |chapter| chapter.outline_id.as_deref(),
+            )
+            .await
+        } else {
+            project_path_chapter_list_payload_with_outlines(
+                db,
+                project_id,
+                ChapterService::list_items_by_project(db, project_id, user_id).await,
+                |chapter| chapter.outline_id.as_deref(),
+            )
+            .await
         }
     }
 
@@ -593,23 +592,25 @@ mod crud_workflow {
         chapter_id: &str,
         user_id: &str,
         request: &UpdateChapterRequest,
+        expected_revision: Option<&str>,
     ) -> Result<Value, UpdateChapterPayloadError> {
-        match ChapterService::update(
-            db,
-            chapter_id,
-            user_id,
-            request.title(),
-            request.content(),
-            request.summary(),
-            request.status(),
-        )
-        .await
-        {
+        use crate::services::chapter_service::{ChapterEdit, WriteError};
+        let edit = ChapterEdit {
+            title: request.title(),
+            content: request.content(),
+            summary: request.summary(),
+            status: request.status(),
+            expected_revision,
+        };
+        match ChapterService::update(db, chapter_id, user_id, edit).await {
             Ok(Some(chapter)) => Ok(compatible_chapter_payload(chapter)),
-            Ok(None) => Err(CrudPayloadError::NotFound(
+            Ok(None) => Err(UpdateChapterPayloadError::Crud(CrudPayloadError::NotFound(
                 ChapterCrudNotFound::ChapterNotFound,
+            ))),
+            Err(WriteError::Conflict) => Err(UpdateChapterPayloadError::Conflict),
+            Err(WriteError::Storage(e)) => Err(UpdateChapterPayloadError::Crud(
+                CrudPayloadError::Internal(e),
             )),
-            Err(error) => Err(ChapterCrudPayloadError::Internal(error)),
         }
     }
 
@@ -636,7 +637,15 @@ mod crud_workflow {
         user_id: &str,
         request: &UpdateExpansionPlanRequest,
     ) -> Result<Value, UpdateExpansionPlanPayloadError> {
-        match ChapterService::update_expansion_plan(db, chapter_id, user_id, request.plan()).await {
+        match ChapterService::update_expansion_plan(
+            db,
+            chapter_id,
+            user_id,
+            request.plan(),
+            request.summary.as_deref(),
+        )
+        .await
+        {
             Ok(Some(chapter)) => Ok(compatible_chapter_payload(chapter)),
             Ok(None) => Err(CrudPayloadError::NotFound(
                 ChapterCrudNotFound::ChapterNotFound,
@@ -647,12 +656,19 @@ mod crud_workflow {
 
     #[cfg(test)]
     mod tests {
-        use std::collections::HashMap;
-
+        use axum::{
+            extract::{Extension, Path, Query},
+            http::StatusCode,
+        };
         use chrono::NaiveDateTime;
+        use sea_orm::{
+            ActiveModelTrait, ConnectionTrait, Database, DbBackend, IntoActiveModel, Schema, Set,
+        };
         use serde_json::json;
 
-        use crate::models::{chapter, outline};
+        use super::super::{list_chapters_by_project_path, ChapterListOptions};
+        use crate::models::{chapter, outline, project};
+        use crate::services::auth::Claims;
         use crate::services::chapter_service::ChapterCreateAttributes;
 
         use super::{
@@ -661,11 +677,10 @@ mod crud_workflow {
             build_update_chapter_request_from_route_payload,
             build_update_expansion_plan_request_from_route_payload,
             compatible_chapter_list_payload, compatible_chapter_payload,
-            project_path_chapter_list_payload, project_path_chapter_list_payload_with_outlines,
-            ChapterCrudNotFound, ChapterCrudPayloadError, CreateChapterRouteRequest,
-            CrudPayloadError, ListChaptersRouteQuery, ProjectCrudNotFound, ProjectCrudPayloadError,
-            UpdateChapterRequest, UpdateChapterRouteRequest, UpdateExpansionPlanRequest,
-            UpdateExpansionPlanRouteRequest,
+            project_path_chapter_list_payload, ChapterCrudNotFound, ChapterCrudPayloadError,
+            CreateChapterRouteRequest, CrudPayloadError, ListChaptersRouteQuery,
+            ProjectCrudNotFound, ProjectCrudPayloadError, UpdateChapterRequest,
+            UpdateChapterRouteRequest, UpdateExpansionPlanRouteRequest,
         };
 
         fn chapter_model(id: &str, number: i32) -> chapter::Model {
@@ -769,29 +784,108 @@ mod crud_workflow {
             assert!(payload.get("data").is_none());
         }
 
-        #[test]
-        fn should_build_project_path_chapter_list_payload_with_outline_metadata_like_python() {
-            let chapters = vec![
-                chapter_model_with_outline("chapter-1", 1, Some("outline-1")),
-                chapter_model_with_outline("chapter-2", 2, None),
-            ];
-            let outlines = HashMap::from([(
-                "outline-1".to_string(),
-                outline_model("outline-1", "第一节大纲", Some(7)),
-            )]);
+        #[tokio::test]
+        async fn project_chapter_list_limits_previews_and_scopes_outline_metadata() {
+            let db = Database::connect("sqlite::memory:").await.unwrap();
+            let backend = DbBackend::Sqlite;
+            let schema = Schema::new(backend);
+            for statement in [
+                backend.build(&schema.create_table_from_entity(project::Entity)),
+                backend.build(&schema.create_table_from_entity(chapter::Entity)),
+                backend.build(&schema.create_table_from_entity(outline::Entity)),
+            ] {
+                db.execute(statement).await.unwrap();
+            }
+            project::ActiveModel {
+                id: Set("project-1".into()),
+                user_id: Set("owner".into()),
+                title: Set("测试".into()),
+                target_words: Set(100_000),
+                current_words: Set(0),
+                status: Set("writing".into()),
+                wizard_status: Set("completed".into()),
+                wizard_step: Set(4),
+                outline_mode: Set("one-to-one".into()),
+                character_count: Set(0),
+                created_at: Set(NaiveDateTime::default()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
 
-            let payload = project_path_chapter_list_payload_with_outlines(&chapters, &outlines);
+            let own = outline_model("own", "第一节大纲", Some(7));
+            let foreign = outline::Model {
+                project_id: "other-project".into(),
+                ..outline_model("foreign", "其他项目", Some(42))
+            };
+            for outline in [own, foreign] {
+                outline.into_active_model().insert(&db).await.unwrap();
+            }
 
-            assert_eq!(payload["total"], 2);
-            assert_eq!(payload["items"][0]["id"], "chapter-1");
-            assert_eq!(payload["items"][0]["outline_id"], "outline-1");
-            assert_eq!(payload["items"][0]["outline_title"], "第一节大纲");
-            assert_eq!(payload["items"][0]["outline_order"], 7);
-            assert_eq!(payload["items"][1]["id"], "chapter-2");
-            assert!(payload["items"][1]["outline_title"].is_null());
-            assert!(payload["items"][1]["outline_order"].is_null());
-            assert!(payload.get("success").is_none());
-            assert!(payload.get("data").is_none());
+            let long_body = "文".repeat(200);
+            for (number, content, outline_id) in [
+                (4, Some(format!("{}文", " ".repeat(160))), None),
+                (3, None, None),
+                (
+                    2,
+                    Some("\r\n\t\u{3000}\u{feff}\u{00a0}\u{2029}".into()),
+                    Some("foreign"),
+                ),
+                (1, Some(long_body.clone()), Some("own")),
+            ] {
+                let chapter = chapter::Model {
+                    content,
+                    ..chapter_model_with_outline(&format!("chapter-{number}"), number, outline_id)
+                };
+                chapter.into_active_model().insert(&db).await.unwrap();
+            }
+            let list = |user: &str, include_content| {
+                let claims = Claims {
+                    sub: user.into(),
+                    username: user.into(),
+                    is_admin: false,
+                    exp: 0,
+                    iat: 0,
+                };
+                list_chapters_by_project_path(
+                    Extension(db.clone()),
+                    Extension(claims),
+                    Path("project-1".into()),
+                    Query(ChapterListOptions { include_content }),
+                )
+            };
+            let full = list("owner", None).await.unwrap().0;
+            assert_eq!(full, list("owner", Some(true)).await.unwrap().0);
+            assert_eq!(full["items"][0]["content"], long_body);
+            assert!(full["items"][0].get("has_content").is_none());
+            assert!(full["items"][0].get("content_preview").is_none());
+
+            let light = list("owner", Some(false)).await.unwrap().0;
+            for payload in [&full, &light] {
+                assert_eq!(payload["total"], 4);
+                assert_eq!(payload["items"][0]["id"], "chapter-1");
+                assert_eq!(payload["items"][0]["outline_id"], "own");
+                assert_eq!(payload["items"][0]["outline_title"], "第一节大纲");
+                assert_eq!(payload["items"][0]["outline_order"], 7);
+                assert!(payload["items"][1]["outline_title"].is_null());
+                assert!(payload["items"][1]["outline_order"].is_null());
+                assert!(payload.get("success").is_none());
+                assert!(payload.get("data").is_none());
+            }
+            let items = light["items"].as_array().unwrap();
+            assert!(items.iter().all(|item| item.get("content").is_none()));
+            assert_eq!(items[0]["content_preview"], "文".repeat(151));
+            assert_eq!(items[0]["has_content"], true);
+            assert_eq!(items[1]["has_content"], false);
+            assert_eq!(items[2]["has_content"], false);
+            assert!(items[2]["content_preview"].is_null());
+            assert_eq!(items[3]["has_content"], true);
+            assert_eq!(items[3]["content_preview"], " ".repeat(151));
+            assert_eq!(
+                list("stranger", Some(false)).await.unwrap_err().0,
+                StatusCode::NOT_FOUND
+            );
         }
 
         #[test]
@@ -886,10 +980,18 @@ mod crud_workflow {
         }
 
         #[test]
-        fn should_build_update_expansion_plan_request() {
-            let request = UpdateExpansionPlanRequest::new("保持节奏，补足冲突");
-
-            assert_eq!(request.plan(), "保持节奏，补足冲突");
+        fn expansion_plan_request_accepts_legacy_payloads_and_explicit_summary_changes() {
+            for summary in [None, Some("new"), Some("")] {
+                let mut payload = serde_json::json!({ "plan": "{}" });
+                if let Some(value) = summary {
+                    payload["summary"] = serde_json::json!(value);
+                }
+                let route: UpdateExpansionPlanRouteRequest =
+                    serde_json::from_value(payload).unwrap();
+                let request = build_update_expansion_plan_request_from_route_payload(route);
+                assert_eq!(request.plan(), "{}");
+                assert_eq!(request.summary.as_deref(), summary);
+            }
         }
 
         #[test]
@@ -897,6 +999,7 @@ mod crud_workflow {
             let request = build_update_expansion_plan_request_from_route_payload(
                 UpdateExpansionPlanRouteRequest {
                     plan: "保持节奏，补足冲突".to_string(),
+                    summary: None,
                 },
             );
 
@@ -1102,11 +1205,22 @@ async fn list_chapters_by_project_path(
     Extension(db): Extension<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(project_id): Path<String>,
+    Query(options): Query<ChapterListOptions>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = list_chapters_by_project_path_payload(&db, &project_id, &claims.sub)
-        .await
-        .map_err(map_list_chapters_by_project_path_payload_error)?;
+    let payload = list_chapters_by_project_path_payload(
+        &db,
+        &project_id,
+        &claims.sub,
+        options.include_content.unwrap_or(true),
+    )
+    .await
+    .map_err(map_list_chapters_by_project_path_payload_error)?;
     Ok(Json(payload))
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct ChapterListOptions {
+    include_content: Option<bool>,
 }
 
 async fn get_chapter(
@@ -1120,16 +1234,46 @@ async fn get_chapter(
     Ok(Json(payload))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Versioned<T> {
+    pub expected_revision: Option<String>,
+    #[serde(flatten)]
+    pub body: T,
+}
+
+pub(crate) fn conflict() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(
+            serde_json::json!({"success":false,"code":"chapter_revision_conflict","message":"章节已被修改，请比对最新正文后再保存"}),
+        ),
+    )
+}
+
 async fn update_chapter(
     Extension(db): Extension<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(chapter_id): Path<String>,
-    Json(body): Json<UpdateChapterRouteRequest>,
+    Json(Versioned {
+        body,
+        expected_revision,
+    }): Json<Versioned<UpdateChapterRouteRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let request = build_update_chapter_request_from_route_payload(body);
-    let payload = update_chapter_payload(&db, &chapter_id, &claims.sub, &request)
-        .await
-        .map_err(map_chapter_crud_success_message_error)?;
+    let payload = update_chapter_payload(
+        &db,
+        &chapter_id,
+        &claims.sub,
+        &request,
+        expected_revision.as_deref(),
+    )
+    .await
+    .map_err(|error| match error {
+        crud_workflow::UpdateChapterPayloadError::Crud(error) => {
+            map_chapter_crud_success_message_error(error)
+        }
+        crud_workflow::UpdateChapterPayloadError::Conflict => conflict(),
+    })?;
     Ok(Json(payload))
 }
 
@@ -1265,6 +1409,10 @@ mod tests {
         assert_eq!(
             contract["routes"]["project_list"],
             CHAPTERS_PROJECT_LIST_ROUTE
+        );
+        assert_eq!(
+            contract["request_contract"]["project_list"],
+            "include_content is optional and defaults to true; false omits chapter bodies and returns has_content"
         );
         assert_eq!(contract["routes"]["list"], CHAPTERS_LIST_CREATE_ROUTE);
         assert_eq!(contract["routes"]["detail"], CHAPTERS_DETAIL_ROUTE);
@@ -1438,6 +1586,7 @@ mod tests {
         let request = build_update_expansion_plan_request_from_route_payload(
             UpdateExpansionPlanRouteRequest {
                 plan: "保持节奏，补足冲突".to_string(),
+                summary: None,
             },
         );
 

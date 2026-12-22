@@ -6,12 +6,14 @@
 
 ## Overview
 
+Earlier migration scenarios below retain their source paths and fallback names for traceability. Retired Python routes are historical evidence. For current ownership and new changes follow the [Rust guide](../../../backend-rs/CLAUDE.md) and [architecture roadmap](../../../docs/architecture/evolution.zh-CN.md).
+
 Backend quality in this repository is driven by three themes:
 
 - keep route handlers thin and move behavior into services
 - preserve compatibility across shared runtime flows, especially tasks and
   generation pipelines
-- verify schema/API changes with pytest and cross-layer review
+- verify Rust changes with Cargo and affected consumers, and use pytest for Python support
 
 The codebase contains both active refactors and compatibility layers, so
 "working code" is not enough; changes must also land in the correct layer.
@@ -23,7 +25,7 @@ The codebase contains both active refactors and compatibility layers, so
 - Prefer focused modules over giant catch-all services.
 - When touching generation, regeneration, analysis, or batch workflows, trace
   the whole pipeline before editing one file in isolation.
-- Separate persistence concerns (`models/`) from API contracts (`schemas/`)
+- Separate persistence concerns (`models/`) from API contracts (route DTOs and generation contracts)
   and from behavior (`services/`).
 - Keep bootstrap, runtime services, compat wrappers, and HTTP routes in their
   own lanes.
@@ -5295,17 +5297,9 @@ params.insert(
 
 ## Testing Expectations
 
-- Run backend pytest when feasible.
-- Reuse the existing split:
-  - API tests in `backend/tests/test_api/`
-  - service tests in `backend/tests/test_services/`
-  - schema tests in `backend/tests/test_schemas/`
-- Async tests are normal here; `pytest.ini` is configured with
-  `asyncio_mode = auto`.
-- Prefer adding or updating targeted tests near the affected area instead of
-  one oversized integration test when a narrower regression test is enough.
+Follow the [backend CI](../../../.github/workflows/backend-ci.yml) and [Rust checks](../../../docs/06-后端开发.md). Run targeted tests first, then workspace formatting, check, tests and scoped Clippy diagnostics. Validate reduced builds independently when dependencies change. Confirm critical concurrency behavior against PostgreSQL. Use Python tests to cover tools or compare historical behavior.
 
----
+Keep fixtures reusable and assertions independent. Verify authorization, cancellation races, restart behavior and visible outputs for changed workflows.
 
 ## Common Mistakes
 
@@ -5336,17 +5330,13 @@ params.insert(
 
 ## Examples
 
-- Thin route, rich service split:
-  `backend/app/api/background_tasks.py`,
-  `backend/app/services/background_task_manager.py`
-- Bootstrap-owned exception handling and readiness:
-  `backend/app/bootstrap/app_factory.py`
-- Targeted API tests:
-  `backend/tests/test_api/test_settings.py`
+- Batch HTTP and workflow boundary in `backend-rs/src/api/chapter_batch_generation.rs`
+- Readiness in `backend-rs/src/services/production_readiness_service.rs`
+- Runtime settings regressions in `backend-rs/src/api/settings.rs`
 
 ## Forbidden / Discouraged Patterns
 
-- Do not pile new business logic into `app/api/`.
+- Keep business decisions out of `backend-rs/src/api/`.
 - Do not use startup-time schema mutation as a shortcut around migrations.
 - Do not add new functionality to frozen compatibility facades unless the task
   is explicitly transitional.

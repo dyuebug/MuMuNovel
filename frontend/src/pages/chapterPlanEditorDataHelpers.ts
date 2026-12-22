@@ -1,3 +1,4 @@
+import { parseChapterPlan } from '../features/chapters/expansionPlan';
 import type { Chapter, ExpansionPlanData } from '../types';
 
 export type ChapterPlanEditorData = {
@@ -6,24 +7,10 @@ export type ChapterPlanEditorData = {
 };
 
 export function buildChapterPlanEditorData(
-  chapter: Chapter | null,
-): ChapterPlanEditorData | null {
-  if (!chapter) {
-    return null;
-  }
-
-  let planData: ExpansionPlanData | null = null;
-
-  if (chapter.expansion_plan) {
-    try {
-      planData = JSON.parse(chapter.expansion_plan) as ExpansionPlanData;
-    } catch (error) {
-      console.error('Failed to parse expansion plan JSON.', error);
-    }
-  }
-
+  chapter: Chapter,
+): ChapterPlanEditorData {
   return {
     chapterSummary: chapter.summary || null,
-    planData,
+    planData: chapter.expansion_plan ? parseChapterPlan(chapter.expansion_plan) : null,
   };
 }

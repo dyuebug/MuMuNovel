@@ -17,7 +17,7 @@ export type ManualChapterCreateFormValues = {
   title: string;
   outline_id: string;
   summary?: string;
-  status: Chapter['status'];
+  status: Exclude<Chapter['status'], 'pending'>;
 };
 
 type ManualChapterCreateFormContentProps = {

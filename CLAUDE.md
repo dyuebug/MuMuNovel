@@ -28,6 +28,8 @@ MuMuNovel 把小说创作工作流拆成可逐步完成的 AI 能力：
 
 ## 当前架构
 
+先看[架构与优化路线](docs/architecture/evolution.zh-CN.md)和[代码定位](docs/05-代码结构.md)。按业务用例收敛职责，先记录状态写入者与失败语义，再复用相同逻辑。保持接口、迁移及恢复兼容。
+
 ```text
 MuMuNovel/
 ├── backend-rs/              # Rust 生产后端：API、SSE、任务、数据库访问、静态资源回退
@@ -37,7 +39,7 @@ MuMuNovel/
 │   └── Cargo.toml
 ├── backend/                 # 冻结的 Python 迁移 source-map、Alembic metadata、工具与测试
 │   ├── migrator_app/        # Alembic metadata owner，不是生产 runtime
-│   ├── alembic/             # PostgreSQL migrations；SQLite 为 legacy/manual profile
+│   ├── alembic/             # PostgreSQL migrations；SQLite Alembic 已退役
 │   ├── scripts/             # DB migration scripts
 │   ├── tools/               # 迁移/检查工具
 │   └── tests/               # migrator/tool/test-support 测试
@@ -85,7 +87,7 @@ MuMuNovel/
 ### Rust 后端检查
 
 ```powershell
-cargo check --manifest-path "backend-rs/Cargo.toml" --target-dir "E:/Code/ProjectsCode/WorkSpace/Codex/NovelAi/MuMuNovel/.codex-targets/story-continuity-ledger-owner"
+cargo check --locked --workspace --manifest-path "backend-rs/Cargo.toml"
 ```
 
 ### Frozen Python source-map / 工具检查
@@ -100,7 +102,7 @@ python -X utf8 -m pytest "backend/tests/test_tools/test_alembic_versioning.py" -
 
 ```powershell
 cd frontend
-npm install
+npm ci
 npm run dev
 npm run build
 ```
@@ -167,7 +169,7 @@ Rust backend 容器内部服务端口为 `8001`。不再使用长期运行的 Py
 - 生产迁移执行器现在是 Rust `db-migrator`，不要恢复 `backend/app` 或 `app.*` production imports。
 - `backend/alembic/postgres/versions/` 仍是历史 source-map 与测试/检查输入，不是生产 deploy entry。
 - `backend/scripts/migrate.py` 已删除；手动 Alembic revision 维护直接使用 `alembic -c alembic-postgres.ini revision ...`。
-- SQLite Alembic profile 是 legacy/manual，不是 production migrator 默认路径。
+- SQLite Alembic 已退役。SQLite 的 Rust 构建能力与 PostgreSQL 生产迁移分开验证。
 
 ### Frontend
 
@@ -188,15 +190,10 @@ Rust backend 容器内部服务端口为 `8001`。不再使用长期运行的 Py
 
 ## 推荐阅读顺序
 
-1. `.trellis/tasks/05-18-backend-chapter-generation-refactor-followup/implement.md`
-2. `backend-rs/src/main.rs`
-3. `backend-rs/src/api/settings.rs`
-4. `backend-rs/src/api/chapter_generation_routes.rs`
-5. `backend/CLAUDE.md`
-6. `frontend/CLAUDE.md`
-7. `frontend/src/App.tsx`
-
----
+1. [开发文档索引](docs/README.md)和[部署说明](docs/09-部署指南.md)
+2. [Rust 入口](backend-rs/CLAUDE.md)及[验证矩阵](backend-rs/BUILDING.md)
+3. [前端入口](frontend/CLAUDE.md)及[服务层约定](docs/architecture/frontend-service-layer-conventions.zh-CN.md)
+4. [迁移和测试支撑](backend/CLAUDE.md)
 
 ## 相关资源
 
@@ -206,6 +203,4 @@ Rust backend 容器内部服务端口为 `8001`。不再使用长期运行的 Py
 
 ---
 
-**最后更新**: 2026-06-25
-**文档版本**: 2.0.0
-**项目版本**: Rust-owned runtime closeout
+**维护范围** 覆盖当前运行入口和开发约定，历史里程碑见文档索引。

@@ -1,6 +1,6 @@
 # Components 子模块文档
 
-[根目录](../../CLAUDE.md) > [frontend](../CLAUDE.md) > **src/components**
+[根目录](../../../CLAUDE.md) > [frontend](../../CLAUDE.md) > **src/components**
 
 ---
 
@@ -15,6 +15,8 @@
 
 ## 模块职责
 
+复用展示结构时通过 props 接收动作。保留不同场景的关闭、取消和恢复语义。 见[前端开发](../../../docs/07-前端开发.md)。
+
 `frontend/src/components/` 存放可复用 UI 组件与页面级重型子视图，负责：
 - 封装通用交互控件、弹窗、表单片段与信息展示块
 - 为页面提供可复用的生成配置、后台任务、章节编辑与拆书流程子界面
@@ -26,8 +28,8 @@
 
 ## 真实入口关系
 
-- 路由总入口：`frontend/src/App.tsx`
-- `App.tsx` 直接引用的重要组件：
+- 路由总入口：`frontend/src/app/router/AppRouter.tsx`
+- `AppRouter.tsx` 和 `AppDeferredFeatures.tsx` 分别装配的组件：
   - `ProtectedRoute.tsx` - 受保护路由包装器
   - `BackgroundTaskCenter.tsx` - 全局后台任务中心，挂在应用根部常驻渲染
 - 页面再组合业务组件：
@@ -55,7 +57,7 @@
 - `ChangelogModal.tsx`
 
 关键点：
-- `ProtectedRoute.tsx` 是受保护页面的统一入口守卫，由 `App.tsx` 直接使用
+- `ProtectedRoute.tsx` 是受保护页面的统一入口守卫，由 `AppRouter.tsx` 使用
 - `BackgroundTaskCenter.tsx` 不是普通弹窗，它接入 `store/backgroundTasks`、路由跳转与任务恢复能力，是全局后台任务 UI 中心
 - 全局类组件通常会直接依赖 store、router 或全局事件，而不只是展示层
 
@@ -78,7 +80,7 @@
 - `ChapterBatchGenerateModal.tsx` 是高复杂度批量生成面板，内部整合创作预设、质量提示、快照、模型与风格选项，不是“薄 Modal”
 - `ChapterRegenerationModal.tsx` 直接处理 SSE 重写流、修复指导、质量门禁推荐项与联网检索开关
 - `PartialRegenerateModal.tsx` 与 `PartialRegenerateToolbar.tsx` 支撑局部重写工作流，和章节编辑器强耦合
-- 这组组件往往同时依赖 `types`、`utils`、`services/modularApi`、`sseClient` 和多个 story-quality 工具函数
+- 这组组件往往同时依赖 `types`、`utils`、`services/modules/`、`sseClient` 和多个 story-quality 工具函数
 
 ### 3. 生成执行设置与创作配置复用
 - `GenerationExecutionSettings.tsx`
@@ -93,7 +95,7 @@
 关键点：
 - `GenerationExecutionSettings.tsx` 同时导出 hook 与 panel，被 `ProjectWizardNew.tsx`、`Inspiration.tsx` 复用，用于统一生成参数配置
 - 设置相关组件承担 provider/model/endpoint/preset 细粒度拆分，属于设置页的子模块，而不是纯原子控件
-- 这组组件和 `src/pages/Settings.tsx`、`src/services/modularApi.ts` 耦合明显
+- 这组组件和 `src/pages/Settings.tsx`、`src/services/modules/` 耦合明显
 
 ### 4. 大纲、分析与质量展示
 - `OutlineGenerateModalContent.tsx`
@@ -165,7 +167,7 @@
 
 ## 懒加载与复用关系
 
-### 直接由 `App.tsx` 使用
+### 路由与延迟功能使用
 - `ProtectedRoute.tsx`
 - `BackgroundTaskCenter.tsx`（懒加载）
 
@@ -205,7 +207,7 @@
 ## 风险与注意事项
 
 - 组件目录中存在大量“看起来像组件、实际是工作流子页面”的文件，不能按原子组件思路随意改造
-- 章节生成/重写类组件与 `services/modularApi.ts`、SSE、质量规则和页面状态强耦合，局部改动容易回归
+- 章节生成/重写类组件与 `services/modules/`、SSE、质量规则和页面状态强耦合，局部改动容易回归
 - `BackgroundTaskCenter.tsx` 是全局挂载组件，性能与副作用问题会影响全站体验
 - `storyCreation*` 与 `Compact*` 文件存在较多组合调用，重复造轮子会快速放大维护成本
 
@@ -213,7 +215,7 @@
 
 ## 推荐阅读
 
-1. `frontend/src/App.tsx`
+1. `frontend/src/app/router/AppRouter.tsx`
 2. `frontend/src/components/ProtectedRoute.tsx`
 3. `frontend/src/components/BackgroundTaskCenter.tsx`
 4. `frontend/src/components/ChapterBatchGenerateModal.tsx`
@@ -222,5 +224,5 @@
 
 ---
 
-**最后更新**: 2026-04-20
+**最后更新** 2026-12-20
 **模块版本**: 1.3.9

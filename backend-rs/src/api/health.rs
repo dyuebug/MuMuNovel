@@ -62,19 +62,19 @@ async fn release_readiness_check(
 }
 
 async fn db_session_stats(db: Option<Extension<DatabaseConnection>>) -> Json<Value> {
+    let stats = db
+        .as_ref()
+        .and_then(|Extension(conn)| super::runtime_metrics::pool_stats(conn));
     let healthy = match db {
-        Some(Extension(ref conn)) => conn.ping().await.is_ok(),
+        Some(Extension(conn)) => conn.ping().await.is_ok(),
         None => false,
     };
-
+    let available = healthy && stats.is_some();
     Json(json!({
-        "status": "ok",
-        "session_stats": {
-            "active": 0,
-            "idle": 0,
-            "total": 0,
-        },
-        "warning": if healthy { Value::Null } else { json!("database unavailable") },
+        "status":if available {"ok"} else {"unavailable"},
+        "scope":"process_pool",
+        "session_stats":stats,
+        "warning":if available {Value::Null} else {json!("database unavailable")}
     }))
 }
 

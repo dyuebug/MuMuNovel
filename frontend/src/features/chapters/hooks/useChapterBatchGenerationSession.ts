@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 
+import { useBackgroundTaskStore } from '../../../store/backgroundTasks';
 import type { Chapter } from '../../../types';
 import {
   claimBackgroundTaskPolling,
@@ -25,6 +26,7 @@ interface UseChapterBatchGenerationSessionOptions {
   isPageActiveRef: MutableRefObject<boolean>;
   loadAnalysisTasks: (chaptersToLoad?: Chapter[]) => Promise<void>;
   refreshChapters: () => Promise<Chapter[]>;
+  refreshAfterCancellation: () => void;
   reloadCurrentProject: () => Promise<void>;
   setBatchGenerateVisible: (value: boolean) => void;
   setBatchGenerating: (value: boolean) => void;
@@ -47,6 +49,7 @@ export function useChapterBatchGenerationSession({
   isPageActiveRef,
   loadAnalysisTasks,
   refreshChapters,
+  refreshAfterCancellation,
   reloadCurrentProject,
   setBatchGenerateVisible,
   setBatchGenerating,
@@ -90,8 +93,17 @@ export function useChapterBatchGenerationSession({
     removePersistedChapterBatchTaskMeta(taskId);
   }, []);
 
+  const isCurrentProject = useCallback(() => (
+    Boolean(currentProjectId) && isPageActiveRef.current && currentProjectIdRef.current === currentProjectId
+  ), [currentProjectId, currentProjectIdRef, isPageActiveRef]);
+
+  const beginBatchRequest = useCallback(() => {
+    const request = ++restoreAttemptRef.current;
+    return () => isCurrentProject() && restoreAttemptRef.current === request;
+  }, [isCurrentProject]);
+
   const startBatchPolling = useCallback((taskId: string) => {
-    if (!currentProjectId) {
+    if (!currentProjectId || !isCurrentProject()) {
       return;
     }
     const projectId = currentProjectId;
@@ -100,6 +112,7 @@ export function useChapterBatchGenerationSession({
       return;
     }
 
+    restoreAttemptRef.current += 1;
     stopBatchPollingSession();
     activeTaskIdRef.current = taskId;
     claimBackgroundTaskPolling(taskId, pollingOwnerId);
@@ -141,6 +154,7 @@ export function useChapterBatchGenerationSession({
     currentProjectId,
     currentProjectIdRef,
     currentProjectTitle,
+    isCurrentProject,
     isPageActiveRef,
     loadAnalysisTasks,
     refreshChapters,
@@ -160,8 +174,7 @@ export function useChapterBatchGenerationSession({
       return;
     }
     const projectId = currentProjectId;
-    const restoreAttempt = restoreAttemptRef.current + 1;
-    restoreAttemptRef.current = restoreAttempt;
+    const isRestoreSessionActive = beginBatchRequest();
 
     await restoreActiveBatchGenerationTask({
       projectId,
@@ -172,22 +185,33 @@ export function useChapterBatchGenerationSession({
       setBatchGenerating,
       setBatchGenerateVisible,
       startBatchPolling,
-      isRestoreSessionActive: () => (
-        isPageActiveRef.current
-        && currentProjectIdRef.current === projectId
-        && restoreAttemptRef.current === restoreAttempt
-      ),
+      isRestoreSessionActive,
     });
   }, [
+    beginBatchRequest,
     currentProjectId,
-    currentProjectIdRef,
-    isPageActiveRef,
     rememberBatchTaskMeta,
     setBatchGenerateVisible,
     setBatchGenerating,
     setBatchProgress,
     setBatchTaskId,
     startBatchPolling,
+  ]);
+
+  // 页面和任务中心共用取消结果，同步停止在途轮询后再刷新已生成的章节。
+  useEffect(() => useBackgroundTaskStore.subscribe(({ tasks }) => {
+    const taskId = activeTaskIdRef.current;
+    if (!taskId || !isCurrentProject() || tasks[taskId]?.status !== 'cancelled') return;
+    stopBatchPollingSession();
+    removeBatchTaskMeta(taskId);
+    setBatchGenerating(false);
+    setBatchGenerateVisible(false);
+    setBatchTaskId(null);
+    setBatchProgress(null);
+    refreshAfterCancellation();
+  }), [
+    isCurrentProject, refreshAfterCancellation, removeBatchTaskMeta, setBatchGenerateVisible,
+    setBatchGenerating, setBatchProgress, setBatchTaskId, stopBatchPollingSession,
   ]);
 
   useEffect(() => {
@@ -211,8 +235,9 @@ export function useChapterBatchGenerationSession({
   ]);
 
   return {
+    beginBatchRequest,
+    isCurrentProject,
     registerBatchTaskMeta,
-    removeBatchTaskMeta,
     restoreBatchTask,
     startBatchPolling,
   };

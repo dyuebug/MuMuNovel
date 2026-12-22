@@ -245,7 +245,7 @@ fn build_single_call_prompt(
     target_chapter_count: usize,
     enable_scene_analysis: bool,
 ) -> Result<String, OutlineExpansionGenerationError> {
-    let mut params = build_prompt_fields(
+    let mut params = build_expansion_prompt_fields(
         project_model,
         outline_model,
         characters_info,
@@ -263,7 +263,7 @@ fn build_single_call_prompt(
         .map_err(|_| OutlineExpansionGenerationError::Prompt)
 }
 
-fn build_prompt_fields(
+pub(crate) fn build_expansion_prompt_fields(
     project_model: &project::Model,
     outline_model: &outline::Model,
     characters_info: &str,

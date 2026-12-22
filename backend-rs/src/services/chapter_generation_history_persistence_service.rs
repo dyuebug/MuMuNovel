@@ -68,7 +68,7 @@ mod tests {
     }
 
     async fn create_persistence_tables(db: &sea_orm::DatabaseConnection) {
-        let schema = Schema::new(sea_orm::DatabaseBackend::Sqlite);
+        let schema = Schema::new(db.get_database_backend());
         let builder = db.get_database_backend();
         for statement in [
             builder.build(&schema.create_table_from_entity(project::Entity)),
@@ -111,6 +111,156 @@ mod tests {
             .expect("load persistence test project")
             .expect("persistence test project exists")
             .current_words
+    }
+
+    #[tokio::test]
+    async fn batch_commit_is_atomic_and_recoverable() {
+        assert_batch_commit(Database::connect("sqlite::memory:").await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_batch_commit_is_atomic_and_recoverable() {
+        assert_batch_commit(
+            Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+
+    async fn assert_batch_commit(db: sea_orm::DatabaseConnection) {
+        use super::persistence_owner::persist_generation_attempt;
+        use crate::models::batch_generation_task as task;
+        use crate::services::chapter_batch_generation_runtime_state_service::chapter_commit::{
+            restore, ChapterAttempt, STALE,
+        };
+        create_persistence_tables(&db).await;
+        crate::services::chapter_generation_test_support::create_task_tables(&db).await;
+        insert_project(&db).await;
+        let chapter = build_chapter();
+        chapter
+            .clone()
+            .into_active_model()
+            .insert(&db)
+            .await
+            .unwrap();
+        let started = test_datetime("2026-08-11T08:00:00");
+        let mut row = task::ActiveModel {
+            id: Set("batch".into()),
+            user_id: Set("history-owner".into()),
+            project_id: Set(chapter.project_id.clone()),
+            current_chapter_id: Set(Some(chapter.id.clone())),
+            chapter_ids: Set(json!([chapter.id, "second"])),
+            start_chapter_number: Set(3),
+            chapter_count: Set(2),
+            total_chapters: Set(2),
+            completed_chapters: Set(0),
+            enable_analysis: Set(true),
+            failed_chapters: Set(json!([])),
+            max_retries: Set(2),
+            current_retry_count: Set(0),
+            status: Set("cancelled".into()),
+            started_at: Set(Some(started)),
+            target_word_count: Set(1000),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .into_active_model();
+        let attempt = ChapterAttempt {
+            task_id: "batch",
+            user_id: "history-owner",
+            started_at: Some(started),
+            completed: 0,
+            retry: 0,
+        };
+        let result = GeneratedChapterResult {
+            chapter_id: chapter.id.clone(),
+            chapter_number: 3,
+            title: chapter.title.clone(),
+            content: "新正文".into(),
+            word_count: 18,
+            chapter_status: "completed".into(),
+            ..Default::default()
+        };
+        let save = || {
+            persist_generation_attempt(
+                &db,
+                &chapter,
+                "prompt".into(),
+                result.clone(),
+                None,
+                None,
+                Some(&attempt),
+            )
+        };
+        assert_eq!(save().await.unwrap_err(), STALE);
+        row.status = Set("running".into());
+        row.update(&db).await.unwrap();
+        let old = ChapterAttempt {
+            started_at: None,
+            ..attempt
+        };
+        assert_eq!(
+            persist_generation_attempt(
+                &db,
+                &chapter,
+                "old".into(),
+                result.clone(),
+                None,
+                None,
+                Some(&old)
+            )
+            .await
+            .unwrap_err(),
+            STALE
+        );
+        assert_eq!(load_project_current_words(&db).await, 12);
+        if db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
+            db.execute_unprepared("CREATE TRIGGER reject_commit BEFORE INSERT ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_commit'); END").await.unwrap();
+            assert!(save().await.unwrap_err().contains("reject_commit"));
+            assert_eq!(load_project_current_words(&db).await, 12);
+            assert!(generation_history::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                chapter::Entity::find_by_id(&chapter.id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                chapter.content
+            );
+            db.execute_unprepared("DROP TRIGGER reject_commit")
+                .await
+                .unwrap();
+        }
+        let (a, b) = tokio::join!(save(), save());
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+        // 模拟事务提交后、分析和任务完成前退出。再次加载只能读取已提交的正文。
+        let mut saved = chapter::Entity::find_by_id(&chapter.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let recovered = restore(&db, "batch", &saved).await.unwrap().unwrap();
+        assert_eq!(recovered.content, "新正文");
+        assert_eq!(load_project_current_words(&db).await, 18);
+        assert_eq!(
+            generation_history::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        saved.content = Some("用户已编辑".into());
+        assert_eq!(restore(&db,"batch",&saved).await.unwrap_err(), crate::services::chapter_batch_generation_runtime_state_service::chapter_commit::CHANGED);
     }
 
     #[tokio::test]

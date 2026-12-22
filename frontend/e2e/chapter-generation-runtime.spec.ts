@@ -71,6 +71,52 @@ test.describe('chapter generation runtime', () => {
     expect(source).not.toMatch(/\bfetch\s*\(/);
   });
 
+  test('reconnects a dropped stream for the existing task and finalizes from persisted content', async () => {
+    const { port } = buildRuntimePort({ chapterContent: '最终正文', streamEvents: [] });
+    let creations = 0;
+    let polls = 0;
+    const subscriptions: string[] = [];
+    port.createTask = async () => ({ task_id: 'task-' + ++creations, message: '' });
+    port.fetchStream = async (url) => {
+      subscriptions.push(url);
+      return subscriptions.length === 1
+        ? new Response(null, { status: 503 })
+        : new Response('data:{"type":"analysis_started","task_id":"analysis-2"}\r\n\r\n');
+    };
+    port.getTaskStatus = async () => ({
+      batch_id: 'task-1', status: ++polls === 1 ? 'running' : 'completed', total: 1, completed: polls - 1,
+    });
+    const run = await startChapterGenerationWorkflow({
+      chapterId: 'chapter', refreshGenerationData: async () => undefined,
+    }, port);
+    await expect(run.completion).resolves.toMatchObject({ content: '最终正文', analysis_task_id: 'analysis-2' });
+    expect(creations).toBe(1);
+    expect(subscriptions).toEqual(Array(2).fill('/api/chapters/batch-generate/task-1/stream'));
+  });
+
+  for (const change of ['switch project', 'cancel'] as const) {
+    test('ignores completion arriving after ' + change, async () => {
+      const runtime = buildRuntimePort({ chapterContent: '过期正文', streamEvents: [] });
+      let current = true;
+      let cancelled = false;
+      const contents: string[] = [];
+      runtime.port.getTrackedCancellationMessage = () => cancelled ? '已取消' : null;
+      runtime.port.getTaskStatus = async (_id, _projectId, isCurrent) => {
+        current = change !== 'switch project';
+        cancelled = change === 'cancel';
+        expect(isCurrent?.()).toBe(current);
+        return { batch_id: 'task-1', status: 'completed', total: 1, completed: 1 };
+      };
+      const run = await startChapterGenerationWorkflow({
+        chapterId: 'chapter', isSessionActive: () => current,
+        refreshGenerationData: async () => undefined, onProgress: (content) => contents.push(content),
+      }, runtime.port);
+      await expect(run.completion).rejects.toThrow(change === 'cancel' ? '已取消' : 'session expired');
+      expect(contents).toEqual([]);
+      expect(runtime.getRefreshCount()).toBe(0);
+    });
+  }
+
   test('returns persisted chapter content and analysis task after terminal completion', async () => {
     const runtime = buildRuntimePort({
       chapterContent: '正式章节正文',

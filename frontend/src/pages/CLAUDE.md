@@ -1,6 +1,6 @@
 # Pages 子模块文档
 
-[根目录](../../CLAUDE.md) > [frontend](../CLAUDE.md) > **src/pages**
+[根目录](../../../CLAUDE.md) > [frontend](../../CLAUDE.md) > **src/pages**
 
 ---
 
@@ -8,12 +8,14 @@
 
 ### 2026-04-20
 - 新增 `src/pages` 子模块文档
-- 基于当前 `App.tsx` 路由树整理页面挂载情况
+- 基于当时的 `App.tsx` 路由树整理页面挂载情况
 - 标注项目内嵌套路由、首页多视图页与未挂载页面
 
 ---
 
 ## 模块职责
+
+页面组合功能与路由。生成会话和请求归属优先放到对应 feature，切换项目时检查过期响应。 见[前端开发](../../../docs/07-前端开发.md)。
 
 `frontend/src/pages/` 存放页面级 React 组件，负责：
 - 对应 URL 路由与页面布局
@@ -26,7 +28,7 @@
 
 ## 真实入口关系
 
-- 路由总入口：`frontend/src/App.tsx`
+- 路由总入口：`frontend/src/app/router/AppRouter.tsx`
 - 项目页懒加载辅助：`frontend/src/routes/projectPageLoaders.ts`
 - 项目内页容器：`ProjectDetail.tsx`
 - 首页并不是只有项目列表；`ProjectList.tsx` 内部还承载 `settings/mcp/prompts/book-import` 多视图切换
@@ -54,6 +56,8 @@
 - `ChapterReader.tsx`
 
 ### 3. 项目详情嵌套路由页
+
+- `NovelAutopilot.tsx` 对应项目下的 `autopilot` 子路由
 挂在 `/project/:projectId` 下：
 - `WorldSetting.tsx`
 - `Careers.tsx`
@@ -73,20 +77,20 @@
 - 这些页面的父容器是 `ProjectDetail.tsx`
 - `ProjectDetail.tsx` 除布局外，还负责项目数据预取、导航预加载、移动端侧边栏与主题交互
 
-### 4. 已存在但当前未在 `App.tsx` 直接挂载的页面
+### 4. 已存在但当前未在 `AppRouter.tsx` 直接挂载的页面
 - `BookImport.tsx`
 - `BookshelfPage.tsx`
 
 说明：
 - 这两个页面文件存在，但当前并不是独立顶级路由
 - `BookImport.tsx` 通过 `ProjectList.tsx` 的多视图方式懒加载使用
-- `BookshelfPage.tsx` 当前也被 `ProjectList.tsx` 懒加载引用，但并未出现在 `App.tsx` 明示路由里
+- `BookshelfPage.tsx` 当前也被 `ProjectList.tsx` 懒加载引用，但并未出现在 `AppRouter.tsx` 明示路由里
 
 ---
 
 ## 懒加载与预加载
 
-### `App.tsx` 懒加载
+### `AppRouter.tsx` 懒加载
 绝大多数页面通过 `lazy()` 加载。
 
 ### `projectPageLoaders.ts` 预加载页面
@@ -117,7 +121,7 @@
 ## 开发约定
 
 - 新页面先确认是：顶级独立路由、项目内嵌套路由，还是首页宿主页中的内嵌视图
-- 新增页面后必须同步修改 `App.tsx`；若属于项目页，还要评估是否接入 `projectPageLoaders.ts`
+- 新增页面后必须同步修改 `AppRouter.tsx`；若属于项目页，还要评估是否接入 `projectPageLoaders.ts`
 - 页面内的重型逻辑与大块 UI 应继续拆到 `components/`
 - 涉及项目详情导航的改动，要同时检查 `ProjectDetail.tsx` 的预取、菜单 key 和移动端行为
 - 涉及首页视图切换的改动，要检查 `ProjectList.tsx` 的 `view` query 参数协议
@@ -126,7 +130,7 @@
 
 ## 风险与注意事项
 
-- 只看文件名容易误判是否已上线；必须以 `App.tsx` 和宿主页面真实引用为准
+- 只看文件名容易误判是否已上线；必须以 `AppRouter.tsx` 和宿主页面真实引用为准
 - `ProjectList.tsx` 与 `ProjectDetail.tsx` 都不是“薄页面”，改动时要警惕副作用范围
 - 项目页很多能力依赖 store hydration，单改某个页面可能引入数据新鲜度问题
 - 页面懒加载与预加载分散在多个入口，改名或移动文件要同步更新所有 loader
@@ -135,7 +139,7 @@
 
 ## 推荐阅读
 
-1. `frontend/src/App.tsx`
+1. `frontend/src/app/router/AppRouter.tsx`
 2. `frontend/src/routes/projectPageLoaders.ts`
 3. `frontend/src/pages/ProjectList.tsx`
 4. `frontend/src/pages/ProjectDetail.tsx`
@@ -144,5 +148,5 @@
 
 ---
 
-**最后更新**: 2026-04-20
+**最后更新** 2026-12-20
 **模块版本**: 1.3.9

@@ -1110,6 +1110,7 @@ fn build_resume_task() -> ResumeBatchGenerationCommandState {
         current_chapter_id: Some("chapter-2".to_string()),
         current_chapter_number: Some(2),
         max_retries: 3,
+        completed_at: None,
         created_at: None,
     }
 }
@@ -3213,23 +3214,6 @@ fn should_reject_terminal_status_inside_cancel_prepare_runtime_owner() {
     );
 }
 
-async fn setup_cancel_runtime_owner_db() -> DatabaseConnection {
-    let db = Database::connect("sqlite::memory:")
-        .await
-        .expect("connect sqlite memory db");
-    let builder = db.get_database_backend();
-    let schema = Schema::new(builder);
-
-    db.execute(builder.build(&schema.create_table_from_entity(batch_generation_task::Entity)))
-        .await
-        .expect("create batch_generation_task table");
-    db.execute(builder.build(&schema.create_table_from_entity(batch_generation_snapshot::Entity)))
-        .await
-        .expect("create batch_generation_snapshot table");
-
-    db
-}
-
 async fn seed_cancel_runtime_owner_fixture(db: &DatabaseConnection, batch_id: &str, user_id: &str) {
     let now = chrono::Utc::now().naive_utc();
 
@@ -3300,9 +3284,99 @@ async fn seed_cancel_runtime_owner_fixture(db: &DatabaseConnection, batch_id: &s
     .expect("insert cancel db smoke snapshot");
 }
 
+fn retry_plan_for_running_task() -> super::BatchGenerationRetryPersistencePlan {
+    super::BatchGenerationRetryPersistencePlan::from_step_context(
+        "chapter-cancel-3",
+        Some(3),
+        &BatchGenerationStepProgress::new(1, 3),
+        1,
+        3,
+        "transient",
+        super::BatchGenerationRetryPersistenceContract::Generic,
+    )
+}
+
+#[tokio::test]
+async fn stale_batch_run_cannot_update_retry_progress_or_terminal_state() {
+    let db = crate::services::chapter_generation_test_support::task_db().await;
+    let id = "stale-batch-run";
+    seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    let current = batch_generation_task::Entity::find_by_id(id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let old = current.started_at.unwrap() - chrono::Duration::seconds(1);
+    super::chapter_commit::RUN_STARTED_AT
+        .scope(old, async {
+            assert!(retry_plan_for_running_task()
+                .persist(&db, id, None)
+                .await
+                .is_err());
+            assert!(super::runtime_snapshot_owner::persist_running_snapshot(
+                &db,
+                id,
+                json!({"progress":99})
+            )
+            .await
+            .is_err());
+            assert!(
+                super::BatchGenerationRuntimePersistencePlan::cancelled(1, 3)
+                    .persist(&db, id)
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap(),
+        current
+    );
+}
+
+#[tokio::test]
+async fn retry_rolls_back_on_snapshot_failure_and_rejects_duplicate_attempts() {
+    let db = crate::services::chapter_generation_test_support::task_db().await;
+    let id = "retry-atomic";
+    seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    let plan = retry_plan_for_running_task();
+    db.execute_unprepared("CREATE TRIGGER fail_retry BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT, 'retry rejected'); END").await.unwrap();
+    assert!(plan
+        .persist(&db, id, None)
+        .await
+        .unwrap_err()
+        .contains("retry rejected"));
+    let task = || batch_generation_task::Entity::find_by_id(id).one(&db);
+    assert_eq!(task().await.unwrap().unwrap().current_retry_count, 0);
+    db.execute_unprepared("DROP TRIGGER fail_retry")
+        .await
+        .unwrap();
+    plan.persist(
+        &db,
+        id,
+        Some(json!({"quality_gate_decision":"auto_repair"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(task().await.unwrap().unwrap().current_retry_count, 1);
+    assert!(plan.persist(&db, id, None).await.is_err());
+    let snapshot = batch_generation_snapshot::Entity::find()
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = snapshot.workflow_runtime_state.unwrap();
+    assert_eq!(state["last_event"], "chapter_retry");
+    assert_eq!(state["quality_gate_decision"], "auto_repair");
+}
+
 #[tokio::test]
 async fn should_persist_db_backed_cancelled_batch_generation_from_runtime_command_owner() {
-    let db = setup_cancel_runtime_owner_db().await;
+    let db = crate::services::chapter_generation_test_support::task_db().await;
     let batch_id = "batch-cancel-db-success";
     let user_id = "user-cancel-db-success";
     seed_cancel_runtime_owner_fixture(&db, batch_id, user_id).await;
@@ -3397,6 +3471,10 @@ async fn should_persist_db_backed_cancelled_batch_generation_from_runtime_comman
         );
     }
 
+    assert!(retry_plan_for_running_task()
+        .persist(&db, batch_id, None)
+        .await
+        .is_err());
     let task_after_late_writes = batch_generation_task::Entity::find_by_id(batch_id)
         .one(&db)
         .await
@@ -3418,8 +3496,33 @@ async fn should_persist_db_backed_cancelled_batch_generation_from_runtime_comman
 
 #[tokio::test]
 async fn should_allow_only_one_terminal_owner_when_cancel_races_completion() {
-    let db = setup_cancel_runtime_owner_db().await;
-    let batch_id = "batch-cancel-complete-race";
+    let db = crate::services::chapter_generation_test_support::task_db().await;
+    assert_single_terminal_owner(db, "batch-cancel-complete-race").await;
+}
+
+#[tokio::test]
+#[ignore = "requires MUMU_R3_POSTGRES_URL for a fresh isolated PostgreSQL database"]
+async fn postgres_batch_generation_races_and_late_progress() {
+    let url = std::env::var("MUMU_R3_POSTGRES_URL").expect("isolated PostgreSQL test database");
+    let db = Database::connect(url).await.unwrap();
+    crate::services::chapter_generation_test_support::create_task_tables(&db).await;
+    for i in 0..8 {
+        assert_single_terminal_owner(db.clone(), &format!("pg-terminal-{i}")).await;
+    }
+    let id = "pg-retry";
+    seed_cancel_runtime_owner_fixture(&db, id, "user-retry").await;
+    let plan = retry_plan_for_running_task();
+    let (a, b) = tokio::join!(plan.persist(&db, id, None), plan.persist(&db, id, None));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let row = batch_generation_task::Entity::find_by_id(id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.current_retry_count, 1);
+}
+
+async fn assert_single_terminal_owner(db: DatabaseConnection, batch_id: &str) {
     let user_id = "user-cancel-complete-race";
     seed_cancel_runtime_owner_fixture(&db, batch_id, user_id).await;
     let registration = global_cooperative_cancellation_registry()
@@ -3481,6 +3584,19 @@ async fn should_allow_only_one_terminal_owner_when_cancel_races_completion() {
         .await
         .expect("load terminal race task")
         .expect("terminal race task exists");
+    assert!(super::runtime_snapshot_owner::persist_running_snapshot(
+        &db,
+        batch_id,
+        json!({"phase":"late_analysis"})
+    )
+    .await
+    .is_err());
+    let mut stale = terminal_task.clone();
+    stale.status = "running".into();
+    stale.started_at = Some(chrono::Utc::now().naive_utc() - chrono::Duration::hours(1));
+    let (observed,changed)=crate::services::chapter_batch_generation_read_context_service::recover_generation_task_if_needed_with_snapshot(&db,stale,None).await.unwrap();
+    assert!(!changed);
+    assert_eq!(observed, terminal_task);
     let terminal_snapshot = batch_generation_snapshot::Entity::find()
         .filter(batch_generation_snapshot::Column::BatchTaskId.eq(batch_id))
         .one(&db)
@@ -3513,7 +3629,7 @@ async fn should_allow_only_one_terminal_owner_when_cancel_races_completion() {
 
 #[tokio::test]
 async fn should_not_signal_batch_token_when_cancel_persistence_fails() {
-    let db = setup_cancel_runtime_owner_db().await;
+    let db = crate::services::chapter_generation_test_support::task_db().await;
     let batch_id = "batch-cancel-db-persist-failure";
     let user_id = "user-cancel-db-persist-failure";
     seed_cancel_runtime_owner_fixture(&db, batch_id, user_id).await;

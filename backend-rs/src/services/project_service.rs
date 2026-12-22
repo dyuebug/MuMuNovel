@@ -18,6 +18,12 @@ use super::novel_workflow_service::{
     resolve_public_transition, NovelWorkflowAuditContext, NovelWorkflowError, NovelWorkflowPhase,
 };
 
+mod consistency;
+#[cfg(test)]
+mod consistency_tests;
+
+pub(crate) use consistency::{ConsistencyAction, ConsistencyReport, RepairCounts};
+
 pub struct ProjectService;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -675,7 +681,10 @@ mod tests {
         db
     }
 
-    async fn create_project_with_status(db: &DatabaseConnection, status: &str) -> project::Model {
+    pub(super) async fn create_project_with_status(
+        db: &DatabaseConnection,
+        status: &str,
+    ) -> project::Model {
         let model = ProjectService::create(
             db,
             "owner",

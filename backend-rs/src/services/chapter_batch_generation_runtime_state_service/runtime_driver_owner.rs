@@ -10,7 +10,7 @@ use super::{
     build_batch_generation_selected_candidate_event_snapshot, load_chapter_generation_snapshot,
     persist_batch_generation_runtime_plan,
     resolve_batch_generation_quality_gate_terminal_semantics,
-    upsert_batch_generation_runtime_snapshot, BatchGenerationAttemptInputPlan,
+    runtime_snapshot_owner::persist_running_snapshot, BatchGenerationAttemptInputPlan,
     BatchGenerationExecutionInput, BatchGenerationFailedChapterContext, BatchGenerationFailureKind,
     BatchGenerationFollowUpAnalysisPlan, BatchGenerationGenericFailureRoutingPlan,
     BatchGenerationPersistedRuntimeContext, BatchGenerationQualityGateRoutingPlan,
@@ -55,8 +55,8 @@ pub(crate) fn build_batch_generation_runtime_driver_owner_contract() -> Value {
                 "continue_owner": "BatchGenerationRuntimeDriverProgression::Continue",
                 "stop_owner": "BatchGenerationRuntimeDriverProgression::Stop",
                 "retry_owner": "BatchGenerationAttemptProgression::Retry",
-                "task_cancelled_contract": "prepare step stops driver and persists cancelled runtime stage",
-                "quality_gate_contract": "post-analysis terminal resolves quality gate retry/manual-review stop through runtime-state routing"
+                "task_cancelled_contract": "cancel command persists terminal state before signalling the driver to stop",
+                "quality_gate_contract": "post-analysis terminal routes retries within budget and treats manual review as telemetry"
             },
             "runtime_dependencies": [
                 "check_chapter_generation_prerequisites",
@@ -189,16 +189,7 @@ impl PreparedBatchGenerationStepExecution {
                 BatchGenerationRuntimeDriverProgression::Stop,
             ));
         };
-        if task_model.status == "cancelled" {
-            persist_batch_generation_runtime_plan(
-                db,
-                task_id,
-                BatchGenerationRuntimePersistencePlan::cancelled(
-                    progress.completed,
-                    progress.total_chapters,
-                ),
-            )
-            .await;
+        if task_model.status != "running" {
             return Err(BatchGenerationAttemptProgression::Driver(
                 BatchGenerationRuntimeDriverProgression::Stop,
             ));
@@ -276,16 +267,22 @@ impl PreparedBatchGenerationStepExecution {
             max_retries,
         } = self;
         let mut retry_count = initial_retry_count;
+        let started_at = super::chapter_commit::run_timestamp();
 
         loop {
-            let _ = BatchGenerationRuntimePersistencePlan::chapter_started(
+            if BatchGenerationRuntimePersistencePlan::chapter_started(
                 &chapter_model,
                 progress.completed,
                 progress.total_chapters,
                 retry_count,
             )
             .persist(db, task_id)
-            .await;
+            .await
+            .is_err()
+            {
+                tracing::warn!("批量生成检查点未提交，停止推进");
+                return BatchGenerationRuntimeDriverProgression::Stop;
+            }
 
             let prerequisite =
                 match check_chapter_generation_prerequisites(db, &chapter_model).await {
@@ -334,7 +331,14 @@ impl PreparedBatchGenerationStepExecution {
                 }
             }
 
-            match BatchGenerationAttemptInputPlan::execute(db, task_id, session, &chapter_model)
+            let attempt = super::chapter_commit::ChapterAttempt {
+                task_id,
+                user_id: &session.user_id,
+                started_at,
+                completed: progress.completed,
+                retry: retry_count,
+            };
+            match BatchGenerationAttemptInputPlan::execute(db, &attempt, session, &chapter_model)
                 .await
             {
                 Ok(generated_result) => {
@@ -344,7 +348,7 @@ impl PreparedBatchGenerationStepExecution {
                             session.total_chapters == 1,
                         )
                     {
-                        let _ = upsert_batch_generation_runtime_snapshot(
+                        let _ = persist_running_snapshot(
                             db,
                             task_id,
                             selected_candidate_event_snapshot,
@@ -447,6 +451,27 @@ impl PreparedBatchGenerationStepExecution {
                             }
                         }
                     }
+                }
+                Err(error) if error == super::chapter_commit::CHANGED => {
+                    let _ = BatchGenerationGenericFailureRoutingPlan::from_step_context(
+                        BatchGenerationStepFailureContext::new(
+                            &chapter_model.id,
+                            Some(chapter_model.chapter_number),
+                            Some(&chapter_model.title),
+                            progress,
+                            retry_count,
+                            &error,
+                        ),
+                        retry_count,
+                        BatchGenerationFailureKind::GenerationError,
+                    )
+                    .persist_and_resolve(db, task_id)
+                    .await;
+                    return BatchGenerationRuntimeDriverProgression::Stop;
+                }
+                Err(error) if error == super::chapter_commit::STALE => {
+                    tracing::warn!(task_id, "批量章节写入已过期或内容已变更，停止执行");
+                    return BatchGenerationRuntimeDriverProgression::Stop;
                 }
                 Err(task_error_message) => {
                     match BatchGenerationGenericFailureRoutingPlan::from_step_error(
@@ -616,9 +641,25 @@ impl BatchGenerationRuntimeLifecyclePlan {
     }
 
     pub(crate) async fn execute(self, db: &DatabaseConnection, task_id: &str) {
-        let _ = BatchGenerationRuntimePersistencePlan::preparing(self.session.total_chapters)
-            .persist(db, task_id)
+        // 统一到数据库可精确往返的微秒精度，避免旧执行者在恢复后写回。
+        let now = chrono::Utc::now();
+        let start = chrono::DateTime::from_timestamp_micros(now.timestamp_micros())
+            .unwrap_or(now)
+            .naive_utc();
+        super::chapter_commit::RUN_STARTED_AT
+            .scope(start, self.execute_run(db, task_id))
             .await;
+    }
+
+    async fn execute_run(self, db: &DatabaseConnection, task_id: &str) {
+        if BatchGenerationRuntimePersistencePlan::preparing(self.session.total_chapters)
+            .persist(db, task_id)
+            .await
+            .is_err()
+        {
+            tracing::warn!("批量生成检查点未提交，停止推进");
+            return;
+        }
         let mut progress = BatchGenerationStepProgress::new(0, self.session.total_chapters);
 
         for chapter_id in &self.chapter_ids {
@@ -665,12 +706,14 @@ impl BatchGenerationPostWriteGuardPlan {
         db: &DatabaseConnection,
         task_id: &str,
     ) -> Result<BatchGenerationPostWriteGuardOutcome, String> {
-        let task_exists = batch_generation_task::Entity::find_by_id(task_id)
+        let task_running = batch_generation_task::Entity::find_by_id(task_id)
             .one(db)
             .await
             .map_err(|error| error.to_string())?
-            .is_some();
-        if !task_exists {
+            .is_some_and(|task| {
+                task.status == "running" && super::chapter_commit::matches_run(task.started_at)
+            });
+        if !task_running {
             return Ok(Self::resolve(false, true));
         }
 
@@ -872,7 +915,7 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         task_id: &str,
         analysis_error: String,
     ) -> BatchGenerationAttemptProgression {
-        let _ = upsert_batch_generation_runtime_snapshot(
+        let _ = persist_running_snapshot(
             db,
             task_id,
             json!({
@@ -920,17 +963,18 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         next_progress: BatchGenerationStepProgress,
     ) -> BatchGenerationRuntimeDriverProgression {
         self.refresh_runtime_story_repair_state(db, task_id).await;
-        persist_batch_generation_runtime_plan(
-            db,
-            task_id,
-            BatchGenerationRuntimePersistencePlan::chapter_succeeded(
-                &self.chapter_model,
-                next_progress.completed,
-                next_progress.total_chapters,
-            ),
+        if BatchGenerationRuntimePersistencePlan::chapter_succeeded(
+            &self.chapter_model,
+            next_progress.completed,
+            next_progress.total_chapters,
         )
-        .await;
-
+        .persist(db, task_id)
+        .await
+        .is_err()
+        {
+            tracing::warn!("章节成功检查点未提交，停止推进");
+            return BatchGenerationRuntimeDriverProgression::Stop;
+        }
         BatchGenerationRuntimeDriverProgression::Continue(next_progress)
     }
 
@@ -958,7 +1002,6 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             return;
         };
 
-        let _ =
-            upsert_batch_generation_runtime_snapshot(db, task_id, refreshed_runtime_state).await;
+        let _ = persist_running_snapshot(db, task_id, refreshed_runtime_state).await;
     }
 }

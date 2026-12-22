@@ -125,6 +125,20 @@ export const compactTasks = (tasks: Record<string, TrackedBackgroundTask>): Reco
   );
 };
 
+// 进度更新沿用同一标识，终态、恢复和移除后重建都会切换标识。标识不写入本地存储。
+const taskRuns = new WeakMap<TrackedBackgroundTask, symbol>();
+
+const taskRun = (task: TrackedBackgroundTask): symbol => {
+  const run = taskRuns.get(task) ?? Symbol();
+  taskRuns.set(task, run);
+  return run;
+};
+
+export const isSameTaskRun = (
+  previous?: TrackedBackgroundTask,
+  current?: TrackedBackgroundTask,
+): boolean => previous === current || Boolean(previous && current && taskRun(previous) === taskRun(current));
+
 export const mergeTrackedBackgroundTask = (
   task: UpsertTaskPayload,
   existing?: TrackedBackgroundTask,
@@ -166,7 +180,7 @@ export const mergeTrackedBackgroundTask = (
     ? (task.failed_chapters ?? [])
     : incomingStatus === 'failed' ? (existing?.failedChapters ?? []) : [];
 
-  return {
+  const merged: TrackedBackgroundTask = {
     taskId: task.task_id,
     taskType: task.task_type ?? existing?.taskType ?? 'unknown',
     projectId: task.project_id ?? existing?.projectId,
@@ -189,6 +203,10 @@ export const mergeTrackedBackgroundTask = (
     updatedAt,
     completedAt: isActiveStatus ? undefined : completedAt,
   };
+  if (existing && isActiveStatus && isActiveBackgroundTask(existing)) {
+    taskRuns.set(merged, taskRun(existing));
+  }
+  return merged;
 };
 
 export const isActiveBackgroundTask = (task: TrackedBackgroundTask) =>

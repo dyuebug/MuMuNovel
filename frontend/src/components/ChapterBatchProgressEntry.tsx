@@ -83,9 +83,9 @@ function ChapterBatchProgressEntry({
         visible={visible}
         progress={progress}
         message={message}
-        title={'Batch generation'}
+        title="批量生成"
         onCancel={onCancel}
-        cancelButtonText={'Close'}
+        cancelButtonText="取消任务"
         blocking={false}
         modelOutput={modelOutput}
       />

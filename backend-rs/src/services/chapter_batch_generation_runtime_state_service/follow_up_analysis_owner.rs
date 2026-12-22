@@ -11,7 +11,7 @@ use crate::services::chapter_generation_runtime_service::GeneratedChapterResult;
 use super::{
     build_current_chapter_latest_quality_metrics_from_plot_analysis,
     build_current_chapter_quality_summary_from_plot_analysis, load_chapter_generation_snapshot,
-    upsert_batch_generation_runtime_snapshot, BatchGenerationPersistedRuntimeContext,
+    runtime_snapshot_owner::persist_running_snapshot, BatchGenerationPersistedRuntimeContext,
     BatchGenerationRuntimeSession,
 };
 
@@ -148,16 +148,10 @@ impl BatchGenerationAnalysisCompletionPersistencePlan {
         batch_task_id: &str,
     ) -> Option<Value> {
         if let Some(current_quality_snapshot) = self.current_quality_snapshot.as_ref() {
-            let _ = upsert_batch_generation_runtime_snapshot(
-                db,
-                batch_task_id,
-                current_quality_snapshot.clone(),
-            )
-            .await;
+            let _ =
+                persist_running_snapshot(db, batch_task_id, current_quality_snapshot.clone()).await;
         }
-        let _ =
-            upsert_batch_generation_runtime_snapshot(db, batch_task_id, self.completed_snapshot)
-                .await;
+        let _ = persist_running_snapshot(db, batch_task_id, self.completed_snapshot).await;
 
         self.current_quality_snapshot
     }
@@ -184,8 +178,7 @@ impl BatchGenerationAnalysisStartedPersistencePlan {
     }
 
     pub(crate) async fn persist(self, db: &DatabaseConnection, batch_task_id: &str) {
-        let _ = upsert_batch_generation_runtime_snapshot(db, batch_task_id, self.started_snapshot)
-            .await;
+        let _ = persist_running_snapshot(db, batch_task_id, self.started_snapshot).await;
     }
 }
 
@@ -245,8 +238,7 @@ impl BatchGenerationAnalysisRoutingPlan {
                 wait_seconds,
                 ..
             } => {
-                let _ = upsert_batch_generation_runtime_snapshot(db, batch_task_id, retry_snapshot)
-                    .await;
+                let _ = persist_running_snapshot(db, batch_task_id, retry_snapshot).await;
                 sleep(Duration::from_secs(wait_seconds)).await;
                 Ok(())
             }

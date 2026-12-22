@@ -7,8 +7,8 @@ import {
 } from './restoreRuntime';
 
 const restoreRuntime = createBatchGenerationRestoreRuntime({
-  getActiveBatchGenerateTask: (projectId) => (
-    chapterBatchTaskApi.getActiveBatchGenerateTask(projectId)
+  getActiveBatchGenerateTask: (projectId, isCurrent) => (
+    chapterBatchTaskApi.getActiveBatchGenerateTask(projectId, isCurrent)
   ),
   reportError: (error) => console.error('Failed to restore batch task.', error),
   showRestoredMessage: () => message.info('Restored the active batch generation task.'),

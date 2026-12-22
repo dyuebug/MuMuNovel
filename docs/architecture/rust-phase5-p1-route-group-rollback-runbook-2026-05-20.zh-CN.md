@@ -1,5 +1,8 @@
 # Rust Phase 5 P1 route-group rollback runbook（2026-05-20）
 
+> 这是迁移期回滚记录。旧 Python 服务及切换命令不适用于当前部署。回退前请查[部署指南](../09-部署指南.md)。
+
+
 ## 1. 目的
 
 本 runbook 承接：

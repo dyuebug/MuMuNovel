@@ -96,7 +96,7 @@ async def test_should_create_batch_generation_task_and_query_status(
         assert task is not None
         assert task.chapter_count == 2
 
-async def test_should_expose_manual_review_terminal_status_for_failed_batch_task(
+async def test_manual_review_is_telemetry_and_failed_batch_can_resume(
     chapters_client,
     chapters_session_factory,
     mock_user,
@@ -152,17 +152,16 @@ async def test_should_expose_manual_review_terminal_status_for_failed_batch_task
     status_body = status_response.json()
     assert status_body["batch_id"] == task_id
     assert status_body["status"] == "failed"
-    assert status_body["terminal_reason"] == "manual_review"
-    assert status_body["terminal_label"] == "manual review"
-    assert status_body["review_required"] is True
-    assert status_body["can_resume"] is False
+    assert status_body["terminal_reason"] == "error"
+    assert status_body["terminal_label"] == "执行失败"
+    assert status_body["review_required"] is False
+    assert status_body["can_resume"] is True
     assert status_body["failed_chapters"][0]["quality_gate_decision"] == "manual_review"
 
     resume_response = await chapters_client.post(
         f"/api/chapters/batch-generate/{task_id}/resume"
     )
-    assert resume_response.status_code == 400
-    assert resume_response.json()["detail"] == "Manual review blocked tasks cannot be resumed"
+    assert resume_response.status_code == 200
 
 async def test_should_expose_runtime_workflow_phase_in_batch_status(
     chapters_client,

@@ -1,5 +1,5 @@
 import type { FormInstance } from 'antd';
-import type { Chapter, Project, WritingStyle } from '../types';
+import type { Chapter, ChapterCreate, Project, WritingStyle } from '../types';
 import type {
   ManualChapterCreateFormValues,
   ManualChapterCreateOutlineOption,
@@ -112,6 +112,7 @@ export async function openManualCreateChapterWorkflow({
   manualCreateForm,
   sortedOutlines,
   currentProject,
+  createChapter,
   refreshChapters,
   setCurrentProject,
   message,
@@ -123,15 +124,15 @@ export async function openManualCreateChapterWorkflow({
   manualCreateForm: FormInstance<ManualChapterCreateFormValues>;
   sortedOutlines: ManualChapterCreateOutlineOption[];
   currentProject: Project | null;
+  createChapter: (data: ChapterCreate) => Promise<Chapter>;
   refreshChapters: () => Promise<Chapter[]> | void;
   setCurrentProject: (project: Project | null) => void;
   message: MessageLike;
-  handleDeleteChapter: (chapterId: string) => Promise<void>;
+  handleDeleteChapter: (chapterId: string) => Promise<boolean>;
   getStatusText: (status: Chapter['status']) => string;
 }): Promise<void> {
-  const [{ openManualCreateChapterDialog }, { chapterApi }, { projectApi }] = await Promise.all([
+  const [{ openManualCreateChapterDialog }, { projectApi }] = await Promise.all([
     import('../utils/chapterActionDialogs'),
-    import('../services/modules/chapters'),
     import('../services/modules/projects'),
   ]);
 
@@ -141,7 +142,7 @@ export async function openManualCreateChapterWorkflow({
     manualCreateForm,
     sortedOutlines,
     currentProject,
-    chapterApi,
+    chapterApi: { createChapter },
     projectApi,
     refreshChapters,
     setCurrentProject,

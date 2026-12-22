@@ -43,6 +43,11 @@ const getChunkGzipSize = (chunk: OutputChunk) =>
 const createManualChunkName = (id: string) => {
   const normalizedId = normalizeModuleId(id)
 
+  // React 和工具库共用的 CommonJS 助手不能随任一调用方打包。
+  if (normalizedId === '\0commonjsHelpers.js') {
+    return 'vendor-commonjs'
+  }
+
   if (normalizedId.endsWith('/src/utils/creationPresetsCore.ts')) {
     return 'creationPresetsCore'
   }
@@ -92,6 +97,7 @@ const createManualChunkName = (id: string) => {
     '/react-router-dom/',
     '/scheduler/',
     '/history/',
+    '/zustand/',
   ])) {
     return 'vendor-react'
   }
@@ -118,7 +124,6 @@ const createManualChunkName = (id: string) => {
   if (includesAny(normalizedId, [
     '/axios/',
     '/dayjs/',
-    '/zustand/',
   ])) {
     return 'vendor-utils'
   }

@@ -50,7 +50,7 @@ const projectLoadPromises = new Map<string, Promise<Project>>();
 
 type ProjectStatsItem = {
   label: string;
-  value: number;
+  value: number | null;
   unit: string;
 };
 
@@ -168,8 +168,8 @@ const ProjectStatsBar = memo(function ProjectStatsBar({
                 fontFamily: token.fontFamilyCode,
               }}
             >
-              {item.value > 10000 ? `${(item.value / 10000).toFixed(1)}w` : item.value}
-              <span style={{ fontSize: '10px', marginLeft: '2px', opacity: 0.8 }}>{item.unit}</span>
+              {item.value === null ? '未设置' : item.value > 10000 ? `${(item.value / 10000).toFixed(1)}w` : item.value}
+              <span style={{ fontSize: '10px', marginLeft: '2px', opacity: 0.8 }}>{item.value === null ? '' : item.unit}</span>
             </span>
           </div>
         ))}
@@ -431,13 +431,13 @@ export default function ProjectDetail() {
         unit: '条',
       },
       {
-        label: '角色',
-        value: currentProjectCharacterCount,
+        label: '目标角色',
+        value: currentProjectCharacterCount || null,
         unit: '个',
       },
       {
-        label: '章节',
-        value: currentProjectChapterCount,
+        label: '目标章数',
+        value: currentProjectChapterCount || null,
         unit: '章',
       },
       {

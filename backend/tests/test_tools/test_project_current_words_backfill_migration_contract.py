@@ -53,9 +53,17 @@ def _rust_backfill_sql(source: str) -> str:
     return sql_match.group(1)
 
 
-def test_project_current_words_backfill_is_the_shared_catalog_head():
+def test_shared_tasks_follow_project_current_words_backfill(monkeypatch):
     scripts = _alembic_scripts()
-    assert scripts.get_current_head() == REVISION
+    head = "20261221_shared_tasks"
+    assert scripts.get_current_head() == head
+    shared = scripts.get_revision(head)
+    assert shared.down_revision == REVISION
+    statements = []
+    monkeypatch.setattr(shared.module.op, "execute", statements.append)
+    shared.module.upgrade()
+    sql = RUST_MIGRATION_METADATA.with_name("schema_migration_shared_tasks.sql").read_text(encoding="utf-8")
+    assert statements == [step.strip() for step in sql.split(";") if step.strip()]
     revision = scripts.get_revision(REVISION)
     assert revision is not None
     assert revision.down_revision == DOWN_REVISION
@@ -63,12 +71,12 @@ def test_project_current_words_backfill_is_the_shared_catalog_head():
 
     source = _rust_source()
     assert (
-        f'pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "{REVISION}";'
+        f'pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "{head}";'
         in source
     )
     catalog_entry = re.search(
         r"MigrationRevisionCatalogEntry\s*\{\s*"
-        r"revision:\s*POSTGRES_ALEMBIC_HEAD,\s*"
+        rf'revision:\s*"{REVISION}",\s*'
         rf'down_revision:\s*Some\("{DOWN_REVISION}"\),\s*'
         rf'filename:\s*"{MIGRATION_FILENAME}",\s*\}}',
         source,

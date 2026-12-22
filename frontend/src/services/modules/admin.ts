@@ -1,7 +1,24 @@
 import type { User } from '../../types';
-import { api } from '../core/httpClient';
+import { api, silentRequestConfig } from '../core/httpClient';
+
+export interface RuntimeMetrics {
+  database_pool: { active: number; idle: number; total: number } | null;
+  http: { requests: number; errors_4xx: number; errors_5xx: number };
+  tasks: {
+    active: number | null;
+    rejected: number;
+    sse_subscriptions: number;
+    store: 'postgres' | 'local';
+    limits: { global: number; model: number };
+  };
+  model: { in_flight: number; waiting: number; rejected: number; errors: number };
+  chapter_writes: { conflicts: number; unversioned_content_attempts: number };
+}
 
 export const adminApi = {
+  getRuntimeMetrics: (signal: AbortSignal) =>
+    api.get<unknown, RuntimeMetrics>('/admin/runtime-metrics', silentRequestConfig({ signal })),
+
   getUsers: () =>
     api.get<unknown, { total: number; users: User[] }>('/admin/users'),
 

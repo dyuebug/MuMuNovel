@@ -69,15 +69,40 @@ async fn main() {
     cfg.log_startup_contract();
     let db = db::init_pool(&cfg).await;
 
-    // Initialize background task system
-    let task_registry = tasks::registry::TaskRegistry::new();
-    tasks::persistence::load_from_disk(&task_registry).await;
-    let recovered_count = tasks::recovery::recover_orphan_tasks(&task_registry).await;
-    if recovered_count > 0 {
-        tasks::persistence::save_to_disk(&task_registry).await;
+    if let Err(name) = tasks::capacity::configure() {
+        tracing::error!(name, "Invalid capacity limit, expected 1..=10000");
+        exit(1);
     }
-    tasks::persistence::start_periodic_save(task_registry.clone());
-    start_periodic_cleanup(task_registry.clone());
+    // Initialize background task system
+    let task_registry = match std::env::var("BACKGROUND_TASK_STORE").as_deref() {
+        Ok("postgres") => {
+            let Some(pool) = db.clone() else {
+                tracing::error!("Shared background tasks require PostgreSQL");
+                exit(1)
+            };
+            let Ok(store) = tasks::shared::SharedTasks::connect(pool).await else {
+                tracing::error!("Shared task schema unavailable. Check PostgreSQL and migrations");
+                exit(1)
+            };
+            tasks::registry::TaskRegistry::from_shared(store)
+        }
+        Ok("local") | Err(std::env::VarError::NotPresent) => {
+            let task_registry = tasks::registry::TaskRegistry::new();
+            let mut saved_revision = tasks::persistence::load_from_disk(&task_registry).await;
+            let recovered_count = tasks::recovery::recover_orphan_tasks(&task_registry).await;
+            if recovered_count > 0 {
+                saved_revision =
+                    tasks::persistence::save_to_disk(&task_registry, saved_revision).await;
+            }
+            tasks::persistence::start_periodic_save(task_registry.clone(), saved_revision);
+            start_periodic_cleanup(task_registry.clone());
+            task_registry
+        }
+        _ => {
+            tracing::error!("BACKGROUND_TASK_STORE must be local or postgres");
+            exit(1)
+        }
+    };
 
     let app = match api::router::build(db, &cfg, task_registry) {
         Ok(app) => app,

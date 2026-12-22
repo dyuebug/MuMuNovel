@@ -1,5 +1,8 @@
 # Backend build configurations
 
+For ownership and regression scope see the [Rust guide](CLAUDE.md) and [architecture roadmap](../docs/architecture/evolution.zh-CN.md). Keep the generation contract free of HTTP, ORM and task dependencies. Measure build time separately from behavior and maintainability.
+
+
 Run these commands from the repository root with the checked-in Cargo.lock.
 The default build keeps PostgreSQL, SQLite, MCP HTTP, and MCP stdio enabled.
 

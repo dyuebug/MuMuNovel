@@ -1,7 +1,6 @@
 const BACKEND_CI_WORKFLOW: &str = include_str!("../../.github/workflows/backend-ci.yml");
 const E2E_SMOKE_WORKFLOW: &str = include_str!("../../.github/workflows/e2e-smoke.yml");
 const RUST_MAIN_SOURCE: &str = include_str!("main.rs");
-const BACKGROUND_TASKS_SOURCE: &str = include_str!("api/background_tasks.rs");
 const BACKGROUND_TASK_RECOVERY_SOURCE: &str = include_str!("tasks/recovery.rs");
 const FRONTEND_BACKGROUND_TASK_TYPES_SOURCE: &str =
     include_str!("../../frontend/src/services/modules/backgroundTaskTypes.ts");
@@ -24,86 +23,6 @@ fn assert_fragments_in_order(document: &str, workflow: &str, fragments: &[&str])
         });
         cursor += relative_position + fragment.len();
     }
-}
-
-fn brace_delta_ignoring_quoted_strings(line: &str) -> isize {
-    let mut delta = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for character in line.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match character {
-            '"' => in_string = true,
-            '{' => delta += 1,
-            '}' => delta -= 1,
-            _ => {}
-        }
-    }
-
-    delta
-}
-
-fn extract_top_level_match_string_patterns(
-    source: &str,
-    match_marker: &str,
-    fallback_marker: &str,
-) -> Vec<String> {
-    let (_, after_match_marker) = source
-        .split_once(match_marker)
-        .unwrap_or_else(|| panic!("missing match marker {match_marker:?}"));
-    let (known_arms, _) = after_match_marker
-        .split_once(fallback_marker)
-        .unwrap_or_else(|| panic!("missing fallback marker {fallback_marker:?}"));
-
-    let mut task_types = Vec::new();
-    let mut arm_header = String::new();
-    let mut brace_depth = 0_isize;
-
-    for line in known_arms.lines() {
-        if brace_depth == 0 {
-            arm_header.push_str(line.trim());
-            arm_header.push(' ');
-
-            if let Some((pattern, _)) = arm_header.split_once("=>") {
-                let literals: Vec<_> = pattern
-                    .split('"')
-                    .enumerate()
-                    .filter_map(|(index, part)| (index % 2 == 1).then_some(part))
-                    .filter(|part| !part.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                assert!(
-                    !literals.is_empty(),
-                    "background task match arm must use explicit string literals: {pattern:?}"
-                );
-                task_types.extend(literals);
-                arm_header.clear();
-            }
-        }
-
-        brace_depth += brace_delta_ignoring_quoted_strings(line);
-        assert!(
-            brace_depth >= 0,
-            "background task match braces became unbalanced"
-        );
-    }
-
-    assert_eq!(
-        brace_depth, 0,
-        "background task match braces are unbalanced"
-    );
-    task_types
 }
 
 fn extract_single_quoted_union_literals(
@@ -526,15 +445,17 @@ fn release_readiness_preflight_is_registered_read_only_and_rust_owned() {
 #[test]
 fn background_task_startup_persists_orphan_recovery_before_periodic_workers_and_router() {
     assert_fragments_in_order(
-        RUST_MAIN_SOURCE,
+        &RUST_MAIN_SOURCE.split_whitespace().collect::<Vec<_>>().join(" "),
         "background task startup recovery durability",
         &[
+            "tasks::shared::SharedTasks::connect(pool).await",
+            "tasks::registry::TaskRegistry::from_shared(store)",
             "let task_registry = tasks::registry::TaskRegistry::new();",
-            "tasks::persistence::load_from_disk(&task_registry).await;",
+            "let mut saved_revision = tasks::persistence::load_from_disk(&task_registry).await;",
             "let recovered_count = tasks::recovery::recover_orphan_tasks(&task_registry).await;",
             "if recovered_count > 0 {",
-            "tasks::persistence::save_to_disk(&task_registry).await;",
-            "tasks::persistence::start_periodic_save(task_registry.clone());",
+            "saved_revision = tasks::persistence::save_to_disk(&task_registry, saved_revision).await;",
+            "tasks::persistence::start_periodic_save(task_registry.clone(), saved_revision);",
             "start_periodic_cleanup(task_registry.clone());",
             "api::router::build(db, &cfg, task_registry)",
         ],
@@ -574,31 +495,32 @@ fn background_task_startup_recovery_uses_atomic_update_if_owner() {
 
 #[test]
 fn generic_background_task_executor_types_have_explicit_recovery_policies() {
+    use crate::tasks::catalog::{definition_for, TaskExecutor, TASK_DEFINITIONS};
     use std::collections::HashSet;
 
-    let task_types = extract_top_level_match_string_patterns(
-        BACKGROUND_TASKS_SOURCE,
-        "match record.task_type.as_str() {",
-        "        other => {",
-    );
-    let unique_task_types: HashSet<_> = task_types.iter().collect();
-
-    assert_eq!(
-        task_types.len(),
-        unique_task_types.len(),
-        "execute_task must not route the same task type through multiple match arms"
-    );
-    assert!(
-        !task_types.is_empty(),
-        "execute_task task type set is empty"
-    );
-
-    for task_type in task_types {
+    let mut registered = HashSet::new();
+    for entry in TASK_DEFINITIONS {
         assert!(
-            crate::tasks::recovery::has_explicit_recovery_policy(&task_type),
-            "generic executable background task {task_type:?} is missing an explicit recovery policy"
+            registered.insert(entry.task_type),
+            "duplicate task type: {}",
+            entry.task_type
+        );
+        let resolved = definition_for(entry.task_type).expect("registered task");
+        assert_eq!(resolved.executor, entry.executor);
+        assert_eq!(
+            crate::tasks::recovery::recovery_policy_for(entry.task_type),
+            entry.policy
         );
     }
+    assert_eq!(
+        definition_for("careers_generate_system").unwrap().executor,
+        TaskExecutor::WizardCareerSystem
+    );
+    assert_eq!(
+        definition_for("outline_generate").unwrap().executor,
+        TaskExecutor::WizardOutline
+    );
+    assert!(definition_for("unknown").is_none());
 }
 
 #[test]
@@ -639,7 +561,8 @@ fn frontend_background_task_types_match_rust_execution_and_recovery_owners() {
         .map(String::as_str)
         .filter(|task_type| *task_type != "unknown")
         .collect();
-    let recovery_registry_types: HashSet<_> = crate::tasks::recovery::TASK_RECOVERY_POLICIES
+    use crate::tasks::catalog::{TaskExecutor, TASK_DEFINITIONS};
+    let recovery_registry_types: HashSet<_> = TASK_DEFINITIONS
         .iter()
         .map(|entry| entry.task_type)
         .collect();
@@ -648,13 +571,11 @@ fn frontend_background_task_types_match_rust_execution_and_recovery_owners() {
         "frontend known task types and Rust recovery registry must stay in lockstep"
     );
 
-    let executor_types: HashSet<_> = extract_top_level_match_string_patterns(
-        BACKGROUND_TASKS_SOURCE,
-        "match record.task_type.as_str() {",
-        "        other => {",
-    )
-    .into_iter()
-    .collect();
+    let executor_types: HashSet<_> = TASK_DEFINITIONS
+        .iter()
+        .filter(|entry| entry.executor != TaskExecutor::Independent)
+        .map(|entry| entry.task_type)
+        .collect();
     let independent_owner_types: HashSet<_> = [
         "chapter_analysis".to_string(),
         "chapter_single_generate".to_string(),

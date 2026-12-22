@@ -8,7 +8,9 @@ import ManualChapterCreateFormContent, {
   type ManualChapterCreateFormValues,
   type ManualChapterCreateOutlineOption,
 } from '../components/ManualChapterCreateFormContent';
-import type { Chapter, ChapterCreate, ExpansionPlanData, Project, WritingStyle } from '../types';
+import { parseChapterPlan } from '../features/chapters/expansionPlan';
+import { useStore } from '../store';
+import type { Chapter, ChapterCreate, Project, WritingStyle } from '../types';
 import { CREATION_PLOT_STAGE_OPTIONS } from './creationPresetsCore';
 import {
   CREATIVE_MODE_OPTIONS,
@@ -23,6 +25,7 @@ type SelectionOption = {
 type MessageApiLike = {
   error: (content: string) => void;
   success: (content: string) => void;
+  warning: (content: string) => void;
 };
 
 type ModalConfirmInstance = {
@@ -45,7 +48,10 @@ type ModalInfoApiLike = {
 type ContinueGenerateChapterPreview = Pick<Chapter, 'id' | 'chapter_number' | 'title' | 'word_count'>;
 type ContinueGenerateChapterContext = Pick<Chapter, 'chapter_number'>;
 type WritingStylePreview = Pick<WritingStyle, 'id' | 'name'>;
-type ManualCreateChapterRequest = ChapterCreate & { outline_id: string; status: Chapter['status'] };
+type ManualCreateChapterRequest = ChapterCreate & {
+  outline_id: string;
+  status: Exclude<Chapter['status'], 'pending'>;
+};
 type ChapterApiLike = {
   createChapter: (data: ManualCreateChapterRequest) => Promise<Chapter>;
 };
@@ -79,7 +85,7 @@ type ManualCreateDialogParams = {
   refreshChapters: () => Promise<Chapter[]> | void;
   setCurrentProject: (project: Project | null) => void;
   message: MessageApiLike;
-  handleDeleteChapter: (chapterId: string) => Promise<void>;
+  handleDeleteChapter: (chapterId: string) => Promise<boolean>;
   getStatusText: (status: Chapter['status']) => string;
 };
 
@@ -194,21 +200,30 @@ export const openManualCreateChapterDialog = ({
     : 1;
 
   const createChapter = async (values: ManualChapterCreateFormValues): Promise<void> => {
+    if (useStore.getState().currentProject?.id !== currentProject.id) return;
     try {
       await chapterApi.createChapter({
         project_id: currentProject.id,
         ...values,
       });
-
-      message.success('章节创建成功');
-      await refreshChapters();
-      const updatedProject = await projectApi.getProject(currentProject.id);
-      setCurrentProject(updatedProject);
-      manualCreateForm.resetFields();
     } catch (error) {
       const err = error as Error;
       message.error(`创建章节失败：${err.message || '未知错误'}`);
       throw error;
+    }
+
+    message.success('章节创建成功');
+    manualCreateForm.resetFields();
+    try {
+      await refreshChapters();
+      const updatedProject = await projectApi.getProject(currentProject.id);
+      if (useStore.getState().currentProject?.id === currentProject.id) {
+        setCurrentProject(updatedProject);
+      }
+    } catch {
+      if (useStore.getState().currentProject?.id === currentProject.id) {
+        message.warning('章节已创建，但项目数据暂时无法刷新。');
+      }
     }
   };
 
@@ -246,8 +261,9 @@ export const openManualCreateChapterDialog = ({
           okButtonProps: { danger: true },
           cancelText: '取消',
           onOk: async () => {
-            await handleDeleteChapter(conflictChapter.id);
-            await new Promise((resolve) => window.setTimeout(resolve, 300));
+            if (useStore.getState().currentProject?.id !== currentProject.id) return;
+            const deleted = await handleDeleteChapter(conflictChapter.id);
+            if (!deleted || useStore.getState().currentProject?.id !== currentProject.id) return;
             await createChapter(values);
           },
         });
@@ -271,7 +287,7 @@ export const openExpansionPlanPreviewDialog = ({
   }
 
   try {
-    const planData: ExpansionPlanData = JSON.parse(chapter.expansion_plan);
+    const planData = parseChapterPlan(chapter.expansion_plan);
 
     modal.info({
       title: (

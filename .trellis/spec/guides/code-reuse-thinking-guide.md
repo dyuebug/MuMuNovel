@@ -1,5 +1,8 @@
 # Code Reuse Thinking Guide
 
+Compare ownership, defaults, error disclosure, transaction predicates and retry behavior before sharing a helper. Start with outline parameters or identical repository error conversions. Keep independent test oracles.
+
+
 > **Purpose**: Stop and think before creating new code - does it already exist?
 
 ---

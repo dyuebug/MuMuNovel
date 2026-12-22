@@ -63,13 +63,16 @@
 - 批量任务恢复、取消、进度查询
 - 与批量分析、修复策略联动的协调逻辑
 
-当前在 Rust 端已经验证可行的细化边界：
+[批量路由](../../backend-rs/src/api/chapter_batch_generation.rs)解析请求、身份、数据库与配置，调用服务并映射 HTTP / SSE 输出。
 
-- route 只保留 HTTP / SSE boundary、参数解析、权限检查、`AIConfig` 构建
-- route 负责 `tokio::spawn` 外壳，但不再内联 task create / checkpoint / stream payload 组装
-- create / cancel / resume 进入 workflow-style service helper
-- status / active list / SSE event payload 进入 query / stream helper
-- runtime snapshot、checkpoint 推进、single / batch executor 进入 runtime service helper
+| 操作 | 服务调用 |
+| --- | --- |
+| 创建 | `start_owned_batch_generation_write_workflow` |
+| 查询与流 | `load_owned_batch_generation_status_payload`、`load_owned_batch_generation_status_stream` |
+| 取消 | `cancel_owned_batch_generation_runtime_command` |
+| 恢复 | `resume_owned_batch_generation_task_command` |
+
+创建计划、调度、检查点和状态推进归相应用例。验证时对照[端到端阅读路径](../05-代码结构.md)与[状态所有权](evolution.zh-CN.md)。
 
 ## 4. Route seam 约定
 
@@ -96,7 +99,7 @@
 2. route 不再拥有 checkpoint / snapshot 持久化逻辑
 3. route 不再拥有 active task / status response 拼装逻辑
 4. route 不再拥有 SSE polling state 与 event payload 拼装逻辑
-5. route 可以暂时保留 `tokio::spawn`、请求上下文提取与兼容响应收口
+5. route 仅提取请求上下文、调用用例并适配响应，后台执行由服务协调
 
 ## 5. 测试建议
 

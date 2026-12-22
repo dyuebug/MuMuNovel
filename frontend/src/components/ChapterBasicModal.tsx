@@ -1,15 +1,11 @@
 import { Button, Form, Input, Modal, Select, Space, Tag, Typography, theme } from 'antd';
 import type { FormInstance } from 'antd';
+import type { ChapterBasicFormValues } from '../types';
 
 const { Text } = Typography;
 
-type ChapterBasicFormValues = {
-  title?: string;
-  chapter_number?: number | string;
-  status?: 'draft' | 'writing' | 'completed';
-};
-
-type ChapterBasicModalProps = {
+export type ChapterBasicModalProps = {
+  saving: boolean;
   open: boolean;
   title: string;
   isMobile: boolean;
@@ -22,6 +18,7 @@ type ChapterBasicModalProps = {
 
 export default function ChapterBasicModal({
   open,
+  saving,
   title,
   isMobile,
   outlineMode,
@@ -158,7 +155,7 @@ export default function ChapterBasicModal({
         </Form.Item>
 
         <Form.Item label="章节序号" name="chapter_number" tooltip="用于排序与显示">
-          <Input type="number" placeholder="请输入章节序号" />
+          <Input readOnly type="number" placeholder="请输入章节序号" />
         </Form.Item>
 
         <Form.Item label="章节状态" name="status">
@@ -185,7 +182,7 @@ export default function ChapterBasicModal({
             </Space>
             <Space.Compact style={{ width: isMobile ? '100%' : 'auto' }} block={isMobile}>
               <Button onClick={onCancel}>取消</Button>
-              <Button type="primary" htmlType="submit">{submitText}</Button>
+              <Button type="primary" htmlType="submit" loading={saving}>{submitText}</Button>
             </Space.Compact>
           </div>
         </Form.Item>

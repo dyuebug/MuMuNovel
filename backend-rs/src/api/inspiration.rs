@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use axum::{extract::Extension, http::StatusCode, response::Json, routing::post, Router};
 use sea_orm::DatabaseConnection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ai::service::AIService;
@@ -506,55 +506,17 @@ impl InspirationService {
         Ok(accumulated)
     }
 
-    async fn generate_options(
-        db: &DatabaseConnection,
-        user_id: &str,
-        step: &str,
-        context: &Value,
-        enable_web_research: bool,
-        web_research_query: Option<&str>,
-    ) -> Result<Value, String> {
-        Self::generate_option_batch(
-            db,
-            user_id,
-            step,
-            context,
-            None,
-            &[],
-            enable_web_research,
-            web_research_query,
-        )
-        .await
-    }
-
-    async fn refine_options(
-        db: &DatabaseConnection,
-        user_id: &str,
-        request: &RefineOptionsRequest,
-    ) -> Result<Value, String> {
-        Self::generate_option_batch(
-            db,
-            user_id,
-            &request.step,
-            &request.context,
-            Some(&request.feedback),
-            &request.previous_options,
-            request.enable_web_research.unwrap_or(false),
-            request.web_research_query.as_deref(),
-        )
-        .await
-    }
-
     async fn generate_option_batch(
         db: &DatabaseConnection,
         user_id: &str,
-        step: &str,
-        context: &Value,
+        request: &GenerateOptionsRequest,
         feedback: Option<&str>,
         previous_options: &[String],
-        enable_web_research: bool,
-        web_research_query: Option<&str>,
     ) -> Result<Value, String> {
+        let step = request.step.as_str();
+        let context = &request.context;
+        let enable_web_research = request.enable_web_research.unwrap_or(false);
+        let web_research_query = request.web_research_query.as_deref();
         let (system_prompt, user_prompt) =
             Self::build_option_prompts(step, context, feedback, previous_options)?;
         let research_query =
@@ -570,71 +532,31 @@ impl InspirationService {
         )
         .await;
         let result = match generated {
-            Ok(result) => Ok(Self::attach_research_payload(
-                result,
-                &research_query,
-                enable_web_research,
-            )),
+            Ok(result) => {
+                Self::attach_research_payload(result, &research_query, enable_web_research)
+            }
             Err(error) if Self::is_temporary_ai_gateway_error(&error) => {
-                Ok(Self::temporary_ai_unavailable_options_response(
+                Self::temporary_ai_unavailable_options_response(
                     step,
                     &research_query,
                     enable_web_research,
                     &error,
-                ))
+                )
             }
-            Err(error) => Err(format!("AI调用失败: {}", error)),
-        }?;
+            Err(error) => return Err(format!("AI调用失败: {error}")),
+        };
         Ok(Self::attach_session_context(result, context))
     }
 
     async fn quick_generate(
         db: &DatabaseConnection,
         user_id: &str,
-        title: Option<&str>,
-        description: Option<&str>,
-        theme: Option<&str>,
-        genre: Option<&[String]>,
-        narrative_perspective: Option<&str>,
-        context: &Value,
+        request: &QuickGenerateRequest,
     ) -> Result<Value, String> {
         let template = PromptTemplateService::system_template_info("INSPIRATION_QUICK_COMPLETE")
             .ok_or("INSPIRATION_QUICK_COMPLETE 模板不存在")?;
-
-        let mut existing_parts: Vec<String> = Vec::new();
-        if let Some(title) = title {
-            if !title.is_empty() {
-                existing_parts.push(format!("- 书名：{}", title));
-            }
-        }
-        if let Some(description) = description {
-            if !description.is_empty() {
-                existing_parts.push(format!("- 简介：{}", description));
-            }
-        }
-        if let Some(theme) = theme {
-            if !theme.is_empty() {
-                existing_parts.push(format!("- 主题：{}", theme));
-            }
-        }
-        if let Some(genre) = genre {
-            if !genre.is_empty() {
-                existing_parts.push(format!("- 类型：{}", genre.join(", ")));
-            }
-        }
-        if let Some(perspective) = narrative_perspective {
-            if !perspective.is_empty() {
-                existing_parts.push(format!("- 叙事视角：{}", perspective));
-            }
-        }
-        let existing_text = if existing_parts.is_empty() {
-            "暂无信息".to_string()
-        } else {
-            existing_parts.join("\n")
-        };
-
-        let mut format_params: HashMap<String, String> = HashMap::new();
-        format_params.insert("existing".to_string(), existing_text);
+        let context = &request.context;
+        let format_params = HashMap::from([("existing".to_string(), request.existing_text())]);
         let mut system_prompt =
             PromptTemplateService::format_prompt_once(&template.content, &format_params);
 
@@ -661,74 +583,26 @@ impl InspirationService {
         let result: Value =
             serde_json::from_str(&cleaned).map_err(|error| format!("JSON解析失败: {}", error))?;
 
-        let result_genre = Self::normalize_genre_list(result.get("genre"));
-        let result_perspective = result
-            .get("narrative_perspective")
-            .and_then(|value| value.as_str())
-            .unwrap_or("第三人称");
-
-        let final_genre: Vec<String> = match genre {
-            Some(genre) if !genre.is_empty() => genre.to_vec(),
-            _ => result_genre,
-        };
-
         Ok(Self::attach_session_context(
-            json!({
-                "title": title.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("title").and_then(|value| value.as_str()).unwrap_or("")),
-                "description": description.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("description").and_then(|value| value.as_str()).unwrap_or("")),
-                "theme": theme.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| result.get("theme").and_then(|value| value.as_str()).unwrap_or("")),
-                "genre": final_genre,
-                "narrative_perspective": narrative_perspective
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or(result_perspective),
-            }),
+            request.merge_result(&result),
             context,
         ))
     }
 
-    fn normalize_genre_list(value: Option<&Value>) -> Vec<String> {
-        let Some(value) = value else {
-            return vec![];
+    fn normalize_genre_list(value: Option<&Value>) -> Vec<&str> {
+        let items = match value {
+            Some(Value::Array(items)) => items.as_slice(),
+            Some(item @ Value::String(_)) => std::slice::from_ref(item),
+            _ => return Vec::new(),
         };
-
-        let mut items: Vec<String> = Vec::new();
-        if let Some(array) = value.as_array() {
-            for item in array {
-                if let Some(text) = item.as_str() {
-                    for part in text.split(|character: char| {
-                        character == '，'
-                            || character == ','
-                            || character == '、'
-                            || character == '/'
-                            || character == '|'
-                            || character == '｜'
-                    }) {
-                        let trimmed = part.trim();
-                        if !trimmed.is_empty() {
-                            items.push(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        } else if let Some(text) = value.as_str() {
-            for part in text.split(|character: char| {
-                character == '，'
-                    || character == ','
-                    || character == '、'
-                    || character == '/'
-                    || character == '|'
-                    || character == '｜'
-            }) {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    items.push(trimmed.to_string());
-                }
-            }
-        }
-
         let mut seen = std::collections::HashSet::new();
-        items.retain(|item| seen.insert(item.clone()));
         items
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(|text| text.split(['，', ',', '、', '/', '|', '｜']))
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && seen.insert(*part))
+            .collect()
     }
 
     fn is_temporary_ai_gateway_error(error: &str) -> bool {
@@ -791,7 +665,7 @@ fn inspiration_error_status(detail: &str) -> StatusCode {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum GenreInput {
     Single(String),
@@ -799,15 +673,15 @@ enum GenreInput {
 }
 
 impl GenreInput {
-    fn as_vec(&self) -> Vec<String> {
+    fn as_slice(&self) -> &[String] {
         match self {
-            Self::Single(value) => vec![value.clone()],
-            Self::Multiple(values) => values.clone(),
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Multiple(values) => values,
         }
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct GenerateOptionsRequest {
     step: String,
     context: Value,
@@ -815,18 +689,16 @@ struct GenerateOptionsRequest {
     web_research_query: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct RefineOptionsRequest {
-    step: String,
-    context: Value,
+    #[serde(flatten)]
+    options: GenerateOptionsRequest,
     feedback: String,
     #[serde(default)]
     previous_options: Vec<String>,
-    enable_web_research: Option<bool>,
-    web_research_query: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct QuickGenerateRequest {
     title: Option<String>,
     description: Option<String>,
@@ -837,6 +709,72 @@ struct QuickGenerateRequest {
     context: Value,
 }
 
+impl QuickGenerateRequest {
+    fn genres(&self) -> Vec<&str> {
+        self.genre
+            .as_ref()
+            .map(GenreInput::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    fn existing_text(&self) -> String {
+        let genres = self.genres().join(", ");
+        let fields = [
+            ("书名", self.title.as_deref()),
+            ("简介", self.description.as_deref()),
+            ("主题", self.theme.as_deref()),
+            ("类型", Some(genres.as_str())),
+            ("叙事视角", self.narrative_perspective.as_deref()),
+        ];
+        let parts: Vec<_> = fields
+            .into_iter()
+            .filter_map(|(label, value)| {
+                let text = value.filter(|text| !text.trim().is_empty())?;
+                Some(format!("- {label}：{text}"))
+            })
+            .collect();
+        if parts.is_empty() {
+            "暂无信息".to_owned()
+        } else {
+            parts.join("\n")
+        }
+    }
+
+    fn merge_result(&self, generated: &Value) -> Value {
+        fn field<'a>(
+            input: Option<&'a str>,
+            generated: Option<&'a Value>,
+            default: &'a str,
+        ) -> &'a str {
+            input
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| generated.and_then(Value::as_str))
+                .unwrap_or(default)
+        }
+
+        let mut genres = self.genres();
+        if genres.is_empty() {
+            genres = InspirationService::normalize_genre_list(generated.get("genre"));
+        }
+        let perspective = field(
+            self.narrative_perspective.as_deref(),
+            generated.get("narrative_perspective"),
+            "第三人称",
+        );
+        json!({
+            "title": field(self.title.as_deref(), generated.get("title"), ""),
+            "description": field(self.description.as_deref(), generated.get("description"), ""),
+            "theme": field(self.theme.as_deref(), generated.get("theme"), ""),
+            "genre": genres,
+            "narrative_perspective": perspective,
+        })
+    }
+}
+
 pub(crate) async fn execute_generate_options_task(
     db: &DatabaseConnection,
     user_id: &str,
@@ -845,15 +783,7 @@ pub(crate) async fn execute_generate_options_task(
     let body = serde_json::from_value::<GenerateOptionsRequest>(payload)
         .map_err(|error| format!("无效的灵感选项任务参数: {}", error))?;
 
-    InspirationService::generate_options(
-        db,
-        user_id,
-        &body.step,
-        &body.context,
-        body.enable_web_research.unwrap_or(false),
-        body.web_research_query.as_deref(),
-    )
-    .await
+    InspirationService::generate_option_batch(db, user_id, &body, None, &[]).await
 }
 
 pub(crate) async fn execute_refine_options_task(
@@ -864,7 +794,14 @@ pub(crate) async fn execute_refine_options_task(
     let body = serde_json::from_value::<RefineOptionsRequest>(payload)
         .map_err(|error| format!("无效的灵感优化任务参数: {}", error))?;
 
-    InspirationService::refine_options(db, user_id, &body).await
+    InspirationService::generate_option_batch(
+        db,
+        user_id,
+        &body.options,
+        Some(&body.feedback),
+        &body.previous_options,
+    )
+    .await
 }
 
 pub(crate) async fn execute_quick_generate_task(
@@ -874,20 +811,21 @@ pub(crate) async fn execute_quick_generate_task(
 ) -> Result<Value, String> {
     let body = serde_json::from_value::<QuickGenerateRequest>(payload)
         .map_err(|error| format!("无效的灵感补全任务参数: {}", error))?;
-    let normalized_genre = body.genre.as_ref().map(GenreInput::as_vec);
-    let genre_ref: Option<&[String]> = normalized_genre.as_deref();
 
-    InspirationService::quick_generate(
-        db,
-        user_id,
-        body.title.as_deref(),
-        body.description.as_deref(),
-        body.theme.as_deref(),
-        genre_ref,
-        body.narrative_perspective.as_deref(),
-        &body.context,
-    )
-    .await
+    InspirationService::quick_generate(db, user_id, &body).await
+}
+
+fn inspiration_response(
+    result: Result<Value, String>,
+    action: &str,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    result.map(Json).map_err(|error| {
+        let detail = format!("{action}失败: {error}");
+        (
+            inspiration_error_status(&detail),
+            Json(json!({ "detail": detail })),
+        )
+    })
 }
 
 async fn generate_options(
@@ -895,17 +833,9 @@ async fn generate_options(
     Extension(claims): Extension<Claims>,
     Json(body): Json<GenerateOptionsRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = serde_json::to_value(body).unwrap_or_else(|_| json!({}));
-    match execute_generate_options_task(&db, &claims.sub, payload).await {
-        Ok(data) => Ok(Json(data)),
-        Err(e) => {
-            let detail = format!("生成选项失败: {}", e);
-            Err((
-                inspiration_error_status(&detail),
-                Json(json!({ "detail": detail })),
-            ))
-        }
-    }
+    let result =
+        InspirationService::generate_option_batch(&db, &claims.sub, &body, None, &[]).await;
+    inspiration_response(result, "生成选项")
 }
 
 async fn refine_options(
@@ -913,17 +843,15 @@ async fn refine_options(
     Extension(claims): Extension<Claims>,
     Json(body): Json<RefineOptionsRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = serde_json::to_value(body).unwrap_or_else(|_| json!({}));
-    match execute_refine_options_task(&db, &claims.sub, payload).await {
-        Ok(data) => Ok(Json(data)),
-        Err(e) => {
-            let detail = format!("生成选项失败: {}", e);
-            Err((
-                inspiration_error_status(&detail),
-                Json(json!({ "detail": detail })),
-            ))
-        }
-    }
+    let result = InspirationService::generate_option_batch(
+        &db,
+        &claims.sub,
+        &body.options,
+        Some(&body.feedback),
+        &body.previous_options,
+    )
+    .await;
+    inspiration_response(result, "生成选项")
 }
 
 async fn quick_generate(
@@ -931,17 +859,8 @@ async fn quick_generate(
     Extension(claims): Extension<Claims>,
     Json(body): Json<QuickGenerateRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = serde_json::to_value(body).unwrap_or_else(|_| json!({}));
-    match execute_quick_generate_task(&db, &claims.sub, payload).await {
-        Ok(data) => Ok(Json(data)),
-        Err(e) => {
-            let detail = format!("智能补全失败: {}", e);
-            Err((
-                inspiration_error_status(&detail),
-                Json(json!({ "detail": detail })),
-            ))
-        }
-    }
+    let result = InspirationService::quick_generate(&db, &claims.sub, &body).await;
+    inspiration_response(result, "智能补全")
 }
 
 pub fn routes() -> Router {
@@ -963,6 +882,72 @@ mod tests {
     };
 
     #[test]
+    fn quick_generation_preserves_user_fields_and_only_fills_gaps() {
+        let request: super::QuickGenerateRequest = serde_json::from_value(json!({
+            "title": "{theme}", "theme": "重逢", "description": "  ",
+            "genre": ["都市", " ", "日常"], "narrative_perspective": "第一人称"
+        }))
+        .unwrap();
+        assert_eq!(
+            request.existing_text(),
+            "- 书名：{theme}\n- 主题：重逢\n- 类型：都市, 日常\n- 叙事视角：第一人称"
+        );
+        let result = request.merge_result(&json!({
+            "title": "改名", "description": "雨中相遇", "theme": "追逐",
+            "genre": "奇幻", "narrative_perspective": "第三人称"
+        }));
+        assert_eq!(
+            result,
+            json!({
+                "title": "{theme}", "description": "雨中相遇", "theme": "重逢",
+                "genre": ["都市", "日常"], "narrative_perspective": "第一人称"
+            })
+        );
+    }
+
+    #[test]
+    fn quick_generation_handles_blank_and_legacy_genres() {
+        for genre in [json!(" "), json!([]), json!(null)] {
+            let request: super::QuickGenerateRequest =
+                serde_json::from_value(json!({"genre": genre})).unwrap();
+            assert_eq!(request.existing_text(), "暂无信息");
+            let result = request.merge_result(&json!({
+                "genre": [" 都市，日常/都市", null, 1, "｜成长、日常|悬疑, "]
+            }));
+            assert_eq!(result["genre"], json!(["都市", "日常", "成长", "悬疑"]));
+            assert_eq!(result["narrative_perspective"], "第三人称");
+            assert_eq!(
+                request.merge_result(&json!({"genre":"日常/成长"}))["genre"],
+                json!(["日常", "成长"])
+            );
+        }
+        let request: super::QuickGenerateRequest =
+            serde_json::from_value(json!({"genre":"科幻"})).unwrap();
+        assert_eq!(request.merge_result(&json!({}))["genre"], json!(["科幻"]));
+    }
+
+    #[test]
+    fn refinement_requires_feedback_and_keeps_flat_request_fields() {
+        let mut payload =
+            json!({"step":"title", "context":{"theme":"重逢"}, "previous_options":["旧书名"]});
+        assert!(serde_json::from_value::<RefineOptionsRequest>(payload.clone()).is_err());
+        payload["feedback"] = json!("简短");
+        let request: RefineOptionsRequest = serde_json::from_value(payload).unwrap();
+        assert_eq!(request.options.step, "title");
+        assert_eq!(request.options.context["theme"], "重逢");
+        assert_eq!(request.feedback, "简短");
+        assert_eq!(request.previous_options, ["旧书名"]);
+    }
+
+    #[test]
+    fn inspiration_response_keeps_status_and_detail() {
+        let (status, body) =
+            super::inspiration_response(Err("缺少密钥".into()), "智能补全").unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0["detail"], "智能补全失败: 缺少密钥");
+    }
+
+    #[test]
     fn should_deserialize_refine_options_request_with_default_previous_options() {
         let request: RefineOptionsRequest = serde_json::from_value(json!({
             "step": "title",
@@ -974,8 +959,11 @@ mod tests {
         .expect("refine options request should deserialize");
 
         assert!(request.previous_options.is_empty());
-        assert_eq!(request.enable_web_research, Some(true));
-        assert_eq!(request.web_research_query.as_deref(), Some("克制风格书名"));
+        assert_eq!(request.options.enable_web_research, Some(true));
+        assert_eq!(
+            request.options.web_research_query.as_deref(),
+            Some("克制风格书名")
+        );
     }
 
     #[test]

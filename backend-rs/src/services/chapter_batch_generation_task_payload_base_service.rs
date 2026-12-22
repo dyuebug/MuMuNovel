@@ -1491,21 +1491,22 @@ mod tests {
         assert_eq!(pending_payload["can_resume"], false);
 
         completed.status = "failed".to_string();
-        completed.failed_chapters = json!([{
-            "quality_gate_decision": "manual_review",
-            "quality_gate_label": "待补充"
-        }]);
-        let mut manual_review_payload = serde_json::Map::new();
-        insert_batch_generation_terminal_status_payload(
-            &mut manual_review_payload,
-            &completed,
-            Some(&completed.failed_chapters),
-            None,
-        );
-        assert_eq!(manual_review_payload["terminal_reason"], "error");
-        assert_eq!(manual_review_payload["terminal_label"], "执行失败");
-        assert_eq!(manual_review_payload["review_required"], false);
-        assert_eq!(manual_review_payload["can_resume"], true);
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../backend/tests/test_tools/batch_terminal_cases.json"
+        ))
+        .unwrap();
+        assert_eq!(cases.as_array().unwrap().len(), 2);
+        for case in cases.as_array().unwrap() {
+            completed.failed_chapters = json!([case["failure"]]);
+            let mut payload = serde_json::Map::new();
+            insert_batch_generation_terminal_status_payload(
+                &mut payload,
+                &completed,
+                Some(&completed.failed_chapters),
+                None,
+            );
+            assert_eq!(Value::Object(payload), case["expected"]);
+        }
     }
 
     #[test]

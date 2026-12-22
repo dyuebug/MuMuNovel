@@ -23,7 +23,7 @@ const recoverableTaskSyncCoordinator = createRecoverableTaskSyncCoordinator(asyn
     chapterBatchTaskApi.listActiveTasks(100)
       .then((response) => ({
         activeTaskIds: (response.items ?? []).map((item) => item.batch_id),
-        authoritative: isChapterActiveTasksEndpointSupported(),
+        authoritative: !response.stale && isChapterActiveTasksEndpointSupported(),
       }))
       .catch(() => ({ activeTaskIds: [], authoritative: false })),
   ]);

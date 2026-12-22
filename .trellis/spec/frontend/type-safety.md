@@ -26,8 +26,7 @@ and typed API surfaces over ad hoc object usage.
 
 ## Service Contracts
 
-- Prefer typed exports from `src/services/modularApi.ts` and
-  `src/services/modules/*`.
+- Import types from the owning service module or shared domain types. Keep compatibility facades out of runtime imports.
 - Add explicit response/request types when a service surface is reused across
   pages or stores.
 - Keep compatibility exports in `api.ts` thin; do not let it become a new home
@@ -61,8 +60,8 @@ and typed API surfaces over ad hoc object usage.
 
 - Shared domain types:
   `frontend/src/types/index.ts`
-- Typed service aggregator:
-  `frontend/src/services/modularApi.ts`
+- Typed service module:
+  `frontend/src/services/modules/chapterBatchTasks.ts`
 - Local normalization helper:
   `frontend/src/components/GenerationExecutionSettings.tsx`
 

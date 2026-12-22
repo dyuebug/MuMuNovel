@@ -6,11 +6,11 @@ MuMuNovel 的前端基于 React、TypeScript 与 Vite，负责项目管理、章
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-默认开发命令会启动 Vite，本地页面通常通过后端代理后的 `/api` 路径访问业务接口。
+本地 Vite 代理 `/api`，连接默认 Compose 网关时按[环境搭建](../docs/02-环境搭建.md)指定目标。
 
 ## 常用命令
 
@@ -29,6 +29,8 @@ npm run e2e:auth
 ```text
 frontend/
 ├── src/
+│   ├── app/                  # 路由与延迟挂载
+│   ├── features/             # 功能状态、请求协调和专用 UI
 │   ├── pages/                # 页面
 │   ├── components/           # 组件与业务面板
 │   ├── services/             # HTTP 客户端、模块化 API、兼容门面
@@ -43,36 +45,14 @@ frontend/
 
 ## 服务层导入规范
 
-当前前端服务层已经收口为三层结构：
-
-- `src/services/core/httpClient.ts`：唯一真实 HTTP 客户端实现
-- `src/services/modules/*.ts`：按业务域拆分的 API 实现
-- `src/services/modularApi.ts`：推荐的聚合导入入口
-
-兼容说明：
-
-- `src/services/api.ts` 只保留历史导入路径与默认 `api` 转发
-- 新运行时代码默认从 `src/services/modularApi.ts` 或对应 `src/services/modules/*` 导入
-- ESLint 已限制新增代码继续从 `src/services/api.ts` 导入
-- 详细约定见 `../docs/architecture/frontend-service-layer-conventions.zh-CN.md`
-
-推荐写法：
+运行时代码从具体的 `services/modules/*` 导入业务 API，底层传输复用 `services/core/httpClient.ts`。已有 `api.ts` 和 `modularApi.ts` 保留兼容导出。功能模块协调请求与状态，store 接收领域数据，服务层不反向依赖 store 或 features。
 
 ```ts
-import { projectApi, outlineApi } from '../services/modularApi'
-```
-
-按域直引也可以：
-
-```ts
+import { projectApi } from '../services/modules/projects'
 import { chapterApi } from '../services/modules/chapters'
 ```
 
-不推荐新增：
-
-```ts
-import { projectApi } from '../services/api'
-```
+在 `frontend/` 运行 `npm run validate:services`。查看[导入规则](../docs/architecture/frontend-service-layer-conventions.zh-CN.md)和[前端开发](../docs/07-前端开发.md)。
 
 ## 构建与产物
 

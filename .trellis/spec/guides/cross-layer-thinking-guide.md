@@ -1,5 +1,8 @@
 # Cross-Layer Thinking Guide
 
+Trace a [batch generation request](../../../docs/05-代码结构.md) through feature, API, workflow, persisted record and status stream. Identify which state survives restart. Verify authorization, cancellation and delayed responses after a project switch.
+
+
 > **Purpose**: Think through data flow across layers before implementing.
 
 ---

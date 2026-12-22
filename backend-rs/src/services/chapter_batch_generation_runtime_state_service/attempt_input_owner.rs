@@ -151,10 +151,14 @@ impl BatchGenerationAttemptInputPlan {
 
     pub(crate) async fn execute(
         db: &DatabaseConnection,
-        task_id: &str,
+        attempt: &super::chapter_commit::ChapterAttempt<'_>,
         session: &BatchGenerationRuntimeSession,
         chapter_model: &chapter::Model,
     ) -> Result<GeneratedChapterResult, String> {
+        let task_id = attempt.task_id;
+        if let Some(result) = super::chapter_commit::restore(db, task_id, chapter_model).await? {
+            return Ok(result);
+        }
         let attempt_input = Self::prepare(db, task_id, session, chapter_model).await?;
         let Self {
             provider_payload,
@@ -176,6 +180,7 @@ impl BatchGenerationAttemptInputPlan {
                 role_policy_context: session.role_policy_context.clone(),
             },
             generation_contract_snapshot.as_ref(),
+            attempt,
         )
         .await
     }

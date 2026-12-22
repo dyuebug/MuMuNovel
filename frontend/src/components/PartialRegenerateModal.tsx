@@ -22,7 +22,6 @@ import {
   ReloadOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
-import { chapterApi } from '../services/modules/chapters';
 import { trackedChapterPartialRegenerationApi } from '../features/chapters/workflows/trackedRegenerationClient';
 
 const { TextArea } = Input;
@@ -136,7 +135,6 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
   const generatedTextValueRef = useRef('');
   const mountedRef = useRef(true);
   const generateRequestIdRef = useRef(0);
-  const applyRequestIdRef = useRef(0);
 
   useLocalRenderDiagnostics('PartialRegenerateModal', () => ({
     visible,
@@ -180,7 +178,6 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
   useEffect(() => () => {
     mountedRef.current = false;
     generateRequestIdRef.current += 1;
-    applyRequestIdRef.current += 1;
     abortControllerRef.current?.abort();
   }, []);
 
@@ -298,34 +295,12 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
     onClose();
   };
 
-  const handleAccept = async () => {
+  const handleAccept = () => {
     if (!generatedText.trim()) {
       message.warning('没有可应用的内容');
       return;
     }
-
-    applyRequestIdRef.current += 1;
-    const requestId = applyRequestIdRef.current;
-    try {
-      await chapterApi.applyPartialRegenerate(chapterId, {
-        new_text: generatedText,
-        start_position: startPosition,
-        end_position: endPosition,
-      });
-      if (!mountedRef.current || applyRequestIdRef.current !== requestId) {
-        return;
-      }
-
-      message.success('已应用重写内容');
-      onApply(generatedText, startPosition, endPosition);
-      onClose();
-    } catch (error) {
-      if (!mountedRef.current || applyRequestIdRef.current !== requestId) {
-        return;
-      }
-      console.error('应用局部重写失败:', error);
-      message.error('应用失败，请重试');
-    }
+    onApply(generatedText, startPosition, endPosition);
   };
 
   const handleRegenerate = () => {
@@ -352,7 +327,7 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
     : hasGenerated && generatedText.trim()
       ? {
           title: '复核这一版局部重写结果',
-          note: '当前已经得到新的片段文本，适合先比较长度变化、语气和信息密度，再决定是否接受并应用到正文。',
+          note: '当前已经得到新的片段文本，适合先比较长度变化、语气和信息密度，再决定是否应用到草稿。保存更改后才会写入正文。',
         }
       : enableWebResearch
         ? {
@@ -415,7 +390,7 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
                 onClick={() => void handleAccept()}
                 style={{ background: token.colorSuccess, borderColor: token.colorSuccess }}
               >
-                接受并应用
+                应用到草稿
               </Button>
             </>
           )}
@@ -484,7 +459,7 @@ export const PartialRegenerateModal: React.FC<PartialRegenerateModalProps> = ({
               局部重写工作台
             </Text>
             <Text type="secondary" style={{ display: 'block', lineHeight: 1.7, marginBottom: 12 }}>
-              这里不改变原有的局部重写请求、进度回流和应用逻辑，只把输入顺序与结果判断重点提前说明，帮助你更稳定地处理这一小段正文。
+              应用后可在编辑器中继续修改。保存时会检查章节版本，以免覆盖他人的改动。
             </Text>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               {partialRewriteGuideSteps.map((item, index) => (

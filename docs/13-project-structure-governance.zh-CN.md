@@ -14,7 +14,8 @@ logs, scripts, and formal documentation in the MuMuNovel repository.
 
 ```text
 MuMuNovel/
-- backend/               # backend services, APIs, scripts, tests
+- backend-rs/            # Rust runtime, migration executor and generation contract
+- backend/               # Python support, initialization SQL and built static files
 - frontend/              # frontend application
 - docs/                  # formal documentation
 - images/                # documentation images and assets
@@ -22,7 +23,7 @@ MuMuNovel/
 - tmp/                   # temporary artifacts, caches, test outputs
 - data/                  # local/runtime data
 - profiling-artifacts/   # profiling outputs
-- Dockerfile
+- backend-rs/Dockerfile
 - docker-compose.yml
 - redeploy.ps1
 - redeploy.bat
@@ -41,8 +42,9 @@ The repository root should not keep scattered temporary files such as:
 
 ### 1. `backend/tools/`
 
-All maintenance, regression, smoke, and cleanup scripts should live in
-`backend/tools/`.
+Keep Python maintenance and diagnostic tools in `backend/tools/`. Rust build measurements and test fixtures live in `backend-rs/tools/`.
+
+Protect `backend-rs/data/runtime/` during cleanup. It holds recoverable task snapshots. The database volume and these files require separate backups. See the [deployment guide](09-部署指南.md) and [architecture roadmap](architecture/evolution.zh-CN.md).
 
 Examples:
 

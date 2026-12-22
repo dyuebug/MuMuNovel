@@ -9,6 +9,20 @@ export interface ChapterProjectPageDataRefreshDependencies<TChapter> {
   refreshAnalysis: (chapters: TChapter[]) => Promise<unknown>;
 }
 
+// 新项目立即刷新，旧请求结束时只能清理自己的记录。
+export function createChapterPageRefresh() {
+  let pending: { projectId: string; promise: Promise<void> } | undefined;
+
+  return (projectId: string, refresh: () => Promise<void>): Promise<void> => {
+    if (pending?.projectId === projectId) return pending.promise;
+    const promise = refresh().finally(() => {
+      if (pending?.promise === promise) pending = undefined;
+    });
+    pending = { projectId, promise };
+    return promise;
+  };
+}
+
 export async function refreshChapterProjectPageData<TChapter>(
   projectId: string,
   dependencies: ChapterProjectPageDataRefreshDependencies<TChapter>,

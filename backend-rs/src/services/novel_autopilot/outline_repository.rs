@@ -1,4 +1,6 @@
-use std::{collections::HashSet, fmt};
+use super::repository::reload_claimed;
+use super::repository::{database_error, invalid_config};
+use std::collections::HashSet;
 
 use chrono::Utc;
 use sea_orm::{
@@ -351,14 +353,7 @@ impl NovelAutopilotRepository {
 
         txn.commit().await.map_err(database_error)?;
 
-        Ok(ClaimedNovelAutopilotStep {
-            run: NovelAutopilotRepository::find_owned(db, &run.id, user_id).await?,
-            step: novel_autopilot_step_run::Entity::find_by_id(step_id)
-                .one(db)
-                .await
-                .map_err(database_error)?
-                .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
-        })
+        reload_claimed(db, step_id, &run.id, user_id).await
     }
 }
 
@@ -499,15 +494,4 @@ fn validate_outline_commit(
     }
 
     Ok(())
-}
-
-const fn invalid_config(field: &'static str) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::InvalidConfig {
-        field,
-        code: "invalid",
-    }
-}
-
-fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::Database(error.to_string())
 }

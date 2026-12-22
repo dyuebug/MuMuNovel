@@ -37,7 +37,7 @@ const installChapterPageMocks = async (
     resolveDelayedChapterRequestStarted = resolve;
   });
 
-  await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+  await page.route((url) => url.pathname === `/api/chapters/project/${projectId}`, async (route) => {
     chapterRequests += 1;
     if (options.delaySecondChapterRequest && chapterRequests === 2) {
       resolveDelayedChapterRequestStarted?.();

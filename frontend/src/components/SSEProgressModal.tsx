@@ -424,7 +424,7 @@ export const SSEProgressModal: React.FC<SSEProgressModalProps> = ({
             任务中心
           </Button>
           {onCancel ? (
-            <Button danger size="small" icon={<StopOutlined />} onClick={onCancel}>
+            <Button danger size="small" icon={<StopOutlined />} onClick={onCancel} aria-label={cancelButtonText}>
               取消
             </Button>
           ) : null}
@@ -547,6 +547,7 @@ export const SSEProgressModal: React.FC<SSEProgressModalProps> = ({
                       size="small"
                       icon={<StopOutlined />}
                       onClick={onCancel}
+                      aria-label={cancelButtonText}
                     />
                   ) : null}
                   <Button

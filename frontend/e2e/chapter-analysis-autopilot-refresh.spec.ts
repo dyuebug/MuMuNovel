@@ -46,7 +46,7 @@ const installChapterAnalysisMocks = async (
   let navigationRequests = 0;
   let trendRequests = 0;
 
-  await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+  await page.route((url) => url.pathname === `/api/chapters/project/${projectId}`, async (route) => {
     chapterRequests += 1;
     await fulfillJson(route, {
       total: 1,

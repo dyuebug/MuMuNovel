@@ -1,5 +1,5 @@
 import { Suspense, lazy, memo } from 'react';
-import type { ExpansionPlanData } from '../types';
+import type { ChapterPlanUpdate } from '../types';
 import type { ChapterPlanEditorModalState } from '../pages/chapterPlanEditorModalHelpers';
 import WorkflowEntryFallback from './WorkflowEntryFallback';
 
@@ -7,7 +7,7 @@ const LazyExpansionPlanEditor = lazy(() => import('./ExpansionPlanEditor'));
 
 type ChapterPlanEditorEntryProps = {
   planEditorModalState: ChapterPlanEditorModalState | null;
-  onSave: (planData: ExpansionPlanData) => Promise<void>;
+  onSave: (planData: ChapterPlanUpdate) => Promise<void>;
   onCancel: () => void;
 };
 

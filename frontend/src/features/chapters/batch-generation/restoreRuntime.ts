@@ -26,7 +26,7 @@ export interface BatchGenerationRestoreOptions {
 }
 
 export interface BatchGenerationRestorePort {
-  getActiveBatchGenerateTask: (projectId: string) => Promise<BatchGenerationActiveTaskLookup>;
+  getActiveBatchGenerateTask: (projectId: string, isCurrent: () => boolean) => Promise<BatchGenerationActiveTaskLookup>;
   reportError: (error: unknown) => void;
   showRestoredMessage: () => void;
 }
@@ -38,55 +38,35 @@ export interface BatchGenerationRestoreRuntime {
 export const createBatchGenerationRestoreRuntime = (
   port: BatchGenerationRestorePort,
 ): BatchGenerationRestoreRuntime => {
-  const restoreRequests = new Map<string, Promise<BatchGenerationActiveTaskLookup>>();
-  const restoreGenerations = new Map<string, number>();
+  // 仅合并仍属于同一活动页面的请求。切走再回来时必须重新查询。
+  const pending = new Map<string, {
+    request: Promise<BatchGenerationActiveTaskLookup>;
+    owner: BatchGenerationRestoreOptions;
+  }>();
 
-  const isLatestRestore = (projectId: string, generation: number) => (
-    restoreGenerations.get(projectId) === generation
-  );
-
-  const releaseGeneration = (projectId: string, generation: number) => {
-    if (isLatestRestore(projectId, generation)) {
-      restoreGenerations.delete(projectId);
-    }
-  };
-
-  const restoreActiveTask = async (
-    options: BatchGenerationRestoreOptions,
-  ): Promise<void> => {
+  const restoreActiveTask = async (options: BatchGenerationRestoreOptions): Promise<void> => {
     const { projectId } = options;
-    const restoreGeneration = (restoreGenerations.get(projectId) ?? 0) + 1;
-    restoreGenerations.set(projectId, restoreGeneration);
-
-    let restoreRequest = restoreRequests.get(projectId);
-    if (!restoreRequest) {
-      restoreRequest = port.getActiveBatchGenerateTask(projectId);
-      restoreRequests.set(projectId, restoreRequest);
+    let entry = pending.get(projectId);
+    if (!entry?.owner.isRestoreSessionActive()) {
+      const request = port.getActiveBatchGenerateTask(projectId, () => (
+        pending.get(projectId) === entry && entry?.owner.isRestoreSessionActive() === true
+      ));
+      entry = { request, owner: options };
+      pending.set(projectId, entry);
+    } else {
+      entry.owner = options;
     }
 
+    const ownsRequest = () => pending.get(projectId) === entry && entry.owner === options;
     let data: BatchGenerationActiveTaskLookup;
     try {
-      data = await restoreRequest;
+      data = await entry.request;
+      if (!ownsRequest() || !options.isRestoreSessionActive() || !data.has_active_task || !data.task) return;
     } catch (error) {
-      if (isLatestRestore(projectId, restoreGeneration)) {
-        releaseGeneration(projectId, restoreGeneration);
-        if (options.isRestoreSessionActive()) {
-          port.reportError(error);
-        }
-      }
+      if (ownsRequest() && options.isRestoreSessionActive()) port.reportError(error);
       return;
     } finally {
-      if (restoreRequests.get(projectId) === restoreRequest) {
-        restoreRequests.delete(projectId);
-      }
-    }
-
-    const latest = isLatestRestore(projectId, restoreGeneration);
-    if (latest) {
-      releaseGeneration(projectId, restoreGeneration);
-    }
-    if (!latest || !options.isRestoreSessionActive() || !data.has_active_task || !data.task) {
-      return;
+      if (ownsRequest()) pending.delete(projectId);
     }
 
     const task = data.task;

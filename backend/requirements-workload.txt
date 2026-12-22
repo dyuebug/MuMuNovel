@@ -1,0 +1,5 @@
+# Isolated release workload only. Python 3.12 baseline environment.
+httpx==0.28.1
+numpy==2.5.4
+psutil==6.1.1
+psycopg2-binary==2.9.9

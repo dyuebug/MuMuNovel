@@ -1,11 +1,13 @@
 import { areAnalysisTaskSnapshotsEqual } from '../../store/chapterAnalysisUi';
 import type { AnalysisTask } from '../../types';
+import { hasChapterContent } from './chapterContent';
 
 export type ChapterAnalysisTaskMap = Record<string, AnalysisTask>;
 
 interface ChapterAnalysisSnapshotItem {
   id: string;
   content?: string | null;
+  has_content?: boolean;
 }
 
 const hasPersistedAnalysisTask = (task?: AnalysisTask): task is AnalysisTask => (
@@ -18,7 +20,7 @@ export const pruneAnalysisTasksForChapterSnapshot = (
 ): ChapterAnalysisTaskMap => {
   const eligibleChapterIds = new Set(
     chapters
-      .filter((chapter) => Boolean(chapter.content?.trim()))
+      .filter(hasChapterContent)
       .map((chapter) => chapter.id),
   );
   const taskEntries = Object.entries(tasks);

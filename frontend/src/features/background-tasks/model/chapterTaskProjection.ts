@@ -1,3 +1,4 @@
+import { resolveBatchProgressPercent } from '../../chapters/batch-generation/progressProjection';
 import {
   getBatchManualReviewInfo,
   type ActiveStoryRepairPayload,
@@ -85,19 +86,12 @@ export const buildChapterTaskStoreUpdate = (
   now = new Date().toISOString(),
 ): BackgroundTaskUpdate => {
   const normalizedStatus = normalizeChapterTaskStatus(data.status);
-  const checkpointProgressRaw = data.checkpoint && typeof data.checkpoint.progress === 'number'
-    ? data.checkpoint.progress
-    : null;
-  const checkpointProgress = checkpointProgressRaw !== null
-    ? Math.max(0, Math.min(100, Math.round(checkpointProgressRaw)))
-    : null;
-  const derivedProgress = data.total > 0 ? Math.round((data.completed / data.total) * 100) : 0;
   return {
     task_id: data.taskId,
     task_type: data.taskType,
     project_id: data.projectId,
     status: normalizedStatus,
-    progress: checkpointProgress ?? derivedProgress,
+    progress: resolveBatchProgressPercent(data),
     message: buildChapterGenerateTaskMessage(
       data.taskType,
       normalizedStatus,

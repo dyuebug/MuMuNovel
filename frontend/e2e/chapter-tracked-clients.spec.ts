@@ -1,5 +1,8 @@
 import { expect, test } from '@playwright/test';
 
+import { captureTaskReadGuard, StaleChapterTaskReadError } from '../src/features/background-tasks/trackedResponseGuard';
+import { mergeTrackedBackgroundTask, type TrackedBackgroundTask } from '../src/store/backgroundTaskModel';
+
 import {
   createTrackedChapterBatchTaskApi,
   type ChapterBatchTaskTrackingOperations,
@@ -162,6 +165,105 @@ test.describe('tracked chapter batch task client', () => {
     ]);
     expect(activeLists).toHaveLength(1);
     expect(activeLists[0].items[0].batch_id).toBe('batch-listed');
+  });
+
+  test('ignores stale restore and list responses when cancellation wins', async () => {
+    const written: string[] = [];
+    let cancelled = false;
+    const task = { ...buildBatchStatus(), project_id: 'project-1', task_type: 'chapters_batch_generate' as const };
+    const client = createTrackedChapterBatchTaskApi({
+      createBatchGenerateTask: unexpected,
+      getBatchGenerateStatus: unexpected,
+      getActiveBatchGenerateTask: async () => ({ has_active_task: true, task }),
+      listActiveTasks: async () => ({ items: [task], total: 1 }),
+      cancelBatchGenerateTask: unexpected,
+      resumeBatchGenerateTask: unexpected,
+    }, {
+      captureReadGuard: () => () => !cancelled,
+      syncActiveList: (list) => { written.push(...list.items.map((item) => item.batch_id)); return list; },
+      syncChapterTask: (input) => { written.push(input.taskId); return { task_id: input.taskId }; },
+      syncTaskUpdate: passthroughUpdate,
+    });
+    const restore = client.getActiveBatchGenerateTask('project-1');
+    const list = client.listActiveTasks();
+    cancelled = true;
+    expect((await restore).has_active_task).toBe(false);
+    expect(await list).toMatchObject({ items: [], stale: true });
+    expect(written).toEqual([]);
+  });
+
+  test('keeps live progress updates but rejects a prior run even with the same id and timestamp', async () => {
+    let tasks: Record<string, TrackedBackgroundTask> = {};
+    const put = (status: TrackedBackgroundTask['status'], progress = 0) => {
+      const next = mergeTrackedBackgroundTask({
+        task_id: 'batch-1', task_type: 'chapters_batch_generate', status, progress, message: '',
+      }, tasks['batch-1'], 123);
+      tasks = { 'batch-1': next };
+    };
+    const capture = () => captureTaskReadGuard(() => tasks);
+    const writes: string[] = [];
+    const client = createTrackedChapterBatchTaskApi({
+      createBatchGenerateTask: unexpected,
+      getBatchGenerateStatus: async () => buildBatchStatus({ status: 'completed' }),
+      getActiveBatchGenerateTask: unexpected,
+      listActiveTasks: unexpected,
+      cancelBatchGenerateTask: unexpected,
+      resumeBatchGenerateTask: unexpected,
+    }, {
+      captureReadGuard: capture,
+      syncActiveList: (list) => list,
+      syncChapterTask: (input) => {
+        writes.push(input.status);
+        return { task_id: input.taskId, task_type: input.taskType, status: 'completed', progress: 100, message: '' };
+      },
+      syncTaskUpdate: passthroughUpdate,
+    });
+    put('running', 20);
+    const old = client.getBatchGenerateStatus('batch-1');
+    put('cancelled', 100);
+    put('pending');
+    await expect(old).rejects.toBeInstanceOf(StaleChapterTaskReadError);
+    expect(writes).toEqual([]);
+
+    const latest = client.getBatchGenerateStatus('batch-1');
+    put('running', 25);
+    put('running', 70);
+    await expect(latest).resolves.toMatchObject({ status: 'completed' });
+    expect(writes).toEqual(['completed']);
+  });
+
+  test('a removed task cannot be recreated by a delayed list, restore or status request', async () => {
+    const task = { ...buildBatchStatus(), project_id: 'project-1', task_type: 'chapters_batch_generate' as const };
+    const running = () => mergeTrackedBackgroundTask({
+      task_id: task.batch_id, task_type: task.task_type, status: 'running', progress: 20, message: '',
+    }, undefined, 123);
+    let tasks: Record<string, TrackedBackgroundTask> = { [task.batch_id]: running() };
+    const client = createTrackedChapterBatchTaskApi({
+      createBatchGenerateTask: unexpected,
+      getBatchGenerateStatus: async () => task,
+      getActiveBatchGenerateTask: async () => ({ has_active_task: true, task }),
+      listActiveTasks: async () => ({ items: [task], total: 1 }),
+      cancelBatchGenerateTask: unexpected,
+      resumeBatchGenerateTask: unexpected,
+    }, {
+      captureReadGuard: () => captureTaskReadGuard(() => tasks),
+      syncActiveList: (list) => list,
+      syncChapterTask: () => { throw new Error('stale write'); },
+      syncTaskUpdate: passthroughUpdate,
+    });
+    const restore = client.getActiveBatchGenerateTask('project-1');
+    const list = client.listActiveTasks();
+    const status = client.getBatchGenerateStatus(task.batch_id);
+    tasks = {};
+    expect(await restore).toEqual({ has_active_task: false, task: null });
+    expect(await list).toMatchObject({ items: [], stale: true });
+    await expect(status).rejects.toBeInstanceOf(StaleChapterTaskReadError);
+    expect(captureTaskReadGuard(() => tasks)('new-task')).toBe(true);
+
+    tasks = { [task.batch_id]: running() };
+    const old = client.getBatchGenerateStatus(task.batch_id);
+    tasks = { [task.batch_id]: running() };
+    await expect(old).rejects.toBeInstanceOf(StaleChapterTaskReadError);
   });
 
   test('does not project an absent active batch task', async () => {

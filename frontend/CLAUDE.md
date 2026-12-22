@@ -29,14 +29,16 @@
 
 ### 入口文件
 - `src/main.tsx`：挂载 React 根节点，并通过 `ThemeProvider` 注入主题上下文
-- `src/App.tsx`：定义整棵路由树、懒加载页面、全局 `BackgroundTaskCenter`
+- `src/App.tsx`：组合顶层路由与延迟功能
+- `src/app/router/AppRouter.tsx` 定义页面、权限和懒加载
+- `src/app/providers/AppDeferredFeatures.tsx` 延迟挂载全局任务中心
 - `src/routes/projectPageLoaders.ts`：项目页核心子页面按需加载
 
 ### 启动命令
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -95,6 +97,8 @@ frontend/
 - `/chapters/:chapterId/reader`
 
 ### 项目内嵌套路由
+
+- `autopilot` → `NovelAutopilot.tsx`
 挂在 `/project/:projectId`：
 - `world-setting`
 - `careers`
@@ -110,7 +114,7 @@ frontend/
 - `prompt-workshop`
 - `sponsor`
 
-说明：`src/pages/` 中还有 `BookImport.tsx`、`BookshelfPage.tsx` 等页面文件，但当前 `src/App.tsx` 未暴露对应路由。
+说明：`src/pages/` 中还有 `BookImport.tsx`、`BookshelfPage.tsx` 等页面文件，但当前 `src/app/router/AppRouter.tsx` 未暴露对应路由。
 
 ---
 
@@ -169,10 +173,10 @@ frontend/
 ## 开发约定
 
 - 页面放 `src/pages/`，共享 UI 放 `src/components/`
-- 新路由必须同步修改 `src/App.tsx`
+- 在 `src/app/router/AppRouter.tsx` 注册路由
 - 与项目页强相关的大型页面优先走懒加载，保持首屏体积可控
 - API 调用优先复用已有 `services` 封装，不要在页面中散落裸 `fetch`
-- 新运行时代码默认从 `src/services/modularApi.ts` 或对应 `src/services/modules/*` 导入；`src/services/api.ts` 仅用于兼容历史路径
+- 新运行时代码默认从 `src/services/modules/*` 导入；`src/services/api.ts` 仅用于兼容历史路径
 - 涉及长任务体验的改动要同时检查进度展示、恢复入口与错误态
 - 构建输出目录指向后端静态目录，修改 Vite 配置时要考虑后端托管行为
 
@@ -182,7 +186,7 @@ frontend/
 
 - `src/pages/` 中存在未接入路由的页面文件，阅读代码时要区分“已上线入口”与“潜在/遗留页面”
 - 项目详情页采用嵌套路由，父级布局变更可能影响所有子页面
-- 懒加载入口分散在 `App.tsx` 与 `projectPageLoaders.ts`，改名时必须同步
+- 懒加载入口分散在 `AppRouter.tsx` 与 `projectPageLoaders.ts`，改名时必须同步
 - 前端缺少组件级测试，较大 UI 重构时应依赖 E2E 与手动回归双重验证
 
 ---
@@ -192,11 +196,13 @@ frontend/
 1. `src/main.tsx`
 2. `src/App.tsx`
 3. `src/routes/projectPageLoaders.ts`
-4. `src/services/modularApi.ts`（`src/services/api.ts` 为兼容门面）
+4. `src/services/modules/` 与 `src/services/core/httpClient.ts`
 5. 当前任务相关页面与对应组件
 6. `playwright.config.ts` 与目标 E2E 用例
 
 ---
 
-**最后更新**: 2026-04-20
+**最后更新** 2026-12-20
 **模块版本**: 1.3.9
+
+构建验证时将 `VITE_OUT_DIR` 设为隔离输出目录并启用 `BUNDLE_REPORT=1`，检查静态导入是否成环。CommonJS 辅助函数单独分块，Zustand 与 React 同组。

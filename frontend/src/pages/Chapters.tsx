@@ -1,5 +1,5 @@
 import { normalizeWritingStyleOptions, areWritingStylesEqual } from '../features/chapters/writingStyleOptions';
-import { Suspense, lazy, useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
 
 import { Button, Modal, Form, message, Space, Tag, Card, Typography, Row, Col, Divider, theme } from 'antd';
@@ -12,7 +12,7 @@ import { useChapterGenerationUiStore } from '../store/chapterGenerationUi';
 import { useChapterCommands } from '../features/chapters/commands';
 import { useChapterQueries } from '../features/chapters/queries';
 import { useChapterGenerationWorkflow } from '../features/chapters/workflows/generationWorkflow';
-import type { Chapter, ChapterUpdate, WritingStyle, ExpansionPlanData, ChapterQualityMetrics, CreativeMode, PlotStage, QualityPreset, StoryFocus } from '../types';
+import type { Chapter, WritingStyle, ChapterQualityMetrics, CreativeMode, PlotStage, QualityPreset, StoryFocus } from '../types';
 import type { ChapterBatchGenerateModalProps } from '../components/ChapterBatchGenerateModal';
 import type { ChapterEditorModalContentData } from '../components/ChapterEditorModalContent';
 import type { ChapterEditorAiSectionSectionProps } from '../components/ChapterEditorAiSection';
@@ -27,7 +27,7 @@ import ChapterPlanEditorEntry from '../components/ChapterPlanEditorEntry';
 import ChapterReaderEntry from '../components/ChapterReaderEntry';
 import FloatingIndexPanelEntry from '../components/FloatingIndexPanelEntry';
 import SingleChapterGenerationOverlayEntry from '../components/SingleChapterGenerationOverlayEntry';
-import WorkflowEntryFallback from '../components/WorkflowEntryFallback';
+import ChapterEditorModalEntry from '../components/ChapterEditorModalEntry';
 
 import {
   type CreationPresetId,
@@ -65,7 +65,7 @@ import {
 import {
   startSingleChapterGenerationWorkflow,
 } from './chapterSingleGenerationHelpers';
-import { refreshChapterProjectPageData } from '../features/chapters/workflows/generationDataRefresh';
+import { useChapterPageRefresh } from '../features/chapters/hooks/useChapterPageRefresh';
 import { useChapterCompletedTaskRefreshes } from '../features/chapters/hooks/useChapterCompletedTaskRefreshes';
 import { useChapterAnalysisTaskCoordinator } from '../features/chapters/hooks/useChapterAnalysisTaskCoordinator';
 import { useChapterBatchGenerationSession } from '../features/chapters/hooks/useChapterBatchGenerationSession';
@@ -92,7 +92,6 @@ import {
 import {
   deleteChapterWithRefreshWorkflow,
   initializeChapterProjectWorkflow,
-  reloadChapterProjectWorkflow,
 } from './chapterProjectCoordinationHelpers';
 import { queueDeferredBatchAnalysis } from './chapterDeferredBatchAnalysisHelpers';
 import {
@@ -108,7 +107,7 @@ import {
   loadChapterAvailableModels,
   type ModelOption,
 } from './chapterModelLoadHelpers';
-import { syncStoryCreationAutoDrafts } from '../features/chapters/story-creation/autoSync';
+import { useStoryCreationAutoDrafts } from '../features/chapters/story-creation/autoSync';
 import {
   persistBatchStoryCreationDraftWorkflow,
   persistSingleStoryCreationDraftWorkflow,
@@ -131,30 +130,13 @@ import {
   saveBatchStoryCreationSnapshotWorkflow,
   saveSingleStoryCreationSnapshotWorkflow,
 } from '../features/chapters/story-creation/snapshotWorkflows';
-import { openChapterEditorWorkflow } from './chapterEditorOpenHelpers';
-import { openChapterModalWorkflow } from './chapterModalOpenHelpers';
-import { submitChapterModalWorkflow } from './chapterModalSubmitHelpers';
-import {
-  closeChapterEditor,
-  submitChapterEditorWorkflow,
-} from './chapterEditorLifecycleHelpers';
-import {
-  closeChapterReader,
-  loadReaderChapter,
-  openChapterReader,
-} from './chapterReaderLifecycleHelpers';
-import { buildChapterReaderModalState } from './chapterReaderModalHelpers';
-import {
-  closeChapterPlanEditor,
-  openChapterPlanEditor,
-  saveChapterPlan,
-} from './chapterPlanEditorLifecycleHelpers';
-import { buildChapterPlanEditorData } from './chapterPlanEditorDataHelpers';
+import { useChapterEditor } from './chapterEditorLifecycleHelpers';
+import { useChapterSettings } from './chapterModalSubmitHelpers';
+import { useChapterDetails } from './chapterReaderLifecycleHelpers';
+import { hasChapterContent } from '../features/chapters/chapterContent';
+import { useChapterPlanEditor } from './chapterPlanEditorLifecycleHelpers';
 import { useFloatingIndexPanelBindings } from '../hooks/useFloatingIndexPanelBindings';
 import { selectChapterListItem } from './chapterSelectionHelpers';
-import { buildChapterPlanEditorModalState } from './chapterPlanEditorModalHelpers';
-
-
 
 type SingleStoryPresetState = {
   singleStoryAcceptanceCard?: StoryAcceptanceCard;
@@ -169,8 +151,6 @@ type SingleStoryPresetState = {
 };
 
 const EMPTY_SINGLE_STORY_PRESET_STATE: SingleStoryPresetState = {};
-
-const LazyChapterEditorModalContent = lazy(() => import('../components/ChapterEditorModalContent'));
 
 const loadStoryCreationPersistence = () => import('../utils/storyCreationPersistence');
 
@@ -218,34 +198,20 @@ export default function Chapters() {
 
   const outlines = useStore((state) => state.outlines);
 
-  const setCurrentChapter = useStore((state) => state.setCurrentChapter);
-
   const setCurrentProject = useStore((state) => state.setCurrentProject);
 
   const [modal, contextHolder] = Modal.useModal();
 
-  const [isModalOpen, setIsModalOpen] = useState(false);
-
-  const [isEditorOpen, setIsEditorOpen] = useState(false);
-
   const [isContinuing, setIsContinuing] = useState(false);
-
-  const [editingId, setEditingId] = useState<string | null>(null);
 
   const editingChapterIdRef = useRef<string | null>(null);
 
   const isEditorOpenRef = useRef(false);
+  const singleStoryPresetRequestIdRef = useRef(0);
+  const batchStoryPresetRequestIdRef = useRef(0);
   const isPageActiveRef = useRef(true);
 
   const [runningSingleChapterTasks, setRunningSingleChapterTasks] = useState<Record<string, string>>({});
-  const projectDataRefreshFlightRef = useRef<{
-    projectId: string;
-    promise: Promise<void>;
-  } | null>(null);
-
-  const [form] = Form.useForm();
-
-  const [editorForm] = Form.useForm<ChapterUpdate>();
 
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 768);
 
@@ -285,7 +251,6 @@ export default function Chapters() {
   const batchStoryBeatPlannerAutoRef = useRef<StoryBeatPlannerDraft>(EMPTY_STORY_BEAT_PLANNER_DRAFT);
   const singleStorySceneOutlineAutoRef = useRef<StorySceneOutlineDraft>(EMPTY_STORY_SCENE_OUTLINE_DRAFT);
   const batchStorySceneOutlineAutoRef = useRef<StorySceneOutlineDraft>(EMPTY_STORY_SCENE_OUTLINE_DRAFT);
-  const chaptersByIdRef = useRef<Record<string, Chapter>>({});
 
   const [singleStoryPresetState, setSingleStoryPresetState] = useState<SingleStoryPresetState>(EMPTY_SINGLE_STORY_PRESET_STATE);
   const {
@@ -338,24 +303,12 @@ export default function Chapters() {
   }, [resolveCreationPresetById]);
   const [analysisChapterId, setAnalysisChapterId] = useState<string | null>(null);
 
-
   const currentProjectIdRef = useRef<string | null>(null);
 
-
-
-  const [readerVisible, setReaderVisible] = useState(false);
-
-  const [readingChapter, setReadingChapter] = useState<Chapter | null>(null);
-
-
-
-
-  const [planEditorVisible, setPlanEditorVisible] = useState(false);
-
-  const [editingPlanChapter, setEditingPlanChapter] = useState<Chapter | null>(null);
-
-
-
+  const {
+    loadDetails, cancelDetails, chapterReaderModalState,
+    handleOpenReader, handleReaderChapterChange, handleCloseReader,
+  } = useChapterDetails(currentProjectId);
 
   const [chapterQualityMetrics, setChapterQualityMetrics] = useState<ChapterQualityMetrics | null>(null);
   const [chapterQualityRefreshToken, setChapterQualityRefreshToken] = useState(0);
@@ -397,24 +350,6 @@ export default function Chapters() {
     [maxKnownChapterNumber, outlines.length],
   );
 
-  const currentEditingChapter = useMemo(
-    () => chapters.find((chapter) => chapter.id === editingId),
-    [chapters, editingId],
-  );
-
-
-  const singleStoryCreationDraftStorageKey = useMemo(
-    () => (currentProjectId && currentEditingChapter?.id
-      ? buildSingleStoryCreationDraftStorageKey(currentProjectId, currentEditingChapter.id)
-      : null),
-    [currentProjectId, currentEditingChapter?.id],
-  );
-
-  const batchStoryCreationDraftStorageKey = useMemo(
-    () => (currentProjectId ? buildBatchStoryCreationDraftStorageKey(currentProjectId) : null),
-    [currentProjectId],
-  );
-
   const resetSingleStoryCreationCockpit = useCallback((chapterNumber?: number | null) => {
     singleStoryCreationAutoBriefRef.current = '';
     singleStoryBeatPlannerAutoRef.current = { ...EMPTY_STORY_BEAT_PLANNER_DRAFT };
@@ -448,6 +383,46 @@ export default function Chapters() {
     projectDefaultStoryCreationBrief,
     projectDefaultStoryFocus,
   ]);
+
+  const { createChapter, updateChapter, deleteChapter } = useChapterCommands();
+  const loadAvailableModels = useCallback(async () => (
+    loadChapterAvailableModels({
+      setAvailableModels,
+      setSelectedModel,
+    })
+  ), []);
+
+  const {
+    editingId, editorForm, handleOpenEditor, handleCloseEditor, handleEditorSubmit, saving: editorSaving,
+  } = useChapterEditor({
+    projectId: currentProjectId,
+    isPageActiveRef,
+    currentProjectIdRef,
+    loadDetails,
+    cancelDetails,
+    resetCockpit: resetSingleStoryCreationCockpit,
+    loadAvailableModels,
+    setChapterQualityMetrics,
+    updateChapter,
+  });
+  const isEditorOpen = editingId !== null;
+
+  const currentEditingChapter = useMemo(
+    () => chapters.find((chapter) => chapter.id === editingId),
+    [chapters, editingId],
+  );
+
+  const singleStoryCreationDraftStorageKey = useMemo(
+    () => (currentProjectId && currentEditingChapter?.id
+      ? buildSingleStoryCreationDraftStorageKey(currentProjectId, currentEditingChapter.id)
+      : null),
+    [currentProjectId, currentEditingChapter?.id],
+  );
+
+  const batchStoryCreationDraftStorageKey = useMemo(
+    () => (currentProjectId ? buildBatchStoryCreationDraftStorageKey(currentProjectId) : null),
+    [currentProjectId],
+  );
 
   const resetBatchStoryCreationCockpit = useCallback(() => {
     batchStoryCreationAutoBriefRef.current = '';
@@ -493,7 +468,6 @@ export default function Chapters() {
     });
     setBatchSelectedPlotStage(inferredStage);
   }, [batchSelectedCreativeMode, batchSelectedStoryFocus, batchStartChapterNumber, chapterQualityMetrics, inferPlotStage, knownStructureChapterCount, resolveCreationPresetByModes]);
-
 
   const loadSingleStoryPresetState = useCallback(async () => {
     const [{ buildSingleStoryPresetState }, activeSingleCreationPreset] = await Promise.all([
@@ -549,234 +523,234 @@ export default function Chapters() {
     };
   }, [isEditorOpen, loadSingleStoryPresetState]);
 
-useEffect(() => {
-  batchStoryPresetRequestIdRef.current += 1;
-  const requestId = batchStoryPresetRequestIdRef.current;
-
-  void Promise.all([
-    import('../utils/creationPresetsBatch'),
-    resolveCreationPresetByModes(batchSelectedCreativeMode, batchSelectedStoryFocus),
-  ]).then(([{
-    buildBatchSuggestedStorySceneOutline,
-    buildBatchSystemStoryBeatPlanner,
-    buildBatchSystemStoryCreationBriefFromSummary,
-  }, activeBatchCreationPreset]) => {
-    if (!isPageActiveRef.current || batchStoryPresetRequestIdRef.current !== requestId) {
-      return;
-    }
-
-    const nextBatchSystemStoryCreationBrief = buildBatchSystemStoryCreationBriefFromSummary(
-      batchQualityMetricsSummary,
-      batchSelectedCreativeMode,
-      batchSelectedStoryFocus,
-      {
-        plotStage: batchSelectedPlotStage,
-        chapterNumber: batchStartChapterNumber,
-        totalChapters: knownStructureChapterCount,
-        activePresetId: activeBatchCreationPreset?.id,
-      },
-    );
-    const nextBatchSystemStoryBeatPlanner = buildBatchSystemStoryBeatPlanner(
-      batchSelectedCreativeMode,
-      batchSelectedStoryFocus,
-      { plotStage: batchSelectedPlotStage },
-    );
-    const nextBatchSuggestedStorySceneOutline = buildBatchSuggestedStorySceneOutline(
-      batchStoryBeatPlannerDraft,
-      batchSelectedCreativeMode,
-      batchSelectedStoryFocus,
-      { plotStage: batchSelectedPlotStage },
-    );
-
-    setBatchSystemStoryCreationBrief((previousBrief) => (
-      previousBrief === nextBatchSystemStoryCreationBrief ? previousBrief : nextBatchSystemStoryCreationBrief
-    ));
-    setBatchSystemStoryBeatPlanner((previousPlanner) => (
-      areStoryBeatPlannerDraftsEqual(previousPlanner, nextBatchSystemStoryBeatPlanner)
-        ? previousPlanner
-        : nextBatchSystemStoryBeatPlanner
-    ));
-    setBatchSuggestedStorySceneOutline((previousOutline) => (
-      areStorySceneOutlineDraftsEqual(previousOutline, nextBatchSuggestedStorySceneOutline)
-        ? previousOutline
-        : nextBatchSuggestedStorySceneOutline
-    ));
-  }).catch((error) => {
-    if (isPageActiveRef.current && batchStoryPresetRequestIdRef.current === requestId) {
-      console.error('Failed to load batch-story preset state.', error);
-    }
-  });
-
-  return () => {
+  useEffect(() => {
     batchStoryPresetRequestIdRef.current += 1;
-  };
-}, [
-  batchQualityMetricsSummary,
-  batchSelectedCreativeMode,
-  batchSelectedPlotStage,
-  batchSelectedStoryFocus,
-  batchStartChapterNumber,
-  batchStoryBeatPlannerDraft,
-  knownStructureChapterCount,
-  resolveCreationPresetByModes,
-]);
+    const requestId = batchStoryPresetRequestIdRef.current;
 
-const singleSystemStoryBeatPlanner = useMemo<StoryBeatPlannerDraft>(() => ({
-  openingHook: singleStoryObjectiveCard?.hook || singleStoryExecutionChecklist?.opening || '',
-  chapterGoal: singleStoryObjectiveCard?.objective || singleStoryResultCard?.progress || '',
-  conflictPressure: singleStoryObjectiveCard?.obstacle || singleStoryExecutionChecklist?.pressure || '',
-  turningPoint: singleStoryObjectiveCard?.turn || singleStoryExecutionChecklist?.pivot || '',
-  endingHook: singleStoryExecutionChecklist?.closing || singleStoryResultCard?.fallout || '',
-}), [singleStoryExecutionChecklist, singleStoryObjectiveCard, singleStoryResultCard]);
+    void Promise.all([
+      import('../utils/creationPresetsBatch'),
+      resolveCreationPresetByModes(batchSelectedCreativeMode, batchSelectedStoryFocus),
+    ]).then(([{
+      buildBatchSuggestedStorySceneOutline,
+      buildBatchSystemStoryBeatPlanner,
+      buildBatchSystemStoryCreationBriefFromSummary,
+    }, activeBatchCreationPreset]) => {
+      if (!isPageActiveRef.current || batchStoryPresetRequestIdRef.current !== requestId) {
+        return;
+      }
 
-const singleSuggestedStorySceneOutline = useMemo<StorySceneOutlineDraft>(() => buildStorySceneOutlineSuggestion({
-  beatPlanner: singleStoryBeatPlannerDraft,
-  objective: singleStoryObjectiveCard,
-  result: singleStoryResultCard,
-  acceptance: singleStoryAcceptanceCard,
-}), [singleStoryAcceptanceCard, singleStoryBeatPlannerDraft, singleStoryObjectiveCard, singleStoryResultCard]);
+      const nextBatchSystemStoryCreationBrief = buildBatchSystemStoryCreationBriefFromSummary(
+        batchQualityMetricsSummary,
+        batchSelectedCreativeMode,
+        batchSelectedStoryFocus,
+        {
+          plotStage: batchSelectedPlotStage,
+          chapterNumber: batchStartChapterNumber,
+          totalChapters: knownStructureChapterCount,
+          activePresetId: activeBatchCreationPreset?.id,
+        },
+      );
+      const nextBatchSystemStoryBeatPlanner = buildBatchSystemStoryBeatPlanner(
+        batchSelectedCreativeMode,
+        batchSelectedStoryFocus,
+        { plotStage: batchSelectedPlotStage },
+      );
+      const nextBatchSuggestedStorySceneOutline = buildBatchSuggestedStorySceneOutline(
+        batchStoryBeatPlannerDraft,
+        batchSelectedCreativeMode,
+        batchSelectedStoryFocus,
+        { plotStage: batchSelectedPlotStage },
+      );
 
-const singleSystemStoryCreationBrief = singleStoryCreationControlCard?.promptBrief ?? '';
+      setBatchSystemStoryCreationBrief((previousBrief) => (
+        previousBrief === nextBatchSystemStoryCreationBrief ? previousBrief : nextBatchSystemStoryCreationBrief
+      ));
+      setBatchSystemStoryBeatPlanner((previousPlanner) => (
+        areStoryBeatPlannerDraftsEqual(previousPlanner, nextBatchSystemStoryBeatPlanner)
+          ? previousPlanner
+          : nextBatchSystemStoryBeatPlanner
+      ));
+      setBatchSuggestedStorySceneOutline((previousOutline) => (
+        areStorySceneOutlineDraftsEqual(previousOutline, nextBatchSuggestedStorySceneOutline)
+          ? previousOutline
+          : nextBatchSuggestedStorySceneOutline
+      ));
+    }).catch((error) => {
+      if (isPageActiveRef.current && batchStoryPresetRequestIdRef.current === requestId) {
+        console.error('Failed to load batch-story preset state.', error);
+      }
+    });
 
-const singleStoryCreationDerivedState = useMemo(
-  () => (
-    isEditorOpen
-      ? buildStoryCreationDerivedState({
-        scope: 'single',
-        creativeMode: selectedCreativeMode,
-        storyFocus: selectedStoryFocus,
-        plotStage: selectedPlotStage,
-        narrativePerspective: temporaryNarrativePerspective,
-        storyCreationBriefDraft: singleStoryCreationBriefDraft,
-        systemStoryCreationBrief: singleSystemStoryCreationBrief,
-        projectDefaultStoryCreationBrief,
-        beatPlannerDraft: singleStoryBeatPlannerDraft,
-        systemBeatPlannerDraft: singleSystemStoryBeatPlanner,
-        sceneOutlineDraft: singleStorySceneOutlineDraft,
-        suggestedSceneOutlineDraft: singleSuggestedStorySceneOutline,
-        storageKey: singleStoryCreationDraftStorageKey,
-        hasChapterContext: Boolean(currentEditingChapter),
-        resolveStoryCreationPromptState,
-      })
-      : buildStoryCreationDerivedState({
-        scope: 'single',
-        creativeMode: undefined,
-        storyFocus: undefined,
-        plotStage: undefined,
-        narrativePerspective: undefined,
-        storyCreationBriefDraft: '',
-        systemStoryCreationBrief: '',
-        projectDefaultStoryCreationBrief: '',
-        beatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
-        systemBeatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
-        sceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
-        suggestedSceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
-        storageKey: null,
-        hasChapterContext: false,
-        resolveStoryCreationPromptState,
-      })
-  ),
-  [
-    currentEditingChapter,
-    isEditorOpen,
-    projectDefaultStoryCreationBrief,
-    selectedCreativeMode,
-    selectedPlotStage,
-    selectedStoryFocus,
-    singleStoryBeatPlannerDraft,
-    singleStoryCreationBriefDraft,
-    singleStoryCreationDraftStorageKey,
-    singleStorySceneOutlineDraft,
-    singleSuggestedStorySceneOutline,
-    singleSystemStoryBeatPlanner,
-    singleSystemStoryCreationBrief,
-    temporaryNarrativePerspective,
-  ],
-);
-
-const {
-  defaultBrief: singleDefaultStoryCreationBrief,
-  resolvedBrief: resolvedSingleStoryCreationBrief,
-  promptLayerLabels: singleStoryCreationPromptLayerLabels,
-  promptCharCount: singleStoryCreationPromptCharCount,
-  isPromptVerbose: isSingleStoryCreationPromptVerbose,
-  isBriefCustomized: isSingleStoryCreationBriefCustomized,
-  isBeatPlannerCustomized: isSingleStoryBeatPlannerCustomized,
-  isSceneOutlineCustomized: isSingleStorySceneOutlineCustomized,
-  isControlCustomized: isSingleStoryCreationControlCustomized,
-  currentDraft: singleStoryCreationCurrentDraft,
-  canSaveSnapshot: canSaveSingleStoryCreationSnapshot,
-} = singleStoryCreationDerivedState;
-
-const batchStoryCreationDerivedState = useMemo(
-  () => (
-    batchGenerateVisible || batchGenerating
-      ? buildStoryCreationDerivedState({
-        scope: 'batch',
-        creativeMode: batchSelectedCreativeMode,
-        storyFocus: batchSelectedStoryFocus,
-        plotStage: batchSelectedPlotStage,
-        storyCreationBriefDraft: batchStoryCreationBriefDraft,
-        systemStoryCreationBrief: batchSystemStoryCreationBrief,
-        projectDefaultStoryCreationBrief,
-        beatPlannerDraft: batchStoryBeatPlannerDraft,
-        systemBeatPlannerDraft: batchSystemStoryBeatPlanner,
-        sceneOutlineDraft: batchStorySceneOutlineDraft,
-        suggestedSceneOutlineDraft: batchSuggestedStorySceneOutline,
-        storageKey: batchStoryCreationDraftStorageKey,
-        resolveStoryCreationPromptState,
-      })
-      : buildStoryCreationDerivedState({
-        scope: 'batch',
-        creativeMode: undefined,
-        storyFocus: undefined,
-        plotStage: undefined,
-        storyCreationBriefDraft: '',
-        systemStoryCreationBrief: '',
-        projectDefaultStoryCreationBrief: '',
-        beatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
-        systemBeatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
-        sceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
-        suggestedSceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
-        storageKey: null,
-        resolveStoryCreationPromptState,
-      })
-  ),
-  [
-    batchGenerateVisible,
-    batchGenerating,
+    return () => {
+      batchStoryPresetRequestIdRef.current += 1;
+    };
+  }, [
+    batchQualityMetricsSummary,
     batchSelectedCreativeMode,
     batchSelectedPlotStage,
     batchSelectedStoryFocus,
+    batchStartChapterNumber,
     batchStoryBeatPlannerDraft,
-    batchStoryCreationBriefDraft,
-    batchStoryCreationDraftStorageKey,
-    batchStorySceneOutlineDraft,
-    batchSuggestedStorySceneOutline,
-    batchSystemStoryBeatPlanner,
-    batchSystemStoryCreationBrief,
-    projectDefaultStoryCreationBrief,
-  ],
-);
+    knownStructureChapterCount,
+    resolveCreationPresetByModes,
+  ]);
 
-const {
-  defaultBrief: batchDefaultStoryCreationBrief,
-  resolvedBrief: resolvedBatchStoryCreationBrief,
-  promptLayerLabels: batchStoryCreationPromptLayerLabels,
-  promptCharCount: batchStoryCreationPromptCharCount,
-  isPromptVerbose: isBatchStoryCreationPromptVerbose,
-  isBriefCustomized: isBatchStoryCreationBriefCustomized,
-  isBeatPlannerCustomized: isBatchStoryBeatPlannerCustomized,
-  isSceneOutlineCustomized: isBatchStorySceneOutlineCustomized,
-  isControlCustomized: isBatchStoryCreationControlCustomized,
-  currentDraft: batchStoryCreationCurrentDraft,
-  canSaveSnapshot: canSaveBatchStoryCreationSnapshot,
-} = batchStoryCreationDerivedState;
+  const singleSystemStoryBeatPlanner = useMemo<StoryBeatPlannerDraft>(() => ({
+    openingHook: singleStoryObjectiveCard?.hook || singleStoryExecutionChecklist?.opening || '',
+    chapterGoal: singleStoryObjectiveCard?.objective || singleStoryResultCard?.progress || '',
+    conflictPressure: singleStoryObjectiveCard?.obstacle || singleStoryExecutionChecklist?.pressure || '',
+    turningPoint: singleStoryObjectiveCard?.turn || singleStoryExecutionChecklist?.pivot || '',
+    endingHook: singleStoryExecutionChecklist?.closing || singleStoryResultCard?.fallout || '',
+  }), [singleStoryExecutionChecklist, singleStoryObjectiveCard, singleStoryResultCard]);
 
-const restoreSingleStoryCreationSession = useCallback(async ({
-  isCancelled,
-  setSnapshots,
-}: StoryCreationRestoreContext) => {
+  const singleSuggestedStorySceneOutline = useMemo<StorySceneOutlineDraft>(() => buildStorySceneOutlineSuggestion({
+    beatPlanner: singleStoryBeatPlannerDraft,
+    objective: singleStoryObjectiveCard,
+    result: singleStoryResultCard,
+    acceptance: singleStoryAcceptanceCard,
+  }), [singleStoryAcceptanceCard, singleStoryBeatPlannerDraft, singleStoryObjectiveCard, singleStoryResultCard]);
+
+  const singleSystemStoryCreationBrief = singleStoryCreationControlCard?.promptBrief ?? '';
+
+  const singleStoryCreationDerivedState = useMemo(
+    () => (
+      isEditorOpen
+        ? buildStoryCreationDerivedState({
+          scope: 'single',
+          creativeMode: selectedCreativeMode,
+          storyFocus: selectedStoryFocus,
+          plotStage: selectedPlotStage,
+          narrativePerspective: temporaryNarrativePerspective,
+          storyCreationBriefDraft: singleStoryCreationBriefDraft,
+          systemStoryCreationBrief: singleSystemStoryCreationBrief,
+          projectDefaultStoryCreationBrief,
+          beatPlannerDraft: singleStoryBeatPlannerDraft,
+          systemBeatPlannerDraft: singleSystemStoryBeatPlanner,
+          sceneOutlineDraft: singleStorySceneOutlineDraft,
+          suggestedSceneOutlineDraft: singleSuggestedStorySceneOutline,
+          storageKey: singleStoryCreationDraftStorageKey,
+          hasChapterContext: Boolean(currentEditingChapter),
+          resolveStoryCreationPromptState,
+        })
+        : buildStoryCreationDerivedState({
+          scope: 'single',
+          creativeMode: undefined,
+          storyFocus: undefined,
+          plotStage: undefined,
+          narrativePerspective: undefined,
+          storyCreationBriefDraft: '',
+          systemStoryCreationBrief: '',
+          projectDefaultStoryCreationBrief: '',
+          beatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
+          systemBeatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
+          sceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
+          suggestedSceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
+          storageKey: null,
+          hasChapterContext: false,
+          resolveStoryCreationPromptState,
+        })
+    ),
+    [
+      currentEditingChapter,
+      isEditorOpen,
+      projectDefaultStoryCreationBrief,
+      selectedCreativeMode,
+      selectedPlotStage,
+      selectedStoryFocus,
+      singleStoryBeatPlannerDraft,
+      singleStoryCreationBriefDraft,
+      singleStoryCreationDraftStorageKey,
+      singleStorySceneOutlineDraft,
+      singleSuggestedStorySceneOutline,
+      singleSystemStoryBeatPlanner,
+      singleSystemStoryCreationBrief,
+      temporaryNarrativePerspective,
+    ],
+  );
+
+  const {
+    defaultBrief: singleDefaultStoryCreationBrief,
+    resolvedBrief: resolvedSingleStoryCreationBrief,
+    promptLayerLabels: singleStoryCreationPromptLayerLabels,
+    promptCharCount: singleStoryCreationPromptCharCount,
+    isPromptVerbose: isSingleStoryCreationPromptVerbose,
+    isBriefCustomized: isSingleStoryCreationBriefCustomized,
+    isBeatPlannerCustomized: isSingleStoryBeatPlannerCustomized,
+    isSceneOutlineCustomized: isSingleStorySceneOutlineCustomized,
+    isControlCustomized: isSingleStoryCreationControlCustomized,
+    currentDraft: singleStoryCreationCurrentDraft,
+    canSaveSnapshot: canSaveSingleStoryCreationSnapshot,
+  } = singleStoryCreationDerivedState;
+
+  const batchStoryCreationDerivedState = useMemo(
+    () => (
+      batchGenerateVisible || batchGenerating
+        ? buildStoryCreationDerivedState({
+          scope: 'batch',
+          creativeMode: batchSelectedCreativeMode,
+          storyFocus: batchSelectedStoryFocus,
+          plotStage: batchSelectedPlotStage,
+          storyCreationBriefDraft: batchStoryCreationBriefDraft,
+          systemStoryCreationBrief: batchSystemStoryCreationBrief,
+          projectDefaultStoryCreationBrief,
+          beatPlannerDraft: batchStoryBeatPlannerDraft,
+          systemBeatPlannerDraft: batchSystemStoryBeatPlanner,
+          sceneOutlineDraft: batchStorySceneOutlineDraft,
+          suggestedSceneOutlineDraft: batchSuggestedStorySceneOutline,
+          storageKey: batchStoryCreationDraftStorageKey,
+          resolveStoryCreationPromptState,
+        })
+        : buildStoryCreationDerivedState({
+          scope: 'batch',
+          creativeMode: undefined,
+          storyFocus: undefined,
+          plotStage: undefined,
+          storyCreationBriefDraft: '',
+          systemStoryCreationBrief: '',
+          projectDefaultStoryCreationBrief: '',
+          beatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
+          systemBeatPlannerDraft: EMPTY_STORY_BEAT_PLANNER_DRAFT,
+          sceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
+          suggestedSceneOutlineDraft: EMPTY_STORY_SCENE_OUTLINE_DRAFT,
+          storageKey: null,
+          resolveStoryCreationPromptState,
+        })
+    ),
+    [
+      batchGenerateVisible,
+      batchGenerating,
+      batchSelectedCreativeMode,
+      batchSelectedPlotStage,
+      batchSelectedStoryFocus,
+      batchStoryBeatPlannerDraft,
+      batchStoryCreationBriefDraft,
+      batchStoryCreationDraftStorageKey,
+      batchStorySceneOutlineDraft,
+      batchSuggestedStorySceneOutline,
+      batchSystemStoryBeatPlanner,
+      batchSystemStoryCreationBrief,
+      projectDefaultStoryCreationBrief,
+    ],
+  );
+
+  const {
+    defaultBrief: batchDefaultStoryCreationBrief,
+    resolvedBrief: resolvedBatchStoryCreationBrief,
+    promptLayerLabels: batchStoryCreationPromptLayerLabels,
+    promptCharCount: batchStoryCreationPromptCharCount,
+    isPromptVerbose: isBatchStoryCreationPromptVerbose,
+    isBriefCustomized: isBatchStoryCreationBriefCustomized,
+    isBeatPlannerCustomized: isBatchStoryBeatPlannerCustomized,
+    isSceneOutlineCustomized: isBatchStorySceneOutlineCustomized,
+    isControlCustomized: isBatchStoryCreationControlCustomized,
+    currentDraft: batchStoryCreationCurrentDraft,
+    canSaveSnapshot: canSaveBatchStoryCreationSnapshot,
+  } = batchStoryCreationDerivedState;
+
+  const restoreSingleStoryCreationSession = useCallback(async ({
+    isCancelled,
+    setSnapshots,
+  }: StoryCreationRestoreContext) => {
     const chapterId = currentEditingChapter?.id ?? null;
     await restoreSingleStoryCreationPersistenceWorkflow({
       currentChapterId: currentEditingChapter?.id,
@@ -953,184 +927,152 @@ const restoreSingleStoryCreationSession = useCallback(async ({
   });
 
   const saveSingleStoryCreationSnapshot = useCallback(async (
-  reason: StoryCreationSnapshotReason = 'manual',
-  options?: { silent?: boolean; label?: string },
-): Promise<StoryCreationSnapshot | null> => saveSingleStoryCreationSnapshotWorkflow({
-  reason,
-  options,
-  storageKey: singleStoryCreationDraftStorageKey,
-  currentDraft: singleStoryCreationCurrentDraft,
-  currentSnapshots: singleStoryCreationSnapshots,
-  briefDraft: singleStoryCreationBriefDraft,
-  defaultBrief: singleDefaultStoryCreationBrief,
-  beatPlannerDraft: singleStoryBeatPlannerDraft,
-  sceneOutlineDraft: singleStorySceneOutlineDraft,
-  resolveStoryCreationPromptState,
-  loadStoryCreationPersistence,
-  setSnapshots: setSingleStoryCreationSnapshots,
-  chapterNumber: currentEditingChapter?.chapter_number,
-}), [
-  currentEditingChapter?.chapter_number,
-  singleStoryCreationBriefDraft,
-  singleStoryCreationCurrentDraft,
-  singleDefaultStoryCreationBrief,
-  singleStoryBeatPlannerDraft,
-  singleStoryCreationDraftStorageKey,
-  singleStoryCreationSnapshots,
-  singleStorySceneOutlineDraft,
-  setSingleStoryCreationSnapshots,
-]);
-
-const saveBatchStoryCreationSnapshot = useCallback(async (
-  reason: StoryCreationSnapshotReason = 'manual',
-  options?: { silent?: boolean; label?: string },
-): Promise<StoryCreationSnapshot | null> => saveBatchStoryCreationSnapshotWorkflow({
-  reason,
-  options,
-  storageKey: batchStoryCreationDraftStorageKey,
-  currentDraft: batchStoryCreationCurrentDraft,
-  currentSnapshots: batchStoryCreationSnapshots,
-  briefDraft: batchStoryCreationBriefDraft,
-  defaultBrief: batchDefaultStoryCreationBrief,
-  beatPlannerDraft: batchStoryBeatPlannerDraft,
-  sceneOutlineDraft: batchStorySceneOutlineDraft,
-  resolveStoryCreationPromptState,
-  loadStoryCreationPersistence,
-  setSnapshots: setBatchStoryCreationSnapshots,
-}), [
-  batchDefaultStoryCreationBrief,
-  batchStoryBeatPlannerDraft,
-  batchStoryCreationBriefDraft,
-  batchStoryCreationCurrentDraft,
-  batchStoryCreationDraftStorageKey,
-  batchStoryCreationSnapshots,
-  batchStorySceneOutlineDraft,
-  setBatchStoryCreationSnapshots,
-]);
-
-const applySingleStoryCreationSnapshot = useCallback((snapshot: StoryCreationSnapshot) => {
-  applySingleStoryCreationSnapshotWorkflow({
-    snapshot,
-    manualBriefSentinel: MANUAL_STORY_CREATION_BRIEF_SENTINEL,
-    setAutoBriefRef: (value) => { singleStoryCreationAutoBriefRef.current = value; },
-    setBeatPlannerAutoRef: (value) => { singleStoryBeatPlannerAutoRef.current = value; },
-    setSceneOutlineAutoRef: (value) => { singleStorySceneOutlineAutoRef.current = value; },
-    setTemporaryNarrativePerspective,
-    setSelectedCreativeMode,
-    setSelectedStoryFocus,
-    setSelectedPlotStage,
-    setStoryCreationBriefDraft: setSingleStoryCreationBriefDraft,
-    setBeatPlannerDraft: setSingleStoryBeatPlannerDraft,
-    setSceneOutlineDraft: setSingleStorySceneOutlineDraft,
-    inferPlotStage,
-    chapterNumber: currentEditingChapter?.chapter_number,
-    totalChapters: knownStructureChapterCount,
-  });
-}, [currentEditingChapter?.chapter_number, inferPlotStage, knownStructureChapterCount]);
-
-const applyBatchStoryCreationSnapshot = useCallback((snapshot: StoryCreationSnapshot) => {
-  applyBatchStoryCreationSnapshotWorkflow({
-    snapshot,
-    manualBriefSentinel: MANUAL_STORY_CREATION_BRIEF_SENTINEL,
-    setAutoBriefRef: (value) => { batchStoryCreationAutoBriefRef.current = value; },
-    setBeatPlannerAutoRef: (value) => { batchStoryBeatPlannerAutoRef.current = value; },
-    setSceneOutlineAutoRef: (value) => { batchStorySceneOutlineAutoRef.current = value; },
-    setSelectedCreativeMode: setBatchSelectedCreativeMode,
-    setSelectedStoryFocus: setBatchSelectedStoryFocus,
-    setSelectedPlotStage: setBatchSelectedPlotStage,
-    setStoryCreationBriefDraft: setBatchStoryCreationBriefDraft,
-    setBeatPlannerDraft: setBatchStoryBeatPlannerDraft,
-    setSceneOutlineDraft: setBatchStorySceneOutlineDraft,
-  });
-}, []);
-
-const deleteSingleStoryCreationSnapshot = useCallback(async (snapshotId: string) => (
-  deleteSingleStoryCreationSnapshotWorkflow({
+    reason: StoryCreationSnapshotReason = 'manual',
+    options?: { silent?: boolean; label?: string },
+  ): Promise<StoryCreationSnapshot | null> => saveSingleStoryCreationSnapshotWorkflow({
+    reason,
+    options,
     storageKey: singleStoryCreationDraftStorageKey,
-    snapshotId,
+    currentDraft: singleStoryCreationCurrentDraft,
+    currentSnapshots: singleStoryCreationSnapshots,
+    briefDraft: singleStoryCreationBriefDraft,
+    defaultBrief: singleDefaultStoryCreationBrief,
+    beatPlannerDraft: singleStoryBeatPlannerDraft,
+    sceneOutlineDraft: singleStorySceneOutlineDraft,
+    resolveStoryCreationPromptState,
     loadStoryCreationPersistence,
     setSnapshots: setSingleStoryCreationSnapshots,
-  })
-), [setSingleStoryCreationSnapshots, singleStoryCreationDraftStorageKey]);
+    chapterNumber: currentEditingChapter?.chapter_number,
+  }), [
+    currentEditingChapter?.chapter_number,
+    singleStoryCreationBriefDraft,
+    singleStoryCreationCurrentDraft,
+    singleDefaultStoryCreationBrief,
+    singleStoryBeatPlannerDraft,
+    singleStoryCreationDraftStorageKey,
+    singleStoryCreationSnapshots,
+    singleStorySceneOutlineDraft,
+    setSingleStoryCreationSnapshots,
+  ]);
 
-const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) => (
-  deleteBatchStoryCreationSnapshotWorkflow({
+  const saveBatchStoryCreationSnapshot = useCallback(async (
+    reason: StoryCreationSnapshotReason = 'manual',
+    options?: { silent?: boolean; label?: string },
+  ): Promise<StoryCreationSnapshot | null> => saveBatchStoryCreationSnapshotWorkflow({
+    reason,
+    options,
     storageKey: batchStoryCreationDraftStorageKey,
-    snapshotId,
+    currentDraft: batchStoryCreationCurrentDraft,
+    currentSnapshots: batchStoryCreationSnapshots,
+    briefDraft: batchStoryCreationBriefDraft,
+    defaultBrief: batchDefaultStoryCreationBrief,
+    beatPlannerDraft: batchStoryBeatPlannerDraft,
+    sceneOutlineDraft: batchStorySceneOutlineDraft,
+    resolveStoryCreationPromptState,
     loadStoryCreationPersistence,
     setSnapshots: setBatchStoryCreationSnapshots,
-  })
-), [batchStoryCreationDraftStorageKey, setBatchStoryCreationSnapshots]);
-  useEffect(() => {
-    syncStoryCreationAutoDrafts({
-      defaultBrief: singleDefaultStoryCreationBrief,
-      previousAutoBrief: singleStoryCreationAutoBriefRef.current,
-      setAutoBriefRef: (value) => { singleStoryCreationAutoBriefRef.current = value; },
-      systemPlanner: singleSystemStoryBeatPlanner,
-      previousAutoPlanner: singleStoryBeatPlannerAutoRef.current,
-      setAutoPlannerRef: (value) => { singleStoryBeatPlannerAutoRef.current = value; },
-      suggestedOutline: singleSuggestedStorySceneOutline,
-      previousSuggestedOutline: singleStorySceneOutlineAutoRef.current,
-      setAutoSceneOutlineRef: (value) => { singleStorySceneOutlineAutoRef.current = value; },
-      setBriefDraft: setSingleStoryCreationBriefDraft,
-      setPlannerDraft: setSingleStoryBeatPlannerDraft,
-      setSceneOutlineDraft: setSingleStorySceneOutlineDraft,
-    });
-  }, [singleDefaultStoryCreationBrief, singleSuggestedStorySceneOutline, singleSystemStoryBeatPlanner]);
+  }), [
+    batchDefaultStoryCreationBrief,
+    batchStoryBeatPlannerDraft,
+    batchStoryCreationBriefDraft,
+    batchStoryCreationCurrentDraft,
+    batchStoryCreationDraftStorageKey,
+    batchStoryCreationSnapshots,
+    batchStorySceneOutlineDraft,
+    setBatchStoryCreationSnapshots,
+  ]);
 
-  useEffect(() => {
-    syncStoryCreationAutoDrafts({
-      defaultBrief: batchDefaultStoryCreationBrief,
-      previousAutoBrief: batchStoryCreationAutoBriefRef.current,
+  const applySingleStoryCreationSnapshot = useCallback((snapshot: StoryCreationSnapshot) => {
+    applySingleStoryCreationSnapshotWorkflow({
+      snapshot,
+      manualBriefSentinel: MANUAL_STORY_CREATION_BRIEF_SENTINEL,
+      setAutoBriefRef: (value) => { singleStoryCreationAutoBriefRef.current = value; },
+      setBeatPlannerAutoRef: (value) => { singleStoryBeatPlannerAutoRef.current = value; },
+      setSceneOutlineAutoRef: (value) => { singleStorySceneOutlineAutoRef.current = value; },
+      setTemporaryNarrativePerspective,
+      setSelectedCreativeMode,
+      setSelectedStoryFocus,
+      setSelectedPlotStage,
+      setStoryCreationBriefDraft: setSingleStoryCreationBriefDraft,
+      setBeatPlannerDraft: setSingleStoryBeatPlannerDraft,
+      setSceneOutlineDraft: setSingleStorySceneOutlineDraft,
+      inferPlotStage,
+      chapterNumber: currentEditingChapter?.chapter_number,
+      totalChapters: knownStructureChapterCount,
+    });
+  }, [currentEditingChapter?.chapter_number, inferPlotStage, knownStructureChapterCount]);
+
+  const applyBatchStoryCreationSnapshot = useCallback((snapshot: StoryCreationSnapshot) => {
+    applyBatchStoryCreationSnapshotWorkflow({
+      snapshot,
+      manualBriefSentinel: MANUAL_STORY_CREATION_BRIEF_SENTINEL,
       setAutoBriefRef: (value) => { batchStoryCreationAutoBriefRef.current = value; },
-      systemPlanner: batchSystemStoryBeatPlanner,
-      previousAutoPlanner: batchStoryBeatPlannerAutoRef.current,
-      setAutoPlannerRef: (value) => { batchStoryBeatPlannerAutoRef.current = value; },
-      suggestedOutline: batchSuggestedStorySceneOutline,
-      previousSuggestedOutline: batchStorySceneOutlineAutoRef.current,
-      setAutoSceneOutlineRef: (value) => { batchStorySceneOutlineAutoRef.current = value; },
-      setBriefDraft: setBatchStoryCreationBriefDraft,
-      setPlannerDraft: setBatchStoryBeatPlannerDraft,
+      setBeatPlannerAutoRef: (value) => { batchStoryBeatPlannerAutoRef.current = value; },
+      setSceneOutlineAutoRef: (value) => { batchStorySceneOutlineAutoRef.current = value; },
+      setSelectedCreativeMode: setBatchSelectedCreativeMode,
+      setSelectedStoryFocus: setBatchSelectedStoryFocus,
+      setSelectedPlotStage: setBatchSelectedPlotStage,
+      setStoryCreationBriefDraft: setBatchStoryCreationBriefDraft,
+      setBeatPlannerDraft: setBatchStoryBeatPlannerDraft,
       setSceneOutlineDraft: setBatchStorySceneOutlineDraft,
     });
-  }, [batchDefaultStoryCreationBrief, batchSuggestedStorySceneOutline, batchSystemStoryBeatPlanner]);
-
-  const singleStoryPresetRequestIdRef = useRef(0);
-  const batchStoryPresetRequestIdRef = useRef(0);
-  useEffect(() => {
-
-    const handleResize = () => {
-
-      setIsMobile(window.innerWidth <= 768);
-
-    };
-
-
-
-    window.addEventListener('resize', handleResize);
-
-    return () => window.removeEventListener('resize', handleResize);
-
   }, []);
 
+  const deleteSingleStoryCreationSnapshot = useCallback(async (snapshotId: string) => (
+    deleteSingleStoryCreationSnapshotWorkflow({
+      storageKey: singleStoryCreationDraftStorageKey,
+      snapshotId,
+      loadStoryCreationPersistence,
+      setSnapshots: setSingleStoryCreationSnapshots,
+    })
+  ), [setSingleStoryCreationSnapshots, singleStoryCreationDraftStorageKey]);
 
+  const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) => (
+    deleteBatchStoryCreationSnapshotWorkflow({
+      storageKey: batchStoryCreationDraftStorageKey,
+      snapshotId,
+      loadStoryCreationPersistence,
+      setSnapshots: setBatchStoryCreationSnapshots,
+    })
+  ), [batchStoryCreationDraftStorageKey, setBatchStoryCreationSnapshots]);
+
+  useStoryCreationAutoDrafts({
+    defaultBrief: singleDefaultStoryCreationBrief,
+    autoBriefRef: singleStoryCreationAutoBriefRef,
+    systemPlanner: singleSystemStoryBeatPlanner,
+    autoPlannerRef: singleStoryBeatPlannerAutoRef,
+    suggestedOutline: singleSuggestedStorySceneOutline,
+    autoSceneOutlineRef: singleStorySceneOutlineAutoRef,
+    setBriefDraft: setSingleStoryCreationBriefDraft,
+    setPlannerDraft: setSingleStoryBeatPlannerDraft,
+    setSceneOutlineDraft: setSingleStorySceneOutlineDraft,
+  });
+
+  useStoryCreationAutoDrafts({
+    defaultBrief: batchDefaultStoryCreationBrief,
+    autoBriefRef: batchStoryCreationAutoBriefRef,
+    systemPlanner: batchSystemStoryBeatPlanner,
+    autoPlannerRef: batchStoryBeatPlannerAutoRef,
+    suggestedOutline: batchSuggestedStorySceneOutline,
+    autoSceneOutlineRef: batchStorySceneOutlineAutoRef,
+    setBriefDraft: setBatchStoryCreationBriefDraft,
+    setPlannerDraft: setBatchStoryBeatPlannerDraft,
+    setSceneOutlineDraft: setBatchStorySceneOutlineDraft,
+  });
 
   useEffect(() => {
+    const handleResize = () => setIsMobile(window.innerWidth <= 768);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
+  useEffect(() => {
     editingChapterIdRef.current = editingId;
-
-  }, [editingId]);
-
-
-
-  useEffect(() => {
-
     isEditorOpenRef.current = isEditorOpen;
-
-  }, [isEditorOpen]);
+  }, [editingId, isEditorOpen]);
 
   const { refreshChapters } = useChapterQueries();
-  const { updateChapter, deleteChapter } = useChapterCommands();
+
   const { generateChapterContentStream } = useChapterGenerationWorkflow({
     refreshChapters,
   });
@@ -1158,70 +1100,12 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     };
   }, []);
 
-  const reloadCurrentProject = useCallback(async () => {
-    await reloadChapterProjectWorkflow({
-      projectId: currentProjectId ?? undefined,
-      isPageActiveRef,
-      currentProjectIdRef,
-      setCurrentProject,
-    });
-  }, [currentProjectId, setCurrentProject]);
-
-  const refreshChapterProjectData = useCallback(async (): Promise<void> => {
-    if (!currentProjectId) {
-      return;
-    }
-    const projectId = currentProjectId;
-
-    while (true) {
-      const existing = projectDataRefreshFlightRef.current;
-      if (existing) {
-        if (existing.projectId === projectId) {
-          return existing.promise;
-        }
-        try {
-          await existing.promise;
-        } catch {
-          // A different project still needs its own refresh after the old request fails.
-        }
-        continue;
-      }
-
-      const refresh = refreshChapterProjectPageData(projectId, {
-        refreshChapters: async (refreshProjectId) => refreshChapters(
-          refreshProjectId,
-          { throwOnError: true },
-        ),
-        refreshProject: async (refreshProjectId) => reloadChapterProjectWorkflow({
-          projectId: refreshProjectId,
-          isPageActiveRef,
-          currentProjectIdRef,
-          setCurrentProject,
-        }),
-        refreshAnalysis: async (latestChapters) => {
-          if (!isPageActiveRef.current || currentProjectIdRef.current !== projectId) {
-            return;
-          }
-          await loadAnalysisTasks(latestChapters);
-        },
-      });
-      const managedRefresh = refresh.finally(() => {
-        if (projectDataRefreshFlightRef.current?.promise === managedRefresh) {
-          projectDataRefreshFlightRef.current = null;
-        }
-      });
-      projectDataRefreshFlightRef.current = { projectId, promise: managedRefresh };
-      return managedRefresh;
-    }
-  }, [currentProjectId, loadAnalysisTasks, refreshChapters, setCurrentProject]);
-
-  const requestChapterProjectDataRefresh = useCallback(() => {
-    void refreshChapterProjectData().catch((error) => {
-      if (isPageActiveRef.current) {
-        console.error('刷新共享章节与项目数据失败:', error);
-      }
-    });
-  }, [refreshChapterProjectData]);
+  const { reloadCurrentProject, refreshAfterWrite, requestChapterProjectDataRefresh } = useChapterPageRefresh({
+    projectId: currentProjectId,
+    currentProjectIdRef,
+    isPageActiveRef,
+    loadAnalysisTasks,
+  });
 
   useEffect(() => {
     initializeChapterProjectWorkflow({
@@ -1239,21 +1123,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     // Project-scoped initialization must run only when the active project changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentProjectId]);
-
-  useEffect(() => {
-    const refreshWhenActive = () => {
-      if (document.visibilityState === 'visible') {
-        requestChapterProjectDataRefresh();
-      }
-    };
-
-    window.addEventListener('focus', refreshWhenActive);
-    document.addEventListener('visibilitychange', refreshWhenActive);
-    return () => {
-      window.removeEventListener('focus', refreshWhenActive);
-      document.removeEventListener('visibilitychange', refreshWhenActive);
-    };
-  }, [requestChapterProjectDataRefresh]);
 
   const handleCloseAnalysis = useCallback(() => {
     closeAnalysisWorkflow({
@@ -1299,8 +1168,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
 
   };
 
-
-
   const loadWritingStyles = async () => {
 
     if (!currentProjectId) return;
@@ -1320,17 +1187,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
 
   };
 
-
-
-  const loadAvailableModels = useCallback(async () => (
-    loadChapterAvailableModels({
-      setAvailableModels,
-      setSelectedModel,
-    })
-  ), []);
-
-
-
   useChapterCompletedTaskRefreshes({
     batchGenerating,
     batchTaskId,
@@ -1340,8 +1196,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     reloadCurrentProject,
     singleGenerationOverlayLoading,
   });
-
-
 
   const showBrowserNotification = useMemo(createChapterBatchBrowserNotifier, []);
 
@@ -1362,28 +1216,16 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     [sortedChapters],
   );
 
-
-
   const sortedOutlines = useMemo(
     () => [...outlines].sort((a, b) => a.order_index - b.order_index),
     [outlines]
   );
-
-  useEffect(() => {
-    chaptersByIdRef.current = Object.fromEntries(
-      chapters.map((chapter) => [chapter.id, chapter]),
-    );
-  }, [chapters]);
-
-
 
   const canGenerateChapter = (chapter: Chapter): boolean => {
 
     return chapterGenerationStateById[chapter.id]?.canGenerate ?? false;
 
   };
-
-
 
   const getGenerateDisabledReason = (chapter: Chapter): string => {
 
@@ -1392,107 +1234,30 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
   };
   const currentEditingCanGenerate = currentEditingChapter ? canGenerateChapter(currentEditingChapter) : false;
   const currentEditingGenerateDisabledReason = currentEditingChapter ? getGenerateDisabledReason(currentEditingChapter) : "";
-  const canAnalyzeCurrentChapter = Boolean(currentEditingChapter?.id && currentEditingChapter.content?.trim());
+  const canAnalyzeCurrentChapter = Boolean(currentEditingChapter && hasChapterContent(currentEditingChapter));
 
-  const editingPlanEditorData = useMemo(
-    () => buildChapterPlanEditorData(editingPlanChapter),
-    [editingPlanChapter],
-  );
+  const {
+    planEditorModalState, handleOpenPlanEditor, handleClosePlanEditor, handleSavePlan,
+  } = useChapterPlanEditor(currentProjectId, refreshAfterWrite);
 
-  const chapterReaderModalState = useMemo(
-    () => buildChapterReaderModalState({
-      readerVisible,
-      readingChapter,
-    }),
-    [readerVisible, readingChapter],
-  );
+  const settings = useChapterSettings({
+    projectId: currentProjectId,
+    cancelDetails,
+    updateChapter,
+    refreshChapters: refreshAfterWrite,
+  });
 
-
-  const planEditorModalState = useMemo(
-    () => buildChapterPlanEditorModalState({
-      planEditorVisible,
-      editingPlanChapter,
-      editingPlanEditorData,
-      currentProjectId: currentProjectId ?? undefined,
-    }),
-    [currentProjectId, editingPlanChapter, editingPlanEditorData, planEditorVisible],
-  );
-
-
-  const handleOpenModal = useCallback((id: string) => {
-    const chapter = chaptersByIdRef.current[id];
-    if (!chapter) {
-      return;
-    }
-
-    openChapterModalWorkflow({
-      chapterId: chapter.id,
-      chapters: [chapter],
-      form,
-      setEditingId,
-      setIsModalOpen,
-    });
-
-  }, [form]);
-
-
-
-  const handleSubmit = async (values: ChapterUpdate) => {
-
-    await submitChapterModalWorkflow({
-      editingId,
-      values,
-      updateChapter,
-      refreshChapters,
-      setIsModalOpen,
-      form,
-    });
-
-  };
-
-
-
-  const handleOpenEditor = useCallback((id: string) => {
-    const chapter = chaptersByIdRef.current[id];
-    if (!chapter) {
-      return;
-    }
-
-    openChapterEditorWorkflow({
-      chapterId: chapter.id,
-      chapters: [chapter],
-      editorForm,
-      setCurrentChapter,
-      resetSingleStoryCreationCockpit,
-      setEditingId,
-      setIsEditorOpen,
-      setChapterQualityMetrics,
-      loadAvailableModels,
-    });
-
-  }, [editorForm, loadAvailableModels, resetSingleStoryCreationCockpit, setCurrentChapter]);
-
-
-
-  const handleEditorSubmit = async (values: ChapterUpdate) => {
-
-    await submitChapterEditorWorkflow({
-      editingId,
-      currentProjectId: currentProjectId ?? undefined,
-      values,
-      updateChapter,
-      setCurrentProject,
-      setChapterQualityMetrics,
-      setIsEditorOpen,
-      setEditingId,
-      setCurrentChapter,
-    });
-
-  };
-
-
+  useEffect(() => {
+    setRunningSingleChapterTasks({});
+    setIsContinuing(false);
+    return () => {
+      singleGenerationRunRef.current += 1;
+      useChapterGenerationUiStore.getState().resetSingleOverlay();
+    };
+  }, [currentProjectId]);
 
   const handleGenerate = async () => {
+    if (!editingId || isContinuing || runningSingleChapterTasks[editingId]) return;
     const generationRunId = singleGenerationRunRef.current + 1;
     singleGenerationRunRef.current = generationRunId;
     singleModelOutput.resetModelOutput();
@@ -1529,7 +1294,10 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
       setChapterQualityRefreshToken,
       onModelChunk: singleModelOutput.onChunk,
       onModelReasoningChunk: singleModelOutput.onReasoningChunk,
-      isGenerationRunActive: () => singleGenerationRunRef.current === generationRunId,
+      isGenerationRunActive: () => (
+        isPageActiveRef.current && currentProjectIdRef.current === currentProjectId
+        && singleGenerationRunRef.current === generationRunId
+      ),
     });
   };
   const showGenerateModal = async (chapter: Chapter) => {
@@ -1548,8 +1316,9 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     });
   };
   const {
+    beginBatchRequest,
+    isCurrentProject: isBatchProjectActive,
     registerBatchTaskMeta,
-    removeBatchTaskMeta,
     restoreBatchTask: checkAndRestoreBatchTask,
     startBatchPolling,
   } = useChapterBatchGenerationSession({
@@ -1558,7 +1327,8 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     currentProjectIdRef,
     isPageActiveRef,
     loadAnalysisTasks,
-    refreshChapters,
+    refreshChapters: refreshAfterWrite,
+    refreshAfterCancellation: requestChapterProjectDataRefresh,
     reloadCurrentProject,
     setBatchGenerateVisible,
     setBatchGenerating,
@@ -1573,6 +1343,7 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
 
     await startBatchGenerationWorkflow({
       values,
+      isCurrent: beginBatchRequest(),
       projectId: currentProjectId,
       selectedStyleId,
       targetWordCount,
@@ -1604,20 +1375,14 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     await cancelBatchGenerationWorkflow({
       batchTaskId,
       projectId: currentProjectId ?? undefined,
-      isPageActiveRef,
-      currentProjectIdRef,
-      removeTaskMeta: removeBatchTaskMeta,
-      refreshChapters,
-      loadAnalysisTasks,
-      reloadCurrentProject,
+      isCurrent: isBatchProjectActive,
     });
   };
-
-
 
   const handleOpenBatchGenerate = async () => {
     await openBatchGenerationWorkflow({
       batchGenerating,
+      isCurrent: isBatchProjectActive,
       firstIncompleteChapter,
       canGenerateChapter,
       getGenerateDisabledReason,
@@ -1634,9 +1399,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
       setBatchGenerateVisible,
     });
   };
-
-
-
 
   const getStatusText = (status: string) => {
     const texts: Record<string, string> = {
@@ -1669,7 +1431,8 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
       manualCreateForm,
       sortedOutlines,
       currentProject: useStore.getState().currentProject,
-      refreshChapters,
+      createChapter,
+      refreshChapters: refreshAfterWrite,
       setCurrentProject,
       message,
       handleDeleteChapter,
@@ -1678,19 +1441,23 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
   };
 
   const handleDeleteChapter = useCallback(async (chapterId: string) => {
-    await deleteChapterWithRefreshWorkflow({
+    cancelDetails();
+    return deleteChapterWithRefreshWorkflow({
       chapterId,
       deleteChapter,
-      refreshChapters,
+      refreshChapters: refreshAfterWrite,
       reloadCurrentProject,
       onSuccess: () => {
         message.success("Chapter deleted.");
+      },
+      onRefreshError: () => {
+        message.warning("Chapter was deleted, but project data could not be refreshed.");
       },
       onError: (error) => {
         message.error("Delete chapter failed: " + (error.message || "Unknown error"));
       },
     });
-  }, [deleteChapter, refreshChapters, reloadCurrentProject]);
+  }, [cancelDetails, deleteChapter, refreshAfterWrite, reloadCurrentProject]);
 
   const showExpansionPlanModal = useCallback(async (chapter: Chapter) => {
     await openExpansionPlanPreviewWorkflow({
@@ -1701,41 +1468,9 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     });
   }, [isMobile, modal]);
 
-  const handleOpenPlanEditor = useCallback((chapter: Chapter) => {
-    openChapterPlanEditor({
-      chapter,
-      setEditingPlanChapter,
-      setPlanEditorVisible,
-    });
-  }, []);
-
-  const handleClosePlanEditor = useCallback(() => {
-    closeChapterPlanEditor({
-      setEditingPlanChapter,
-      setPlanEditorVisible,
-    });
-  }, []);
-
-  const handleSavePlan = async (planData: ExpansionPlanData) => {
-    if (!editingPlanChapter) {
-      return;
-    }
-
-    await saveChapterPlan({
-      chapterId: editingPlanChapter.id,
-      planData,
-      refreshChapters,
-      closePlanEditor: handleClosePlanEditor,
-    });
-  };
-
-
-
   const handleChapterSelect = useCallback((chapterId: string) => {
     selectChapterListItem({ chapterId });
   }, []);
-
-
 
   // 浮动索引面板相关绑定
   const {
@@ -1747,49 +1482,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     icon: <BookOutlined />,
     isMobile,
   });
-
-
-  const handleOpenReader = useCallback((chapter: Chapter) => {
-
-    openChapterReader({
-      chapter,
-      setReadingChapter,
-      setReaderVisible,
-    });
-
-  }, []);
-
-
-
-
-  const handleReaderChapterChange = async (chapterId: string) => {
-
-    await loadReaderChapter({
-      chapterId,
-      setReadingChapter,
-    });
-
-  };
-
-  const handleCloseReader = useCallback(() => {
-    closeChapterReader({
-      setReadingChapter,
-      setReaderVisible,
-    });
-  }, []);
-
-
-  // 关闭编辑器
-
-
-  const handleCloseEditor = useCallback(() => {
-    closeChapterEditor({
-      setChapterQualityMetrics,
-      setIsEditorOpen,
-      setEditingId,
-      setCurrentChapter,
-    });
-  }, [setCurrentChapter]);
 
   const editorAiSectionProps = useMemo<ChapterEditorAiSectionSectionProps | null>(() => {
     if (!isEditorOpen) {
@@ -1911,6 +1603,7 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
     ? {
       editorForm,
       handleEditorSubmit,
+      editorSaving,
       isMobile,
       currentEditingChapter,
       currentEditingCanGenerate,
@@ -2188,7 +1881,7 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
           onOpenReader={handleOpenReader}
           onOpenEditor={handleOpenEditor}
           onShowAnalysis={handleShowAnalysis}
-          onOpenSettings={handleOpenModal}
+          onOpenSettings={settings.openSettings}
           onDeleteChapter={handleDeleteChapter}
           onShowExpansionPlan={showExpansionPlanModal}
           onOpenPlanEditor={handleOpenPlanEditor}
@@ -2198,87 +1891,18 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
       </Card>
 
       <ChapterBasicModalEntry
-        open={isModalOpen}
-        title={editingId ? "编辑章节" : "新建章节"}
+        open={settings.visible}
+        saving={settings.saving}
+        title="编辑章节"
         isMobile={isMobile}
         outlineMode={currentProjectOutlineMode}
-        submitText={editingId ? "保存修改" : "创建章节"}
-        form={form}
-        onCancel={() => setIsModalOpen(false)}
-        onFinish={handleSubmit}
+        submitText="保存修改"
+        form={settings.form}
+        onCancel={settings.close}
+        onFinish={settings.submit}
       />
 
-      {editorModalContentProps ? (
-        <Modal
-
-        title={'编辑章节内容'}
-
-        open={isEditorOpen}
-
-        onCancel={handleCloseEditor}
-
-        closable
-
-        maskClosable={false}
-
-        keyboard
-
-        width={isMobile ? 'calc(100vw - 32px)' : '85%'}
-
-        centered
-
-        style={isMobile ? {
-
-          maxWidth: 'calc(100vw - 32px)',
-
-          margin: '0 auto',
-
-          padding: '0 16px'
-
-        } : undefined}
-
-        styles={{
-
-          body: {
-
-            maxHeight: isMobile ? 'calc(100dvh - 200px)' : 'calc(100dvh - 110px)',
-
-            overflowY: 'auto',
-
-            padding: isMobile ? '16px 12px' : '8px'
-
-          }
-
-        }}
-
-        footer={null}
-
-      >
-
-        <Suspense
-          fallback={(
-            <WorkflowEntryFallback
-              eyebrow="Editor Workspace"
-              title="正在接管章节正文编辑工作区"
-              message="系统正在恢复正文编辑、续写入口、分析链路和局部重写工具条，原有编辑状态与提交逻辑保持不变。"
-              tags={[
-                { label: '章节编辑', color: 'blue' },
-                { label: '工作区恢复中', color: 'processing' },
-                { label: '提交逻辑保持原样', color: 'green' },
-              ]}
-            />
-          )}
-        >
-          <LazyChapterEditorModalContent
-            contentProps={editorModalContentProps}
-          />
-        </Suspense>
-
-      </Modal>
-      ) : null}
-
-
-
+      <ChapterEditorModalEntry content={editorModalContentProps} />
 
       <ChapterAnalysisEntry
         chapterId={analysisChapterId}
@@ -2324,9 +1948,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
         onChapterSelect={handleChapterSelect}
       />
 
-
-
-
       {chapterReaderModalState ? (
         <ChapterReaderEntry
           chapterReaderModalState={chapterReaderModalState}
@@ -2334,9 +1955,6 @@ const deleteBatchStoryCreationSnapshot = useCallback(async (snapshotId: string) 
           onChapterChange={handleReaderChapterChange}
         />
       ) : null}
-
-
-
 
       {planEditorModalState ? (
         <ChapterPlanEditorEntry

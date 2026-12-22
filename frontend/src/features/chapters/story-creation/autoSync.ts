@@ -1,6 +1,5 @@
+import { useEffect, type MutableRefObject } from 'react';
 import {
-  EMPTY_STORY_BEAT_PLANNER_DRAFT,
-  EMPTY_STORY_SCENE_OUTLINE_DRAFT,
   areStoryBeatPlannerDraftsEqual,
   areStorySceneOutlineDraftsEqual,
   isStoryBeatPlannerDraftEmpty,
@@ -18,14 +17,8 @@ export function syncStoryCreationBriefDraft({
   defaultBrief: string;
   previousAutoBrief: string;
   setAutoBriefRef: (value: string) => void;
-  setBriefDraft: (value: string | ((prev: string) => string)) => void;
+  setBriefDraft: (update: (prev: string) => string) => void;
 }): void {
-  if (!defaultBrief) {
-    setAutoBriefRef('');
-    setBriefDraft((prev) => (prev ? '' : prev));
-    return;
-  }
-
   setBriefDraft((prev) => {
     if (!prev.trim() || prev === previousAutoBrief) {
       return defaultBrief;
@@ -45,14 +38,8 @@ export function syncStoryBeatPlannerDraft({
   systemPlanner: StoryBeatPlannerDraft;
   previousAutoPlanner: StoryBeatPlannerDraft;
   setAutoPlannerRef: (value: StoryBeatPlannerDraft) => void;
-  setPlannerDraft: (value: StoryBeatPlannerDraft | ((prev: StoryBeatPlannerDraft) => StoryBeatPlannerDraft)) => void;
+  setPlannerDraft: (update: (prev: StoryBeatPlannerDraft) => StoryBeatPlannerDraft) => void;
 }): void {
-  if (isStoryBeatPlannerDraftEmpty(systemPlanner)) {
-    setAutoPlannerRef(EMPTY_STORY_BEAT_PLANNER_DRAFT);
-    setPlannerDraft((prev) => (isStoryBeatPlannerDraftEmpty(prev) ? prev : { ...EMPTY_STORY_BEAT_PLANNER_DRAFT }));
-    return;
-  }
-
   setPlannerDraft((prev) => {
     if (isStoryBeatPlannerDraftEmpty(prev) || areStoryBeatPlannerDraftsEqual(prev, previousAutoPlanner)) {
       return systemPlanner;
@@ -72,14 +59,8 @@ export function syncStorySceneOutlineDraft({
   suggestedOutline: StorySceneOutlineDraft;
   previousSuggestedOutline: StorySceneOutlineDraft;
   setAutoSceneOutlineRef: (value: StorySceneOutlineDraft) => void;
-  setSceneOutlineDraft: (value: StorySceneOutlineDraft | ((prev: StorySceneOutlineDraft) => StorySceneOutlineDraft)) => void;
+  setSceneOutlineDraft: (update: (prev: StorySceneOutlineDraft) => StorySceneOutlineDraft) => void;
 }): void {
-  if (isStorySceneOutlineDraftEmpty(suggestedOutline)) {
-    setAutoSceneOutlineRef(EMPTY_STORY_SCENE_OUTLINE_DRAFT);
-    setSceneOutlineDraft((prev) => (isStorySceneOutlineDraftEmpty(prev) ? prev : { ...EMPTY_STORY_SCENE_OUTLINE_DRAFT }));
-    return;
-  }
-
   setSceneOutlineDraft((prev) => {
     if (isStorySceneOutlineDraftEmpty(prev) || areStorySceneOutlineDraftsEqual(prev, previousSuggestedOutline)) {
       return suggestedOutline;
@@ -90,49 +71,45 @@ export function syncStorySceneOutlineDraft({
   setAutoSceneOutlineRef(suggestedOutline);
 }
 
-export function syncStoryCreationAutoDrafts({
-  defaultBrief,
-  previousAutoBrief,
-  setAutoBriefRef,
-  systemPlanner,
-  previousAutoPlanner,
-  setAutoPlannerRef,
-  suggestedOutline,
-  previousSuggestedOutline,
-  setAutoSceneOutlineRef,
-  setBriefDraft,
-  setPlannerDraft,
-  setSceneOutlineDraft,
-}: {
+interface AutoDraftOptions {
   defaultBrief: string;
-  previousAutoBrief: string;
-  setAutoBriefRef: (value: string) => void;
+  autoBriefRef: MutableRefObject<string>;
   systemPlanner: StoryBeatPlannerDraft;
-  previousAutoPlanner: StoryBeatPlannerDraft;
-  setAutoPlannerRef: (value: StoryBeatPlannerDraft) => void;
+  autoPlannerRef: MutableRefObject<StoryBeatPlannerDraft>;
   suggestedOutline: StorySceneOutlineDraft;
-  previousSuggestedOutline: StorySceneOutlineDraft;
-  setAutoSceneOutlineRef: (value: StorySceneOutlineDraft) => void;
-  setBriefDraft: (value: string | ((prev: string) => string)) => void;
-  setPlannerDraft: (value: StoryBeatPlannerDraft | ((prev: StoryBeatPlannerDraft) => StoryBeatPlannerDraft)) => void;
-  setSceneOutlineDraft: (value: StorySceneOutlineDraft | ((prev: StorySceneOutlineDraft) => StorySceneOutlineDraft)) => void;
-}): void {
-  syncStoryCreationBriefDraft({
-    defaultBrief,
-    previousAutoBrief,
-    setAutoBriefRef,
-    setBriefDraft,
-  });
-  syncStoryBeatPlannerDraft({
-    systemPlanner,
-    previousAutoPlanner,
-    setAutoPlannerRef,
-    setPlannerDraft,
-  });
-  syncStorySceneOutlineDraft({
-    suggestedOutline,
-    previousSuggestedOutline,
-    setAutoSceneOutlineRef,
-    setSceneOutlineDraft,
-  });
+  autoSceneOutlineRef: MutableRefObject<StorySceneOutlineDraft>;
+  setBriefDraft: (update: (prev: string) => string) => void;
+  setPlannerDraft: (update: (prev: StoryBeatPlannerDraft) => StoryBeatPlannerDraft) => void;
+  setSceneOutlineDraft: (update: (prev: StorySceneOutlineDraft) => StorySceneOutlineDraft) => void;
+}
+
+export function useStoryCreationAutoDrafts({
+  defaultBrief, autoBriefRef, setBriefDraft,
+  systemPlanner, autoPlannerRef, setPlannerDraft,
+  suggestedOutline, autoSceneOutlineRef, setSceneOutlineDraft,
+}: AutoDraftOptions) {
+  useEffect(() => {
+    syncStoryCreationBriefDraft({
+      defaultBrief,
+      previousAutoBrief: autoBriefRef.current,
+      setAutoBriefRef: (value) => { autoBriefRef.current = value; },
+      setBriefDraft,
+    });
+    syncStoryBeatPlannerDraft({
+      systemPlanner,
+      previousAutoPlanner: autoPlannerRef.current,
+      setAutoPlannerRef: (value) => { autoPlannerRef.current = value; },
+      setPlannerDraft,
+    });
+    syncStorySceneOutlineDraft({
+      suggestedOutline,
+      previousSuggestedOutline: autoSceneOutlineRef.current,
+      setAutoSceneOutlineRef: (value) => { autoSceneOutlineRef.current = value; },
+      setSceneOutlineDraft,
+    });
+  }, [
+    defaultBrief, autoBriefRef, setBriefDraft,
+    systemPlanner, autoPlannerRef, setPlannerDraft,
+    suggestedOutline, autoSceneOutlineRef, setSceneOutlineDraft,
+  ]);
 }

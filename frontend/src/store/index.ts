@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { Project, Outline, Character, Chapter } from '../types';
+import { toChapterSummary } from '../features/chapters/chapterContent';
 import {
   markChapterOutlineAsExpanded,
   synchronizeOutlineChapterStatus,
@@ -64,7 +65,9 @@ const areChaptersEqual = (left: Chapter, right: Chapter): boolean => (
   left.id === right.id
   && left.project_id === right.project_id
   && left.title === right.title
-  && (left.content ?? '') === (right.content ?? '')
+  && left.content === right.content
+  && left.has_content === right.has_content
+  && left.content_preview === right.content_preview
   && (left.summary ?? '') === (right.summary ?? '')
   && left.chapter_number === right.chapter_number
   && left.word_count === right.word_count
@@ -214,15 +217,15 @@ export const useStore = create<AppState>((set) => ({
 
   chapters: [],
   setChapters: (chapters) => set((state) => {
-    const mergedChapters = mergeChapterCollectionsPreservingReferences(state.chapters, chapters);
+    const mergedChapters = mergeChapterCollectionsPreservingReferences(state.chapters, chapters.map(toChapterSummary));
     const synchronizedOutlines = synchronizeOutlineChapterStatus(
       state.outlines,
       state.currentProject?.id,
       mergedChapters,
     );
-    const nextCurrentChapter = state.currentChapter
-      ? (mergedChapters.find((chapter) => chapter.id === state.currentChapter?.id) ?? null)
-      : state.currentChapter;
+    const current = state.currentChapter;
+    const listed = current && mergedChapters.find((chapter) => chapter.id === current.id);
+    const nextCurrentChapter = listed ? current : null;
 
     if (
       mergedChapters === state.chapters
@@ -239,13 +242,19 @@ export const useStore = create<AppState>((set) => ({
     };
   }),
   addChapter: (chapter) => set((state) => ({
-    chapters: [...state.chapters, chapter],
+    chapters: [...state.chapters, toChapterSummary(chapter)],
     outlines: markChapterOutlineAsExpanded(state.outlines, chapter),
   })),
   updateChapter: (id, updatedChapter) => set((state) => ({
-    chapters: state.chapters.map((c) => 
-      c.id === id ? { ...c, ...updatedChapter } : c
-    ),
+    chapters: state.chapters.map((chapter) => {
+      if (chapter.id !== id) return chapter;
+      const merged = { ...chapter, ...updatedChapter };
+      if (merged.outline_id === chapter.outline_id) {
+        merged.outline_title ??= chapter.outline_title;
+        merged.outline_order ??= chapter.outline_order;
+      }
+      return toChapterSummary(merged);
+    }),
     currentChapter: state.currentChapter?.id === id 
       ? { ...state.currentChapter, ...updatedChapter } 
       : state.currentChapter,

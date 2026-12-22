@@ -1,5 +1,8 @@
 # 15 - ainovel-cli 对比分析与 MuMuNovel 优化路线
 
+> 本文保留当时的比较、阶段划分与评估。原路线验收见[完成审计](22-mumunovel-optimization-route-completion-audit.zh-CN.md)，后续按[架构与优化路线](architecture/evolution.zh-CN.md)评估。
+
+
 > 文档类型：架构对标与工程优化决策
 >
 > 编写日期：2026-07-12

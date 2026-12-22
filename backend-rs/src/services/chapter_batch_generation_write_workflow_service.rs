@@ -34,8 +34,8 @@ pub(crate) use self::create_launch_owner::{
 mod tests {
     use chrono::{NaiveDate, Utc};
     use sea_orm::{
-        ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-        EntityTrait, QueryFilter, Schema, Set,
+        ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
+        QueryFilter, Schema, Set,
     };
     use serde_json::{json, Value};
 
@@ -287,20 +287,9 @@ mod tests {
     }
 
     async fn setup_batch_write_owner_db() -> DatabaseConnection {
-        let db = Database::connect("sqlite::memory:")
-            .await
-            .expect("connect sqlite memory db");
+        let db = crate::services::chapter_generation_test_support::task_db().await;
         let builder = DbBackend::Sqlite;
         let schema = Schema::new(builder);
-
-        db.execute(builder.build(&schema.create_table_from_entity(batch_generation_task::Entity)))
-            .await
-            .expect("create batch generation tasks table");
-        db.execute(
-            builder.build(&schema.create_table_from_entity(batch_generation_snapshot::Entity)),
-        )
-        .await
-        .expect("create batch generation snapshots table");
         db.execute(builder.build(&schema.create_table_from_entity(project::Entity)))
             .await
             .expect("create projects table");
@@ -457,13 +446,18 @@ mod tests {
         }
     }
 
-    fn chapter_model_with_number(chapter_number: i32) -> chapter::Model {
-        chapter::Model {
-            id: format!("chapter-{chapter_number}"),
-            chapter_number,
-            title: format!("第{chapter_number}章"),
-            ..chapter_model()
+    async fn range_db(numbers: &[i32]) -> DatabaseConnection {
+        let db = setup_batch_write_owner_db().await;
+        for &number in numbers {
+            let row = crate::services::chapter_generation_test_support::prerequisite_test_chapter(
+                number, None,
+            );
+            sea_orm::IntoActiveModel::into_active_model(row)
+                .insert(&db)
+                .await
+                .unwrap();
         }
+        db
     }
 
     fn build_chapter_target(
@@ -842,21 +836,18 @@ mod tests {
         assert_eq!(chapters_to_generate.len() as i32, 2);
     }
 
-    #[test]
-    fn should_select_batch_generation_create_range_from_project_chapters() {
+    #[tokio::test]
+    async fn should_select_batch_generation_create_range_from_project_chapters() {
         let request = BatchGenerationCreateWorkflowRequest {
             start_chapter_number: 2,
             count: 2,
             ..Default::default()
         };
 
+        let db = range_db(&[4, 3, 1, 2]).await;
         let selected = request
-            .select_chapters_for_generation_range(vec![
-                chapter_model_with_number(1),
-                chapter_model_with_number(2),
-                chapter_model_with_number(3),
-                chapter_model_with_number(4),
-            ])
+            .load_chapters_for_generation_range(&db, "project-1")
+            .await
             .expect("selected chapters");
 
         assert_eq!(
@@ -868,22 +859,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn should_distinguish_empty_project_from_empty_batch_generation_range() {
+    #[tokio::test]
+    async fn should_distinguish_empty_project_from_empty_batch_generation_range() {
         let request = BatchGenerationCreateWorkflowRequest {
             start_chapter_number: 5,
             count: 2,
             ..Default::default()
         };
 
+        let db = range_db(&[1, 2]).await;
         let empty_project_error = request
-            .select_chapters_for_generation_range(Vec::new())
+            .load_chapters_for_generation_range(&db, "other-project")
+            .await
             .expect_err("empty project should fail");
         let empty_range_error = request
-            .select_chapters_for_generation_range(vec![
-                chapter_model_with_number(1),
-                chapter_model_with_number(2),
-            ])
+            .load_chapters_for_generation_range(&db, "project-1")
+            .await
             .expect_err("empty range should fail");
 
         assert!(matches!(
@@ -894,6 +885,22 @@ mod tests {
             empty_range_error,
             PrepareBatchGenerationCreateRequestError::ChaptersNotFound
         ));
+    }
+
+    #[tokio::test]
+    async fn generation_range_includes_i32_max_without_overflow() {
+        let db = range_db(&[i32::MAX, 1]).await;
+        let request = BatchGenerationCreateWorkflowRequest {
+            start_chapter_number: i32::MAX,
+            count: 2,
+            ..Default::default()
+        };
+        let selected = request
+            .load_chapters_for_generation_range(&db, "project-1")
+            .await
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].chapter_number, i32::MAX);
     }
 
     #[test]
@@ -1222,6 +1229,53 @@ mod tests {
         ));
     }
 
+    fn create_smoke_request() -> BatchGenerationCreateRouteRequest {
+        BatchGenerationCreateRouteRequest {
+            start_chapter_number: 2,
+            count: 2,
+            style_id: None,
+            target_word_count: Some(2500),
+            enable_analysis: Some(true),
+            enable_mcp: Some(false),
+            enable_web_research: None,
+            web_research_query: Some("旧都城线索".to_string()),
+            max_retries: Some(4),
+            model: Some("create-db-model".to_string()),
+            creative_mode: Some("balanced".to_string()),
+            story_focus: Some("advance_plot".to_string()),
+            plot_stage: Some("development".to_string()),
+            story_creation_brief: Some("推进第二卷主线".to_string()),
+            quality_preset: Some("plot_drive".to_string()),
+            quality_notes: Some("保持节奏紧凑".to_string()),
+            story_repair_summary: Some("补强前章伏笔".to_string()),
+            story_repair_targets: Some(vec!["伏笔回收".to_string()]),
+            story_preserve_strengths: Some(vec!["角色张力".to_string()]),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rolls_back_task_when_snapshot_insert_fails() {
+        let db = setup_batch_write_owner_db().await;
+        seed_create_write_owner_fixture(&db).await;
+        db.execute_unprepared("CREATE TRIGGER fail_snapshot BEFORE INSERT ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT, 'snapshot rejected'); END").await.unwrap();
+        let result = super::start_owned_batch_generation_write_workflow(
+            &db,
+            "project-create-db-smoke",
+            "user-create-db-smoke",
+            create_smoke_request(),
+            test_single_generation_gateway_config(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CreateBatchGenerationWriteWorkflowError::Internal(message)) if message.contains("snapshot rejected"))
+        );
+        assert!(batch_generation_task::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn should_persist_db_backed_created_batch_generation_from_rust_write_owner() {
         let db = setup_batch_write_owner_db().await;
@@ -1231,27 +1285,7 @@ mod tests {
             &db,
             "project-create-db-smoke",
             "user-create-db-smoke",
-            BatchGenerationCreateRouteRequest {
-                start_chapter_number: 2,
-                count: 2,
-                style_id: None,
-                target_word_count: Some(2500),
-                enable_analysis: Some(true),
-                enable_mcp: Some(false),
-                enable_web_research: None,
-                web_research_query: Some("旧都城线索".to_string()),
-                max_retries: Some(4),
-                model: Some("create-db-model".to_string()),
-                creative_mode: Some("balanced".to_string()),
-                story_focus: Some("advance_plot".to_string()),
-                plot_stage: Some("development".to_string()),
-                story_creation_brief: Some("推进第二卷主线".to_string()),
-                quality_preset: Some("plot_drive".to_string()),
-                quality_notes: Some("保持节奏紧凑".to_string()),
-                story_repair_summary: Some("补强前章伏笔".to_string()),
-                story_repair_targets: Some(vec!["伏笔回收".to_string()]),
-                story_preserve_strengths: Some(vec!["角色张力".to_string()]),
-            },
+            create_smoke_request(),
             test_single_generation_gateway_config(),
         )
         .await

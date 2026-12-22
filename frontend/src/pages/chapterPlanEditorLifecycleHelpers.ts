@@ -1,61 +1,46 @@
+import { useCallback, useState } from 'react';
 import { message } from 'antd';
-import type { Chapter, ExpansionPlanData } from '../types';
+import { useChapterDialogSession } from '../features/chapters/hooks/useChapterDialogSession';
+import { invalidateProjectCollectionFreshness } from '../features/projects/collectionRefresh';
+import { chapterApi } from '../services/modules/chapters';
+import { useStore } from '../store';
+import type { Chapter, ChapterPlanUpdate } from '../types';
+import { buildChapterPlanEditorModalState, type ChapterPlanEditorModalState } from './chapterPlanEditorModalHelpers';
 
-export function openChapterPlanEditor({
-  chapter,
-  setEditingPlanChapter,
-  setPlanEditorVisible,
-}: {
-  chapter: Chapter;
-  setEditingPlanChapter: (chapter: Chapter | null) => void;
-  setPlanEditorVisible: (visible: boolean) => void;
-}): void {
-  setEditingPlanChapter(chapter);
-  setPlanEditorVisible(true);
-}
+export function useChapterPlanEditor(projectId: string | null, refreshChapters: () => Promise<unknown>) {
+  const { chapterId, open, close, save } = useChapterDialogSession(projectId);
+  const [initial, setInitial] = useState<ChapterPlanEditorModalState | null>(null);
 
-export function closeChapterPlanEditor({
-  setEditingPlanChapter,
-  setPlanEditorVisible,
-}: {
-  setEditingPlanChapter: (chapter: Chapter | null) => void;
-  setPlanEditorVisible: (visible: boolean) => void;
-}): void {
-  setPlanEditorVisible(false);
-  setEditingPlanChapter(null);
-}
-
-export async function saveChapterPlan({
-  chapterId,
-  planData,
-  refreshChapters,
-  closePlanEditor,
-}: {
-  chapterId: string;
-  planData: ExpansionPlanData;
-  refreshChapters: () => Promise<unknown>;
-  closePlanEditor: () => void;
-}): Promise<void> {
-  try {
-    const response = await fetch(`/api/chapters/${chapterId}/expansion-plan`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(planData),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.detail || 'Save plan failed.');
+  const handleOpenPlanEditor = useCallback((chapter: Chapter) => {
+    if (chapter.project_id !== projectId) return;
+    try {
+      setInitial(buildChapterPlanEditorModalState(chapter));
+      open(chapter.id);
+    } catch {
+      message.error('Invalid chapter plan. The original plan was preserved.');
     }
+  }, [open, projectId]);
 
-    await refreshChapters();
-    message.success('Chapter plan saved.');
-    closePlanEditor();
-  } catch (error: unknown) {
-    const err = error as Error;
-    message.error('Save chapter plan failed: ' + (err.message || 'Unknown error'));
-    throw error;
-  }
+  const handleSavePlan = (plan: ChapterPlanUpdate) => save(async (session, isCurrent) => {
+    await chapterApi.updateExpansionPlan(session.chapterId, plan);
+    invalidateProjectCollectionFreshness('chapters', session.projectId);
+    if (isCurrent()) {
+      message.success('Chapter plan saved.');
+      close();
+    }
+    try {
+      await refreshChapters();
+    } catch {
+      if (useStore.getState().currentProject?.id === session.projectId) {
+        message.warning('Chapter plan was saved, but the chapter list could not be refreshed.');
+      }
+    }
+  });
+
+  return {
+    planEditorModalState: chapterId ? initial : null,
+    handleSavePlan,
+    handleOpenPlanEditor,
+    handleClosePlanEditor: close,
+  };
 }

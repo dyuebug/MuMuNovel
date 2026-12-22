@@ -759,6 +759,7 @@ pub(crate) async fn generate_and_persist_batch_chapter_content_with_candidate_ro
     chapter_id: &str,
     request: ChapterGenerationRuntimeRequest<'_>,
     batch_generation_contract_snapshot: Option<&GenerationContractSnapshotV1>,
+    attempt: &crate::services::chapter_batch_generation_runtime_state_service::chapter_commit::ChapterAttempt<'_>,
 ) -> Result<GeneratedChapterResult, String> {
     let context = load_generation_context(db, user_id, chapter_id)
         .await
@@ -773,9 +774,12 @@ pub(crate) async fn generate_and_persist_batch_chapter_content_with_candidate_ro
         None => None,
     };
 
-    context
-        .generate_and_persist_with_optional_contract(db, request, attempt_contract_snapshot)
-        .await
+    let (prompt, result, contract, audit) = context
+        .generate_candidate_with_optional_contract(request, attempt_contract_snapshot)
+        .await?;
+    crate::services::chapter_generation_history_persistence_service::persistence_owner::persist_generation_attempt(
+        db, &context.chapter_model, prompt, result, contract.as_ref(), audit.as_ref(), Some(attempt)
+    ).await
 }
 
 pub(crate) async fn generate_and_persist_single_chapter_content_with_candidate_route_gateway(

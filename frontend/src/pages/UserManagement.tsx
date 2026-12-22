@@ -36,6 +36,7 @@ import {
 import { adminApi } from '../services/modules/admin';
 import type { User } from '../types';
 import UserMenu from '../components/UserMenu';
+import RuntimeMetricsPanel from '../components/RuntimeMetricsPanel';
 import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { useDeferredMount } from '../hooks/useDeferredMount';
 import { designDisplayFont } from '../theme/themeConfig';
@@ -866,6 +867,8 @@ export default function UserManagement() {
             </Row>
           </div>
         </Card>
+
+        {users.length > 0 && <RuntimeMetricsPanel />}
 
         <Card
           bordered={false}

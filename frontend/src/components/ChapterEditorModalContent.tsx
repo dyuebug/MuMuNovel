@@ -1,3 +1,4 @@
+import { keepDraft } from '../features/chapters/editorDraft';
 import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card, Form, Input, Select, Space, Typography, message, theme } from 'antd';
 import type { FormInstance } from 'antd';
@@ -98,6 +99,7 @@ const calculatePartialRegenerateToolbarPosition = (
 
 export type ChapterEditorModalContentData = {
   editorForm: FormInstance<ChapterUpdate>;
+  editorSaving: boolean;
   handleEditorSubmit: (values: ChapterUpdate) => void | Promise<void>;
   isMobile: boolean;
   currentEditingChapter?: Chapter | null;
@@ -185,6 +187,7 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
   const {
     editorForm,
     handleEditorSubmit,
+    editorSaving,
     isMobile,
     currentEditingChapter,
     currentEditingCanGenerate,
@@ -252,11 +255,16 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
 
   const handleApplyPartialRegenerate = useCallback((newText: string, startPos: number, endPos: number) => {
     const currentContent = editorForm.getFieldValue('content') || '';
+    if (!currentEditingChapter || currentContent.substring(startPos, endPos) !== selectedTextForRegenerate) {
+      message.warning('原选区已变化，请重新选择后改写。');
+      return;
+    }
     const newContent = currentContent.substring(0, startPos) + newText + currentContent.substring(endPos);
     editorForm.setFieldsValue({ content: newContent });
     setPartialRegenerateModalVisible(false);
-    message.success('已应用重写内容');
-  }, [editorForm]);
+    keepDraft(currentEditingChapter, editorForm);
+    message.success('已应用到草稿，保存更改后写入正文。');
+  }, [currentEditingChapter, editorForm, selectedTextForRegenerate]);
 
   const handleTextSelection = useCallback(() => {
     const selection = window.getSelection();
@@ -426,7 +434,9 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
           };
 
   return (
-    <Form form={editorForm} layout="vertical" onFinish={handleEditorSubmit}>
+    <Form form={editorForm} layout="vertical" onFinish={handleEditorSubmit} disabled={editorSaving}
+      onValuesChange={() => { if (currentEditingChapter) keepDraft(currentEditingChapter, editorForm); }}>
+      <Form.Item name="expected_revision" hidden><input type="hidden" /></Form.Item>
       <Card
         size="small"
         style={{
@@ -771,11 +781,11 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
             <WorkflowEntryFallback
               eyebrow="Partial Regenerate"
               title="正在整理局部重写工作区"
-              message="系统正在恢复选中文本、改写范围与应用入口，原有局部重生成与写回逻辑保持不变。"
+              message="正在恢复选区和改写范围。改写结果可先应用到草稿。"
               tags={[
                 { label: '局部重写', color: 'orange' },
                 { label: '选区上下文恢复中', color: 'processing' },
-                { label: '应用逻辑保持原样', color: 'green' },
+                { label: '保存前可继续编辑', color: 'green' },
               ]}
             />
           )}
@@ -824,7 +834,7 @@ function ChapterEditorModalContent({ contentProps }: ChapterEditorModalContentPr
           )}
           <Space.Compact style={{ width: isMobile ? '100%' : 'auto' }} block={isMobile}>
             <Button onClick={onCloseEditor}>取消</Button>
-            <Button type="primary" htmlType="submit">保存更改</Button>
+            <Button type="primary" htmlType="submit" loading={editorSaving}>保存更改</Button>
           </Space.Compact>
         </div>
       </Form.Item>

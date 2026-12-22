@@ -171,11 +171,79 @@ pub(super) fn map_prepare_resume_runtime_state_error(
     }
 }
 
+// 分析前中断时复用已写入正文。完成后中断则从下一章继续，避免沿用上次的相对进度。
+pub(super) fn committed_resume_ids(
+    state: &ResumeBatchGenerationCommandState,
+    runtime: Option<&Value>,
+) -> Result<Option<Vec<String>>, ResumeBatchGenerationDomainError> {
+    use crate::services::chapter_batch_generation_runtime_state_service::chapter_commit::KEY;
+    let Some(runtime) = runtime else {
+        return Ok(None);
+    };
+    let pending = runtime.get(KEY).filter(|v| !v.is_null());
+    let (id, skip) = if let Some(commit) = pending {
+        (
+            commit["chapter_id"]
+                .as_str()
+                .ok_or(ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint)?,
+            0,
+        )
+    } else if let Some(last) = runtime["batch_last_completed_chapter_id"].as_str() {
+        (last, 1)
+    } else {
+        return Ok(None);
+    };
+    let ids = state.parsed_chapter_ids();
+    let pos = ids
+        .iter()
+        .position(|item| item == id)
+        .ok_or(ResumeBatchGenerationDomainError::BusinessCheckpointOutputOutOfScope)?;
+    let remaining = ids[pos + skip..].to_vec();
+    if remaining.is_empty() {
+        return Err(ResumeBatchGenerationDomainError::NoResumableChaptersFound);
+    }
+    Ok(Some(remaining))
+}
+
 async fn validate_batch_generation_business_checkpoint_for_resume(
     db: &DatabaseConnection,
     command_state: &ResumeBatchGenerationCommandState,
     snapshot: Option<&batch_generation_snapshot::Model>,
 ) -> Result<(), ResumeBatchGenerationDomainError> {
+    use crate::services::chapter_batch_generation_runtime_state_service::chapter_commit;
+    if let Some(commit) = snapshot
+        .and_then(|s| s.workflow_runtime_state.as_ref())
+        .and_then(|state| state.get(chapter_commit::KEY))
+        .filter(|v| !v.is_null())
+    {
+        let id = commit["chapter_id"]
+            .as_str()
+            .ok_or(ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint)?;
+        if !command_state
+            .parsed_chapter_ids()
+            .iter()
+            .any(|item| item == id)
+        {
+            return Err(ResumeBatchGenerationDomainError::BusinessCheckpointOutputOutOfScope);
+        }
+        let chapter = chapter::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .map_err(|_| {
+                ResumeBatchGenerationDomainError::Internal(
+                    "Failed to validate committed chapter".into(),
+                )
+            })?
+            .ok_or(ResumeBatchGenerationDomainError::BusinessCheckpointOutputMissing)?;
+        if chapter.project_id != command_state.project_id {
+            return Err(ResumeBatchGenerationDomainError::BusinessCheckpointOutputOutOfScope);
+        }
+        chapter_commit::verify(commit, &chapter).map_err(|_| {
+            ResumeBatchGenerationDomainError::PrerequisitesBlocked(
+                "Committed chapter changed or checkpoint is invalid".into(),
+            )
+        })?;
+    }
     let persisted_runtime_context =
         BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot.cloned());
     let checkpoint = match persisted_runtime_context.business_checkpoint_read() {
@@ -304,8 +372,15 @@ impl BatchGenerationResumeLaunchPersistencePlan {
                 .map_err(map_prepare_resume_runtime_state_error)?;
         validate_batch_generation_business_checkpoint_for_resume(db, &command_state, snapshot)
             .await?;
-        let execution =
-            ValidatedResumeExecutionPlan::from_command_state(db, user_id, &command_state).await?;
+        let execution = if let Some(ids) =
+            committed_resume_ids(&command_state, existing_workflow_runtime_state.as_ref())?
+        {
+            ResumeExecutionEligibilityPlan::Batch { chapter_ids: ids }
+                .validate_access_and_prerequisites(db, user_id)
+                .await?
+        } else {
+            ValidatedResumeExecutionPlan::from_command_state(db, user_id, &command_state).await?
+        };
 
         Self::prepare_from_validated_execution(
             db,

@@ -110,6 +110,7 @@ struct ApplyPartialRegenerateRequest {
 }
 
 pub(crate) enum ApplyPartialRegenerateError {
+    Conflict,
     EmptyContent,
     WorkflowMetaText,
     InvalidRange,
@@ -225,11 +226,14 @@ async fn apply_owned_partial_regenerate_payload(
     chapter_id: &str,
     user_id: &str,
     request: ApplyPartialRegenerateRequest,
+    expected_revision: Option<&str>,
 ) -> Result<Value, ApplyPartialRegenerateError> {
     let chapter = load_accessible_chapter(db, chapter_id, user_id)
         .await
         .map_err(ApplyPartialRegenerateError::Chapter)?;
 
+    crate::services::chapter_service::check_revision(&chapter, expected_revision)
+        .map_err(|_| ApplyPartialRegenerateError::Conflict)?;
     apply_partial_regenerate_payload(
         db,
         chapter_id,
@@ -258,10 +262,11 @@ async fn apply_partial_regenerate_payload(
         db,
         chapter_id,
         user_id,
-        None,
-        Some(&new_content),
-        None,
-        None,
+        crate::services::chapter_service::ChapterEdit {
+            content: Some(&new_content),
+            expected_revision: Some(&crate::services::chapter_service::revision(chapter)),
+            ..Default::default()
+        },
     )
     .await
     {
@@ -275,7 +280,12 @@ async fn apply_partial_regenerate_payload(
         Ok(None) => Err(ApplyPartialRegenerateError::Chapter(
             LoadAccessibleChapterError::NotFoundOrAccessDenied,
         )),
-        Err(error) => Err(ApplyPartialRegenerateError::Internal(error)),
+        Err(crate::services::chapter_service::WriteError::Storage(error)) => {
+            Err(ApplyPartialRegenerateError::Internal(error))
+        }
+        Err(crate::services::chapter_service::WriteError::Conflict) => {
+            Err(ApplyPartialRegenerateError::Conflict)
+        }
     }
 }
 
@@ -588,12 +598,21 @@ async fn apply_partial_regenerate(
     Extension(db): Extension<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(chapter_id): Path<String>,
-    Json(body): Json<ApplyPartialRegenerateRouteRequest>,
+    Json(super::chapter_crud_routes::Versioned {
+        body,
+        expected_revision,
+    }): Json<super::chapter_crud_routes::Versioned<ApplyPartialRegenerateRouteRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let request = build_apply_partial_regenerate_request_from_route_payload(body);
-    let payload = apply_owned_partial_regenerate_payload(&db, &chapter_id, &claims.sub, request)
-        .await
-        .map_err(map_apply_partial_regenerate_error)?;
+    let payload = apply_owned_partial_regenerate_payload(
+        &db,
+        &chapter_id,
+        &claims.sub,
+        request,
+        expected_revision.as_deref(),
+    )
+    .await
+    .map_err(map_apply_partial_regenerate_error)?;
     Ok(Json(payload))
 }
 

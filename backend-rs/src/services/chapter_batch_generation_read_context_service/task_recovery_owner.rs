@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
-use sea_orm::{ActiveModelTrait, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde_json::{json, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
@@ -99,7 +99,9 @@ pub(crate) fn resolve_generation_task_auto_recovery_error_with_snapshot(
             }
         }
     } else if task.status == "pending" {
-        if let Some(created_at) = task.created_at {
+        // 恢复沿用原任务 ID 和创建时间，快照记录本轮重新排队的时间。
+        let queued_at = task.created_at.max(snapshot.and_then(|row| row.updated_at));
+        if let Some(created_at) = queued_at {
             if now - created_at
                 > ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES)
             {
@@ -140,23 +142,43 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
     task: batch_generation_task::Model,
     snapshot: Option<&batch_generation_snapshot::Model>,
 ) -> Result<(batch_generation_task::Model, bool), String> {
+    if resolve_generation_task_auto_recovery_error_with_snapshot(
+        &task,
+        snapshot,
+        Utc::now().naive_utc(),
+    )
+    .is_none()
+    {
+        return Ok((task, false));
+    }
+
+    // 读取与超时处理之间可能发生了提交、取消或恢复。按写入方的顺序先锁任务再读快照。
+    let tx = db.begin().await.map_err(|e| e.to_string())?;
+    let current = batch_generation_task::Entity::find_by_id(&task.id)
+        .lock_exclusive()
+        .one(&tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|row| row.user_id == task.user_id && row.project_id == task.project_id)
+        .ok_or_else(|| "Generation task no longer available".to_string())?;
+    let latest = load_chapter_generation_snapshot(&tx, &task.id).await?;
     let now = Utc::now().naive_utc();
     let Some(error_message) =
-        resolve_generation_task_auto_recovery_error_with_snapshot(&task, snapshot, now)
+        resolve_generation_task_auto_recovery_error_with_snapshot(&current, latest.as_ref(), now)
     else {
-        return Ok((task, false));
+        return Ok((current, false));
     };
-
-    let mut active: batch_generation_task::ActiveModel = task.clone().into();
+    let mut active: batch_generation_task::ActiveModel = current.into();
     active.status = sea_orm::Set("failed".to_string());
     active.error_message = sea_orm::Set(Some(error_message));
     active.completed_at = sea_orm::Set(Some(now));
 
-    active
-        .update(db)
+    let updated = active
+        .update(&tx)
         .await
-        .map(|updated| (updated, true))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok((updated, true))
 }
 
 pub(crate) async fn recover_generation_task_if_needed(

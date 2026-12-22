@@ -1,7 +1,6 @@
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
 };
 use serde_json::{json, Value};
 
@@ -304,7 +303,7 @@ impl BatchGenerationQueuedSnapshotPlan {
 
     pub(crate) async fn persist(
         self,
-        db: &DatabaseConnection,
+        db: &impl ConnectionTrait,
         task_id: &str,
     ) -> Result<(), String> {
         upsert_batch_generation_runtime_snapshot(db, task_id, self.runtime_state).await
@@ -334,7 +333,7 @@ impl BatchGenerationResumeSnapshotPlan {
         &self.runtime_state
     }
 
-    async fn persist_replace(self, db: &DatabaseConnection, task_id: &str) -> Result<(), String> {
+    async fn persist_replace(self, db: &impl ConnectionTrait, task_id: &str) -> Result<(), String> {
         persist_batch_generation_runtime_snapshot_replace(db, task_id, self.runtime_state).await
     }
 }
@@ -617,6 +616,8 @@ pub(crate) async fn cancel_owned_batch_generation_runtime_command(
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BatchGenerationResumeResetPersistencePlan {
     batch_id: String,
+    expected_status: String,
+    expected_completed_at: Option<chrono::NaiveDateTime>,
     total_chapters: i32,
     reset_semantics: ResumeResetSemantics,
     resume_checkpoint: Value,
@@ -643,6 +644,8 @@ impl BatchGenerationResumeResetPersistencePlan {
             .build_resume_checkpoint_with_seed(task.total_chapters, runtime_state_seed);
         Self {
             batch_id: task.batch_id.clone(),
+            expected_status: task.status.clone(),
+            expected_completed_at: task.completed_at,
             total_chapters: task.total_chapters,
             task_reset_plan: BatchGenerationResumeTaskResetMutationPlan::from_reset_semantics(
                 task.total_chapters,
@@ -815,6 +818,8 @@ impl BatchGenerationResumeResetPersistencePlan {
         );
         Self {
             batch_id,
+            expected_status: "failed".to_owned(),
+            expected_completed_at: None,
             total_chapters,
             reset_semantics,
             resume_checkpoint,
@@ -824,19 +829,29 @@ impl BatchGenerationResumeResetPersistencePlan {
     }
 
     pub(crate) async fn persist(self, db: &DatabaseConnection) -> Result<(), String> {
-        let BatchGenerationResumeResetPersistencePlan {
-            batch_id,
-            task_reset_plan,
-            resume_snapshot_plan,
-            ..
-        } = self;
-        let mut active = batch_generation_task::ActiveModel {
-            id: Set(batch_id.clone()),
-            ..Default::default()
-        };
-        task_reset_plan.apply_to_active_model(&mut active, Utc::now().naive_utc());
-
-        active.update(db).await.map_err(|error| error.to_string())?;
-        resume_snapshot_plan.persist_replace(db, &batch_id).await
+        let mut active = batch_generation_task::ActiveModel::default();
+        self.task_reset_plan
+            .apply_to_active_model(&mut active, Utc::now().naive_utc());
+        let txn = db.begin().await.map_err(|error| error.to_string())?;
+        let update = batch_generation_task::Entity::update_many()
+            .set(active)
+            .filter(batch_generation_task::Column::Id.eq(&self.batch_id))
+            .filter(batch_generation_task::Column::Status.eq(self.expected_status))
+            // 同一任务恢复后可能再次失败，旧命令不能重置新一轮的检查点。
+            .filter(match self.expected_completed_at {
+                Some(time) => batch_generation_task::Column::CompletedAt.eq(time),
+                None => batch_generation_task::Column::CompletedAt.is_null(),
+            })
+            .filter(batch_generation_task::Column::Status.is_in(["failed", "cancelled"]))
+            .exec(&txn)
+            .await
+            .map_err(|error| error.to_string())?;
+        if update.rows_affected != 1 {
+            return Err("Batch generation task changed before resume".into());
+        }
+        self.resume_snapshot_plan
+            .persist_replace(&txn, &self.batch_id)
+            .await?;
+        txn.commit().await.map_err(|error| error.to_string())
     }
 }

@@ -129,6 +129,7 @@ export const createChapterPartialRegenerationApi = (
   },
 
   applyPartialRegenerate: (chapterId: string, data: {
+    expected_revision: string;
     new_text: string;
     start_position: number;
     end_position: number;

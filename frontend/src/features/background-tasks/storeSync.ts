@@ -1,5 +1,6 @@
 import { useBackgroundTaskStore } from '../../store/backgroundTasks';
 import { useStore } from '../../store';
+import { captureTaskReadGuard } from './trackedResponseGuard';
 import type { AnalysisTask } from '../../types';
 import type {
   BackgroundTaskListResponse,
@@ -79,6 +80,10 @@ export const syncBackgroundTaskUpdateToStore = (
   port.upsertTask(task);
   return task;
 };
+
+export const captureChapterTaskReadGuard = () => captureTaskReadGuard(
+  () => useBackgroundTaskStore.getState().tasks,
+);
 
 export const syncChapterTaskToStore = (
   input: ChapterTaskStoreUpdateInput,

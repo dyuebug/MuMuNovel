@@ -101,7 +101,7 @@ pub(crate) fn validate_novel_autopilot_task_payload(
 }
 
 pub async fn create_queued_autopilot_invocation_audit(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     record: &TaskRecord,
     payload: &Value,
 ) -> Result<(), AutopilotInvocationAuditError> {

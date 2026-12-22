@@ -61,6 +61,30 @@ test.describe('batch generation restore runtime', () => {
     expect(source).not.toMatch(/\bconsole\b/);
   });
 
+  test('requeries after revisiting the project and rejects the earlier store update', async () => {
+    const guards: Array<() => boolean> = [];
+    const events: string[] = [];
+    let active = true;
+    let release: (value: BatchGenerationActiveTaskLookup) => void;
+    const delayed = new Promise<BatchGenerationActiveTaskLookup>((resolve) => { release = resolve; });
+    const runtime = createBatchGenerationRestoreRuntime({
+      getActiveBatchGenerateTask: async (_projectId, guard) => {
+        guards.push(guard);
+        return guards.length === 1 ? delayed : { has_active_task: false, task: null };
+      },
+      reportError: () => events.push('error'),
+      showRestoredMessage: () => events.push('restored'),
+    });
+    const old = runtime.restoreActiveTask(createOptions(events, { isRestoreSessionActive: () => active }));
+    active = false;
+    await runtime.restoreActiveTask(createOptions(events));
+    expect(guards).toHaveLength(2);
+    expect(guards[0]()).toBe(false);
+    release!(ACTIVE_TASK);
+    await old;
+    expect(events).toEqual([]);
+  });
+
   test('restores active task state in a deterministic order', async () => {
     const events: string[] = [];
     const runtime = createBatchGenerationRestoreRuntime({

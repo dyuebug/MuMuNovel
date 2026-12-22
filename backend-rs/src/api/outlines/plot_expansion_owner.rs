@@ -17,7 +17,9 @@ use crate::services::generation_contract_service::GenerationIntentKind;
 use crate::services::generation_execution_audit_service::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
 };
-use crate::services::outline_expansion_generation_service::default_outline_plan_ending_type;
+use crate::services::outline_expansion_generation_service::{
+    build_expansion_prompt_fields, default_outline_plan_ending_type,
+};
 use crate::services::outline_service::OutlineService;
 use crate::services::prompt_template_service::PromptTemplateService;
 use crate::services::role_model_policy_service::ResolvedRoleModelPolicyV1;
@@ -253,105 +255,17 @@ async fn build_outline_context(
     })
 }
 
-struct OutlinePromptFields<'a> {
-    project_model: &'a project::Model,
-    outline_model: &'a outline::Model,
-    characters_info: &'a str,
-    context_info: &'a str,
-    expansion_strategy: &'a str,
-    target_chapter_count: usize,
-    previous_context: Option<&'a str>,
-    start_index: Option<usize>,
-    end_index: Option<usize>,
-}
-
-fn build_prompt_fields(input: OutlinePromptFields<'_>) -> HashMap<String, String> {
-    let OutlinePromptFields {
-        project_model,
-        outline_model,
-        characters_info,
-        context_info,
-        expansion_strategy,
-        target_chapter_count,
-        previous_context,
-        start_index,
-        end_index,
-    } = input;
-    let mut params = HashMap::new();
-    params.insert("project_title".into(), project_model.title.clone());
-    params.insert(
-        "project_genre".into(),
-        project_model
-            .genre
-            .clone()
-            .unwrap_or_else(|| "通用".to_string()),
-    );
-    params.insert(
-        "project_theme".into(),
-        project_model
-            .theme
-            .clone()
-            .unwrap_or_else(|| "未设定".to_string()),
-    );
-    params.insert(
-        "project_narrative_perspective".into(),
-        project_model
-            .narrative_perspective
-            .clone()
-            .unwrap_or_else(|| "第三人称".to_string()),
-    );
-    params.insert(
-        "project_world_time_period".into(),
-        project_model
-            .world_time_period
-            .clone()
-            .unwrap_or_else(|| "未设定".to_string()),
-    );
-    params.insert(
-        "project_world_location".into(),
-        project_model
-            .world_location
-            .clone()
-            .unwrap_or_else(|| "未设定".to_string()),
-    );
-    params.insert(
-        "project_world_atmosphere".into(),
-        project_model
-            .world_atmosphere
-            .clone()
-            .unwrap_or_else(|| "未设定".to_string()),
-    );
-    params.insert("characters_info".into(), characters_info.to_string());
-    params.insert(
-        "outline_order_index".into(),
-        outline_model.order_index.unwrap_or_default().to_string(),
-    );
-    params.insert("outline_title".into(), outline_model.title.clone());
-    params.insert(
-        "outline_content".into(),
-        outline_model.content.clone().unwrap_or_default(),
-    );
-    params.insert("context_info".into(), context_info.to_string());
-    params.insert(
-        "strategy_instruction".into(),
-        expansion_strategy.to_string(),
-    );
-    params.insert(
-        "target_chapter_count".into(),
-        target_chapter_count.to_string(),
-    );
-    params.insert("scene_instruction".into(), String::new());
-    params.insert("scene_field".into(), String::new());
-    if let Some(previous_context) = previous_context {
-        params.insert("previous_context".into(), previous_context.to_string());
+fn add_batch_context(
+    params: &mut HashMap<String, String>,
+    previous: &str,
+    start: usize,
+    end: usize,
+) {
+    if !previous.is_empty() {
+        params.insert("previous_context".into(), previous.to_owned());
     }
-    if let Some(start_index) = start_index {
-        params.insert("start_index".into(), start_index.to_string());
-    }
-    if let Some(end_index) = end_index {
-        params.insert("end_index".into(), end_index.to_string());
-    }
-    params
+    params.insert("start_index".into(), start.to_string());
+    params.insert("end_index".into(), end.to_string());
 }
 
 fn parse_chapter_plans(ai_response: &str, outline_id: &str, outline_title: &str) -> Vec<Value> {
@@ -588,21 +502,20 @@ impl<'a> PlotExpansionService<'a> {
                 )
             };
 
-            let mut params = build_prompt_fields(OutlinePromptFields {
+            let mut params = build_expansion_prompt_fields(
                 project_model,
                 outline_model,
-                characters_info: &characters_info,
-                context_info: &context_info,
+                &characters_info,
+                &context_info,
                 expansion_strategy,
-                target_chapter_count: current_batch_size,
-                previous_context: if previous_context.is_empty() {
-                    None
-                } else {
-                    Some(previous_context.as_str())
-                },
-                start_index: Some(current_start_index),
-                end_index: Some(current_end_index),
-            });
+                current_batch_size,
+            );
+            add_batch_context(
+                &mut params,
+                &previous_context,
+                current_start_index,
+                current_end_index,
+            );
             let template_key = if single_batch && total_batches == 1 {
                 "OUTLINE_EXPAND_SINGLE"
             } else {
@@ -611,10 +524,6 @@ impl<'a> PlotExpansionService<'a> {
             params.insert(
                 "enable_scene_analysis".into(),
                 enable_scene_analysis.to_string(),
-            );
-            params.insert(
-                "target_chapter_count".into(),
-                current_batch_size.to_string(),
             );
             let template = PromptTemplateService::system_template_info(template_key)
                 .ok_or_else(|| format!("找不到提示词模板: {}", template_key))?;
@@ -1126,6 +1035,22 @@ pub(super) fn create_tracked_plot_expansion_service<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_context_only_adds_range_and_nonempty_previous_text() {
+        for previous in ["", "上一节"] {
+            let mut params =
+                std::collections::HashMap::from([("target_chapter_count".into(), "2".into())]);
+            super::add_batch_context(&mut params, previous, 3, 4);
+            assert_eq!(params["target_chapter_count"], "2");
+            assert_eq!(params["start_index"], "3");
+            assert_eq!(params["end_index"], "4");
+            assert_eq!(
+                params.get("previous_context").map(String::as_str),
+                (!previous.is_empty()).then_some(previous)
+            );
+        }
+    }
+
     use chrono::NaiveDateTime;
     use serde_json::{json, Value};
 
@@ -1137,10 +1062,7 @@ mod tests {
     use crate::services::generation_execution_audit_service::{
         build_generation_execution_audit, GENERATION_EXECUTION_AUDIT_SCHEMA_VERSION,
     };
-    use crate::services::role_model_policy_service::{
-        GenerationRole, ModelSelectionSource, ResolvedRoleModelPolicyV1,
-        ROLE_MODEL_POLICY_SCHEMA_VERSION,
-    };
+    use crate::services::role_model_policy_service::GenerationRole;
 
     use super::{
         attach_generation_execution_audit, build_characters_info,
@@ -1159,17 +1081,7 @@ mod tests {
         actual_model: &str,
         outcome: AIExecutionOutcome,
     ) -> crate::services::generation_execution_audit_service::GenerationExecutionAuditV1 {
-        let policy = ResolvedRoleModelPolicyV1 {
-            role: GenerationRole::Planner,
-            policy_schema_version: ROLE_MODEL_POLICY_SCHEMA_VERSION.to_string(),
-            policy_digest: "planner-policy-digest".to_string(),
-            requested_provider: Some("openai".to_string()),
-            requested_model: Some("planner-requested".to_string()),
-            resolved_provider: "openai".to_string(),
-            resolved_model: "planner-resolved".to_string(),
-            provider_source: ModelSelectionSource::GlobalSettings,
-            model_source: ModelSelectionSource::RoleOverride,
-        };
+        let policy = super::super::tests::planner_policy();
         let execution = AIExecutionTraceV1 {
             schema_version: AI_EXECUTION_TRACE_SCHEMA_VERSION.to_string(),
             requested_provider: "openai".to_string(),

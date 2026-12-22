@@ -334,7 +334,6 @@ mod tests {
         SingleChapterGenerationTarget, MIN_SINGLE_GENERATION_TARGET_WORD_COUNT,
     };
     use crate::models::{batch_generation_task, chapter};
-    use crate::services::chapter_generation_execution_contract_service::PreparedGenerationExecutionConfig;
     use crate::services::chapter_generation_execution_contract_service::{
         build_generation_execution_config_owner_contract,
         build_single_generation_execution_contract_owner_contract,
@@ -343,16 +342,11 @@ mod tests {
     };
     use crate::services::chapter_generation_prompt_service::{
         build_prompt_context_provider_owner_contract, build_quality_profile_owner_contract,
-        PromptContextProviderPayload,
     };
-    use crate::services::chapter_quality_metrics_query_service::ChapterQualityMetricsFragments;
+    use crate::services::chapter_generation_test_support as fixtures;
     use crate::services::chapter_single_generation_runtime_restore_workflow_service::PreparedSingleChapterGenerationRestoredRuntimeLaunch;
-    use crate::services::chapter_single_generation_runtime_seed_service::{
-        build_single_generation_runtime_launch_input_from_request_runtime_state,
-        RestoredSingleGenerationRuntimeState,
-    };
+    use crate::services::chapter_single_generation_runtime_seed_service::build_single_generation_runtime_launch_input_from_request_runtime_state;
     use crate::services::chapter_single_generation_runtime_state_service::SingleGenerationRuntimeLaunchInput;
-    use chrono::Utc;
     use serde_json::json;
 
     #[test]
@@ -510,24 +504,6 @@ mod tests {
         );
     }
 
-    fn prerequisite_test_chapter(chapter_number: i32, content: Option<&str>) -> chapter::Model {
-        chapter::Model {
-            id: format!("chapter-{chapter_number}"),
-            project_id: "project-1".to_string(),
-            chapter_number,
-            title: format!("第{chapter_number}章"),
-            content: content.map(str::to_string),
-            summary: None,
-            word_count: 0,
-            status: "draft".to_string(),
-            outline_id: None,
-            sub_index: 0,
-            expansion_plan: None,
-            created_at: Utc::now().naive_utc(),
-            updated_at: None,
-        }
-    }
-
     #[test]
     fn should_publish_chapter_generation_prerequisite_owner_contract() {
         let contract = build_chapter_generation_prerequisite_owner_contract();
@@ -616,9 +592,9 @@ mod tests {
     #[test]
     fn should_keep_incomplete_previous_chapter_message_contract() {
         let previous_chapters = vec![
-            prerequisite_test_chapter(1, Some("第一章正文")),
-            prerequisite_test_chapter(2, None),
-            prerequisite_test_chapter(3, Some("   ")),
+            fixtures::prerequisite_test_chapter(1, Some("第一章正文")),
+            fixtures::prerequisite_test_chapter(2, None),
+            fixtures::prerequisite_test_chapter(3, Some("   ")),
         ];
         let incomplete_numbers = previous_chapters
             .iter()
@@ -1098,23 +1074,7 @@ mod tests {
                 story_repair_targets: Vec::new(),
                 story_preserve_strengths: Vec::new(),
             },
-            execution_config: PreparedGenerationExecutionConfig {
-                ai_config: crate::ai::AIConfig::default(),
-                provider_payload: PromptContextProviderPayload {
-                    recent_chapters_context: String::new(),
-                    previous_chapter_summary: String::new(),
-                    chapter_careers: "[]".to_string(),
-                    characters_info: "[]".to_string(),
-                    foreshadow_reminders: "[]".to_string(),
-                    relevant_memories: "[]".to_string(),
-                    research_query: String::new(),
-                    research_assets: "[]".to_string(),
-                    external_assets: "[]".to_string(),
-                    reference_assets: "[]".to_string(),
-                    mcp_references: String::new(),
-                },
-                role_policy_context: None,
-            },
+            execution_config: fixtures::execution_config(),
         };
 
         assert_eq!(execution_input.target_word_count, 2600);
@@ -1137,19 +1097,10 @@ mod tests {
     #[test]
     fn should_keep_single_chapter_generation_target_projection_contract() {
         let chapter_model = chapter::Model {
-            id: "chapter-7".to_string(),
-            project_id: "project-1".to_string(),
-            chapter_number: 7,
             title: "Seven".to_string(),
-            content: Some("content".to_string()),
             summary: Some("summary".to_string()),
             word_count: 1200,
-            status: "draft".to_string(),
-            outline_id: None,
-            sub_index: 0,
-            expansion_plan: None,
-            created_at: Utc::now().naive_utc(),
-            updated_at: None,
+            ..fixtures::prerequisite_test_chapter(7, Some("content"))
         };
 
         let target = SingleChapterGenerationTarget::from_model(&chapter_model);
@@ -1191,23 +1142,7 @@ mod tests {
         let execution_input = SingleChapterGenerationExecutionInput {
             target_word_count: 2200,
             compat_options: request.compat_options_with_web_research_default(false),
-            execution_config: PreparedGenerationExecutionConfig {
-                ai_config: crate::ai::AIConfig::default(),
-                provider_payload: PromptContextProviderPayload {
-                    recent_chapters_context: String::new(),
-                    previous_chapter_summary: String::new(),
-                    chapter_careers: "[]".to_string(),
-                    characters_info: "[]".to_string(),
-                    foreshadow_reminders: "[]".to_string(),
-                    relevant_memories: "[]".to_string(),
-                    research_query: String::new(),
-                    research_assets: "[]".to_string(),
-                    external_assets: "[]".to_string(),
-                    reference_assets: "[]".to_string(),
-                    mcp_references: String::new(),
-                },
-                role_policy_context: None,
-            },
+            execution_config: fixtures::execution_config(),
         };
 
         assert_eq!(request.style_id, Some(7));
@@ -1314,23 +1249,7 @@ mod tests {
                     story_repair_targets: Vec::new(),
                     story_preserve_strengths: Vec::new(),
                 },
-                execution_config: PreparedGenerationExecutionConfig {
-                    ai_config: crate::ai::AIConfig::default(),
-                    provider_payload: PromptContextProviderPayload {
-                        recent_chapters_context: String::new(),
-                        previous_chapter_summary: String::new(),
-                        chapter_careers: "[]".to_string(),
-                        characters_info: "[]".to_string(),
-                        foreshadow_reminders: "[]".to_string(),
-                        relevant_memories: "[]".to_string(),
-                        research_query: String::new(),
-                        research_assets: "[]".to_string(),
-                        external_assets: "[]".to_string(),
-                        reference_assets: "[]".to_string(),
-                        mcp_references: String::new(),
-                    },
-                    role_policy_context: None,
-                },
+                execution_config: fixtures::execution_config(),
             },
         };
         let restored_launch = PreparedSingleChapterGenerationRestoredRuntimeLaunch::from_parts(
@@ -1400,23 +1319,7 @@ mod tests {
             "user-9",
             2800,
             &request_runtime_state,
-            PreparedGenerationExecutionConfig {
-                ai_config: crate::ai::AIConfig::default(),
-                provider_payload: PromptContextProviderPayload {
-                    recent_chapters_context: String::new(),
-                    previous_chapter_summary: String::new(),
-                    chapter_careers: "[]".to_string(),
-                    characters_info: "[]".to_string(),
-                    foreshadow_reminders: "[]".to_string(),
-                    relevant_memories: "[]".to_string(),
-                    research_query: String::new(),
-                    research_assets: "[]".to_string(),
-                    external_assets: "[]".to_string(),
-                    reference_assets: "[]".to_string(),
-                    mcp_references: String::new(),
-                },
-                role_policy_context: None,
-            },
+            fixtures::execution_config(),
         );
 
         assert_eq!(runtime_input.chapter_id, "chapter-9");
@@ -1458,52 +1361,8 @@ mod tests {
             },
             Some("gpt-4.1".to_string()),
         );
-        let execution_input = SingleChapterGenerationExecutionInput {
-            target_word_count: 2400,
-            compat_options: request_runtime_state.compat_options.clone(),
-            execution_config: PreparedGenerationExecutionConfig {
-                ai_config: crate::ai::AIConfig::default(),
-                provider_payload: PromptContextProviderPayload {
-                    recent_chapters_context: String::new(),
-                    previous_chapter_summary: String::new(),
-                    chapter_careers: "[]".to_string(),
-                    characters_info: "[]".to_string(),
-                    foreshadow_reminders: "[]".to_string(),
-                    relevant_memories: "[]".to_string(),
-                    research_query: String::new(),
-                    research_assets: "[]".to_string(),
-                    external_assets: "[]".to_string(),
-                    reference_assets: "[]".to_string(),
-                    mcp_references: String::new(),
-                },
-                role_policy_context: None,
-            },
-        };
-        let restored_runtime_state = RestoredSingleGenerationRuntimeState::from_quality_fragments(
-            json!({
-                "phase": "pending",
-                "status": "pending",
-                "chapter_id": "chapter-9"
-            }),
-            &request_runtime_state,
-            ChapterQualityMetricsFragments {
-                latest_quality_metrics: Some(json!({"overall_score": 84})),
-                history_id: None,
-                generated_at: None,
-                quality_metrics_summary: Some(json!({
-                    "chapter_count": 2,
-                    "repair_guidance": {
-                        "summary": "restored summary"
-                    }
-                })),
-                quality_metrics_history: Some(json!([
-                    {"overall_score": 80},
-                    {"overall_score": 84}
-                ])),
-                quality_metrics_summary_state: Some(json!({"chapter_count": 2})),
-            },
-            None,
-        );
+        let (restored_runtime_state, execution_input) =
+            fixtures::restored_inputs(&request_runtime_state);
 
         assert_eq!(
             restored_runtime_state.request_runtime_state(),

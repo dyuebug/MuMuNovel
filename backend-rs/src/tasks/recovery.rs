@@ -5,145 +5,15 @@ use crate::tasks::checkpoint::touch_checkpoint_at;
 use crate::tasks::registry::TaskRegistry;
 use crate::tasks::types::{TaskRecord, TaskStatus};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskRecoveryPolicy {
-    Restartable,
-    CheckpointResumable,
-    ManualConfirmation,
-    NonResumable,
-}
-
-impl TaskRecoveryPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Restartable => "restartable",
-            Self::CheckpointResumable => "checkpoint_resumable",
-            Self::ManualConfirmation => "manual_confirmation",
-            Self::NonResumable => "non_resumable",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskRecoveryPolicyEntry {
-    pub task_type: &'static str,
-    pub policy: TaskRecoveryPolicy,
-}
-
-pub const TASK_RECOVERY_POLICIES: &[TaskRecoveryPolicyEntry] = &[
-    TaskRecoveryPolicyEntry {
-        task_type: "novel_autopilot",
-        policy: TaskRecoveryPolicy::NonResumable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "novel_book_autopilot",
-        policy: TaskRecoveryPolicy::CheckpointResumable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "chapter_analysis",
-        policy: TaskRecoveryPolicy::Restartable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "inspiration_generate_options",
-        policy: TaskRecoveryPolicy::Restartable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "inspiration_refine_options",
-        policy: TaskRecoveryPolicy::Restartable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "inspiration_quick_generate",
-        policy: TaskRecoveryPolicy::Restartable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "polish_text",
-        policy: TaskRecoveryPolicy::Restartable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "chapters_batch_generate",
-        policy: TaskRecoveryPolicy::CheckpointResumable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "chapter_single_generate",
-        policy: TaskRecoveryPolicy::CheckpointResumable,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "chapter_regenerate",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "chapter_partial_regenerate",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "book_import_apply",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "book_import_retry_failed_steps",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "polish_batch",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "careers_generate_system",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "character_generate",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "organization_generate",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "world_regenerate",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "outline_generate",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "outline_expand",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "outline_batch_expand",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "wizard_world_building",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "wizard_career_system",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "wizard_characters",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-    TaskRecoveryPolicyEntry {
-        task_type: "wizard_outline",
-        policy: TaskRecoveryPolicy::ManualConfirmation,
-    },
-];
+pub use super::catalog::TaskRecoveryPolicy;
 
 #[cfg(test)]
 pub fn has_explicit_recovery_policy(task_type: &str) -> bool {
-    TASK_RECOVERY_POLICIES
-        .iter()
-        .any(|entry| entry.task_type == task_type)
+    super::catalog::definition_for(task_type).is_some()
 }
 
 pub fn recovery_policy_for(task_type: &str) -> TaskRecoveryPolicy {
-    TASK_RECOVERY_POLICIES
-        .iter()
-        .find(|entry| entry.task_type == task_type)
+    super::catalog::definition_for(task_type)
         .map(|entry| entry.policy)
         .unwrap_or(TaskRecoveryPolicy::NonResumable)
 }
@@ -216,6 +86,41 @@ fn recovery_projection(
     }
 }
 
+pub(super) fn project_orphan(task: &mut TaskRecord) {
+    let policy = recovery_policy_for(&task.task_type);
+    let projection = recovery_projection(task, policy);
+    let checkpoint_for_merge = task
+        .checkpoint
+        .as_ref()
+        .filter(|checkpoint| checkpoint.is_object());
+    let now = Utc::now();
+    let new_checkpoint = touch_checkpoint_at(
+        checkpoint_for_merge,
+        "orphan_recovery",
+        Some(task.progress),
+        Some(projection.message),
+        Some(&serde_json::json!({
+            "recovery_policy": policy.as_str(),
+            "terminal_reason": projection.terminal_reason,
+            "can_resume": projection.can_resume,
+            "review_required": projection.review_required,
+            "has_result": task.result.is_some(),
+        })),
+        now,
+    );
+
+    task.status = TaskStatus::Failed;
+    task.error = Some(projection.error.into());
+    task.message = projection.message.into();
+    task.terminal_reason = Some(projection.terminal_reason.into());
+    task.terminal_label = Some(projection.terminal_label.into());
+    task.review_required = Some(projection.review_required);
+    task.can_resume = Some(projection.can_resume);
+    task.completed_at = Some(now);
+    task.updated_at = now;
+    task.checkpoint = Some(new_checkpoint);
+}
+
 async fn recover_orphan_task(
     registry: &TaskRegistry,
     task_id: &str,
@@ -223,44 +128,7 @@ async fn recover_orphan_task(
     // 重启后原执行上下文已丢失：仅为仍活跃的任务写失败诊断，不直接重放业务。
     // 可恢复性由任务策略决定，update_if 防止覆盖并发完成的终态。
     let recovered = registry
-        .update_if(
-            task_id,
-            |task| task.status.is_active(),
-            |task| {
-                let policy = recovery_policy_for(&task.task_type);
-                let projection = recovery_projection(task, policy);
-                let checkpoint_for_merge = task
-                    .checkpoint
-                    .as_ref()
-                    .filter(|checkpoint| checkpoint.is_object());
-                let now = Utc::now();
-                let new_checkpoint = touch_checkpoint_at(
-                    checkpoint_for_merge,
-                    "orphan_recovery",
-                    Some(task.progress),
-                    Some(projection.message),
-                    Some(&serde_json::json!({
-                        "recovery_policy": policy.as_str(),
-                        "terminal_reason": projection.terminal_reason,
-                        "can_resume": projection.can_resume,
-                        "review_required": projection.review_required,
-                        "has_result": task.result.is_some(),
-                    })),
-                    now,
-                );
-
-                task.status = TaskStatus::Failed;
-                task.error = Some(projection.error.into());
-                task.message = projection.message.into();
-                task.terminal_reason = Some(projection.terminal_reason.into());
-                task.terminal_label = Some(projection.terminal_label.into());
-                task.review_required = Some(projection.review_required);
-                task.can_resume = Some(projection.can_resume);
-                task.completed_at = Some(now);
-                task.updated_at = now;
-                task.checkpoint = Some(new_checkpoint);
-            },
-        )
+        .update_if(task_id, |task| task.status.is_active(), project_orphan)
         .await?;
     let policy = recovery_policy_for(&recovered.task_type);
 
@@ -268,13 +136,7 @@ async fn recover_orphan_task(
 }
 
 pub async fn recover_orphan_tasks(registry: &TaskRegistry) -> usize {
-    let orphan_task_ids: Vec<_> = registry
-        .all_records()
-        .await
-        .into_iter()
-        .filter(|record| record.status.is_active())
-        .map(|record| record.task_id)
-        .collect();
+    let orphan_task_ids = registry.active_task_ids().await;
 
     if orphan_task_ids.is_empty() {
         info!("No orphan tasks found");
@@ -312,8 +174,9 @@ mod tests {
 
     use super::{
         has_explicit_recovery_policy, recover_orphan_task, recover_orphan_tasks,
-        recovery_policy_for, recovery_projection, TaskRecoveryPolicy, TASK_RECOVERY_POLICIES,
+        recovery_policy_for, recovery_projection, TaskRecoveryPolicy,
     };
+    use crate::tasks::catalog::TASK_DEFINITIONS as TASK_RECOVERY_POLICIES;
     use crate::tasks::registry::TaskRegistry;
     use crate::tasks::types::{TaskRecord, TaskStatus};
 

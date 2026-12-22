@@ -3,8 +3,8 @@
 <div align="center">
 
 ![Version](https://img.shields.io/badge/version-1.3.9-blue.svg)
-![Python](https://img.shields.io/badge/python-3.11-blue.svg)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.109.0-green.svg)
+![Python 工具](https://img.shields.io/badge/python%20tools-3.11-blue.svg)
+![Rust](https://img.shields.io/badge/backend-Rust%20%2B%20Axum-orange)
 ![React](https://img.shields.io/badge/react-18.3.1-blue.svg)
 ![License](https://img.shields.io/badge/license-GPL%20v3-blue.svg)
 
@@ -59,6 +59,13 @@
 </div>
 
 ---
+
+## 开发与架构
+
+生产环境由 Nginx 转发到 Rust / Axum，PostgreSQL 保存业务数据，独立的 Rust 迁移程序在后端启动前执行。Python 用于迁移资料、回归测试和运维工具。
+
+- [开发指南](docs/README.md)覆盖环境搭建、代码定位、数据库和部署排障。
+- [架构与优化路线](docs/architecture/evolution.zh-CN.md)说明后续如何按业务收敛模块、复用生成流程和明确任务恢复边界。计划中的重构尚未全部实施。
 
 ## ✨ 特性
 
@@ -147,7 +154,7 @@
 | **存储** | 20 GB SSD |
 | **网络** | 稳定互联网连接 |
 
-### 高并发配置（80-150 用户）
+### 较高负载的参考配置
 
 | 组件 | 要求 |
 |------|------|
@@ -157,49 +164,56 @@
 | **网络** | 高带宽连接 |
 
 > **📌 说明**
-> - **Embedding 模型**：约 400 MB 磁盘空间，运行时加载到内存
+> - 硬件规格供规划参考，不能据此推断并发上限。启用额外模型时单独测量运行开销。
 > - **PostgreSQL**：默认配置使用 256 MB shared_buffers，1 GB effective_cache_size
 > - **Docker 部署**：建议预留额外 1-2 GB 内存给容器运行时
 > - 本项目主要依赖外部 AI API（OpenAI/Claude/Gemini），不需要本地 GPU
 
 ## 🧩 前端服务层约定
 
-前端服务层当前采用模块化结构：
+运行时代码从具体的 `services/modules/*` 导入业务 API，底层传输复用 `services/core/httpClient.ts`。已有 `api.ts` 和 `modularApi.ts` 保留兼容导出。功能模块协调请求与状态，store 接收领域数据，服务层不反向依赖 store 或 features。
 
-- `frontend/src/services/core/httpClient.ts`：唯一真实 HTTP 客户端实现
-- `frontend/src/services/modules/*.ts`：按业务域拆分的 API 实现
-- `frontend/src/services/modularApi.ts`：推荐的前端服务聚合入口
-- `frontend/src/services/api.ts`：仅保留历史导入路径与默认 `api` 转发的兼容门面
+在 `frontend/` 运行 `npm run validate:services`。见[服务层约定](docs/architecture/frontend-service-layer-conventions.zh-CN.md)。
 
-开发时默认约定：
-
-- 新运行时代码优先从 `frontend/src/services/modularApi.ts` 导入
-- 只有在需要强聚焦、按域直取时，才直接从 `frontend/src/services/modules/*` 导入
-- 不再为新代码增加对 `frontend/src/services/api.ts` 的依赖
-- `frontend/eslint.config.js` 已限制新增运行时代码继续导入 `services/api.ts`
-- 详细约定见 `docs/architecture/frontend-service-layer-conventions.zh-CN.md`
 ## 🚀 快速开始
 
 ### 前置要求
 
 - Docker 和 Docker Compose
+- Node.js 22.12+ 和 npm（用于构建前端）
 - 至少一个 AI 服务的 API Key（OpenAI/Gemini/Claude）
 
 ### Docker Compose 部署（推荐）
 
+**已有部署先备份。** 保留现有 `.env` 中的密钥和数据库密码，核对 PostgreSQL
+实际数据目录和卷挂载，备份数据库。首次从未挂载任务目录的旧版本升级时，
+若旧容器内已有任务快照，务必在执行 `up --build`、`down` 或部署脚本之前复制。
+先确认宿主机目标目录为空，已有文件时请另行备份、核对，避免覆盖。
+
 ```bash
-# 1. 克隆项目
+docker compose -f docker-compose.strangler.yml stop rust-backend
+mkdir -p backend-rs/data/runtime
+docker cp mumunovel-rust:/app/data/runtime/. backend-rs/data/runtime/
+```
+
+复制后核对快照文件，再从第 3 步继续。已挂载快照目录的部署可直接从第 3 步开始。
+
+```bash
+# 1. 首次部署时克隆项目
 git clone https://github.com/dyuebug/MuMuNovel.git
 cd MuMuNovel
 
-# 2. 配置环境变量（必需）
+# 2. 仅首次部署时创建 .env
 cp backend/.env.example .env
-# 编辑 .env 文件，填入必要配置（API Key、数据库密码等）
+# 编辑 .env，补充 JWT_SECRET（至少 32 个随机字符）
+# 设置 CORS_ORIGINS=http://localhost:8005，部署到其他域名时改为实际浏览器来源
+# 修改 POSTGRES_PASSWORD 和 LOCAL_AUTH_PASSWORD 默认值，配置 AI 服务
 
-# 3. 确保文件准备完整
-# ⚠️ 重要：确保以下文件存在
-# - .env（配置文件，必需挂载到容器）
-# - backend/scripts/init_postgres.sql（数据库初始化脚本）
+# 3. 首次部署或更新前端代码后，构建前端静态资源
+cd frontend
+npm ci
+npm run build
+cd ..
 
 # 4. 启动 Rust runtime + Rust db-migrator + Nginx gateway
 docker compose -f docker-compose.strangler.yml up -d --build
@@ -208,59 +222,16 @@ docker compose -f docker-compose.strangler.yml up -d --build
 # 打开浏览器访问 http://localhost:8005
 ```
 
-> **📌 注意事项**
->
-> 1. **`.env` 文件挂载**: `docker-compose.yml` 会自动将 `.env` 挂载到容器，确保文件存在
-> 2. **数据库初始化**: `init_postgres.sql` 会在首次启动时自动执行，安装必要的PostgreSQL扩展
-> 3. **自行构建**: 如需从源码构建，请先下载 embedding 模型文件（[加群获取](frontend/public/qq.jpg)）
-
-### 使用 Docker Hub 镜像（旧单容器镜像，不再推荐）
-
-当前生产入口已经迁移到 Rust runtime + Rust db-migrator + Nginx gateway。
-旧 Docker Hub 单容器镜像示例仍保留作历史参考，但它不是当前推荐部署路径。
-新部署请优先使用仓库内 `docker-compose.strangler.yml` 或 `deploy-strangler.bat`。
-
-```bash
-# 旧镜像路径：仅作历史参考，不作为当前 Rust runtime 部署入口
-docker pull mumujie/mumuainovel:latest
-
-# 2. 创建 docker-compose.yml（点击下方展开查看完整配置）
-```
-
-当前仓库已内置 Rust runtime Compose 配置：`docker-compose.strangler.yml`。
-不要复制旧 Python 单容器 compose 示例；它会重新引入退役的 `app.main`
-启动路径。
-
-```bash
-# 3. 启动当前 Rust runtime 栈
-docker compose -f docker-compose.strangler.yml up -d --build
-
-# 4. 查看日志
-docker compose -f docker-compose.strangler.yml logs -f
-
-# 5. 更新到最新版本
-git pull
-docker compose -f docker-compose.strangler.yml up -d --build
-```
-
-> **💡 提示**: Docker Hub 镜像已包含所有依赖和模型文件，无需额外下载
+Compose 从 `backend-rs/Dockerfile` 构建 Rust 镜像，供迁移服务和后端共用。
+当前发布工作流构建的镜像仅包含后端程序及其运行环境。前端默认输出到
+`backend/static`，由 Compose 只读挂载到 `/app/static`。默认单实例后台任务快照写入
+`backend-rs/data/runtime`，请将该目录纳入备份。跨实例任务可按[部署指南](docs/09-部署指南.md)启用 `BACKGROUND_TASK_STORE=postgres`，切换前先完成迁移并处理完活动任务。
 
 ### 本地开发 / 从源码构建
 
-#### 前置准备
-
-```bash
-# ⚠️ 重要：如果从源码构建，需要先下载 embedding 模型文件
-# 模型文件较大（约 400MB），需放置到以下目录：
-# backend/embedding/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/
-#
-# 📥 获取方式：
-# - 加入项目 QQ 群或 Linux DO 讨论区获取下载链接
-# - 群号：见项目主页
-# - Linux DO：https://linux.do/t/topic/1100112
-```
-
 #### 后端 / 生产 runtime
+
+先按上面的部署步骤准备 `.env` 和前端静态资源，完成已有任务快照迁移。
 
 ```bash
 # 当前生产后端是 Rust，不再通过 uvicorn/app.main 启动 Python runtime。
@@ -275,27 +246,32 @@ docker compose -f docker-compose.strangler.yml up -d --build
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev  # 开发模式
 npm run build  # 生产构建
 ```
 
 
+开发服务器的代理目标和 Compose 网关端口可能不同，见[环境搭建](docs/02-环境搭建.md)。
+
 #### 编码体检（可选）
 
 ```bash
-python backend/tools/check_text_encoding_health.py              # ????????????
-python backend/tools/check_text_encoding_health.py --include-docs  # ???? docs/ ??
+python backend/tools/check_text_encoding_health.py
+python backend/tools/check_text_encoding_health.py --include-docs
 ```
 ## ⚙️ 配置说明
 
 ### 必需配置
 
-创建 `.env` 文件：
+在根目录的 `.env` 中设置以下值。非开发模式要求显式指定浏览器来源，多个来源用逗号分隔。Compose 的通配符回退值会被非开发模式的 Rust 路由拒绝。
 
 ```bash
-# PostgreSQL 数据库（必需）
-DATABASE_URL=postgresql+asyncpg://mumuai:your_password@postgres:5432/mumuai_novel
+# 必须替换为至少 32 个随机字符，升级时保留原值
+JWT_SECRET=
+CORS_ORIGINS=http://localhost:8005
+
+# Compose 使用 POSTGRES_* 自动组装 DATABASE_URL
 POSTGRES_PASSWORD=your_secure_password
 
 # AI 服务
@@ -320,12 +296,11 @@ LINUXDO_REDIRECT_URI=http://localhost:8005/api/auth/callback
 
 # PostgreSQL 连接池（高并发优化）
 DATABASE_POOL_SIZE=30
-DATABASE_MAX_OVERFLOW=20
 ```
 
 ### 中转 API 配置
 
-支持所有 OpenAI 兼容格式的中转服务：
+使用兼容服务时，分别验证模型列表、生成接口和流式返回。
 
 ```bash
 # New API 示例
@@ -342,9 +317,9 @@ OPENAI_BASE_URL=https://your-proxy-service.com/v1
 
 - **postgres**: PostgreSQL 18 数据库
   - 端口: 5432
-  - 数据持久化: `postgres_data` volume
+  - 升级前核对 `SHOW data_directory` 的结果是否位于 `postgres_data` 挂载目录内
   - 初始化脚本: `backend/scripts/init_postgres.sql`（自动挂载）
-  - 优化配置: 支持 80-150 并发用户
+  - 容量评估需结合连接池、并发生成数和实际压测结果
 
 - **db-migrator**: Rust 一次性数据库迁移服务
   - 命令: `migration-executor`
@@ -364,11 +339,10 @@ OPENAI_BASE_URL=https://your-proxy-service.com/v1
 | 文件 | 说明 | 是否必需 |
 |------|------|---------|
 | `.env` | 环境配置（API Key、数据库密码等） | ✅ 必需 |
-| `docker-compose.yml` | 服务编排配置 | ✅ 必需 |
+| `docker-compose.strangler.yml` 或 `docker-compose.yml` | 服务编排配置 | ✅ 二选一 |
 | `backend/scripts/init_postgres.sql` | PostgreSQL 扩展安装脚本 | ✅ 自动挂载 |
-| `backend/embedding/models--*/` | Embedding 模型文件 | ⚠️ 自建需要 |
-
-> **注意**: 使用 Docker Hub 镜像时，模型文件已包含在镜像中，无需额外下载
+| `backend/static/` | 前端构建产物 | ✅ 需先构建 |
+| `backend-rs/data/runtime/` | 后台任务快照 | ✅ 自动挂载，需可写 |
 
 ### 常用命令
 
@@ -394,8 +368,9 @@ docker stats
 
 ### 数据持久化
 
-- `./postgres_data` - PostgreSQL 数据库文件
-- `./logs` - 应用日志文件
+- `postgres_data` 是 Compose 命名卷。升级前核对实际挂载并备份 PostgreSQL。
+- `backend-rs/data/runtime/` 保存通用后台任务快照，随数据库一起备份。
+- `logs/nginx/` 保存网关日志。排障时也查看 Compose 服务日志。
 
 ### 端口配置
 
@@ -432,7 +407,7 @@ MuMuNovel/
 
 ## 🛠️ 技术栈
 
-**后端**: Rust/Axum • PostgreSQL • SeaORM/SQLx • OpenAI/Claude/Gemini SDK
+**后端**: Rust/Axum • PostgreSQL • SeaORM/SQLx • OpenAI 兼容接口、Claude 与 Gemini 客户端
 
 **前端**: React 18 • TypeScript • Ant Design • Zustand • Vite
 
@@ -479,7 +454,7 @@ MuMuNovel/
 
 ## 🙏 致谢
 
-- [FastAPI](https://fastapi.tiangolo.com/) - Python Web 框架
+- Rust / Axum 提供生产 HTTP 与 SSE 服务，FastAPI 用于历史测试支撑
 - [React](https://react.dev/) - 前端框架
 - [Ant Design](https://ant.design/) - UI 组件库
 - [PostgreSQL](https://www.postgresql.org/) - 数据库
@@ -517,6 +492,8 @@ Made with ❤️
 
 
 ### 开发联调快速回归
+
+仅运行默认 Compose 网关时，按[登录回归清单](docs/14-auth-login-regression-checklist.zh-CN.md)指定 `-BackendPort 8005 -SkipFrontend -SkipDockerReadyz`。脚本的端口回退值与 Compose 网关可能不同。
 
 本地后端、前端代理和 Docker 应用都启动后，可以运行下面的 PowerShell 脚本做最小 smoke check：
 

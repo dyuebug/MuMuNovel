@@ -93,3 +93,6 @@ pub(crate) mod wizard_outline_generation_service;
 pub mod wizard_service;
 pub(crate) mod wizard_world_generation_service;
 pub mod writing_style_service;
+
+#[cfg(test)]
+mod chapter_generation_test_support;

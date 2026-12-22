@@ -40,7 +40,7 @@ const installChapterAnalysisCoordinatorMocks = async (
     localStorage.setItem('announcement_hide_forever', 'true');
   });
   await installCompletedTaskProjectShellMocks(page, projectId);
-  await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+  await page.route((url) => url.pathname === `/api/chapters/project/${projectId}`, async (route) => {
     await fulfillJson(route, {
       total: 1,
       items: [{

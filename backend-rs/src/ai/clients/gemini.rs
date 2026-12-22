@@ -272,6 +272,17 @@ impl GeminiClient {
         &self,
         request: CompletionRequestRef<'_>,
     ) -> Result<AIResponse, AIRequestError> {
+        crate::ai::capacity::run(
+            crate::ai::capacity::Provider::Gemini,
+            self.perform_completion(request),
+        )
+        .await
+    }
+
+    async fn perform_completion(
+        &self,
+        request: CompletionRequestRef<'_>,
+    ) -> Result<AIResponse, AIRequestError> {
         let normalized_model = Self::normalize_model(request.model);
         let url = format!(
             "{}/models/{}:generateContent?key={}",
@@ -338,7 +349,11 @@ impl GeminiClient {
         let base_url = self.base_url.clone();
 
         tokio::spawn(async move {
-            let result = Self::stream_inner(client, api_key, base_url, request, tx.clone()).await;
+            let result = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = crate::ai::capacity::run(crate::ai::capacity::Provider::Gemini, Self::stream_inner(client, api_key, base_url, request, tx.clone())) => result,
+            };
             if let Err(error) = result {
                 let _ = tx.send(Err(error)).await;
             }

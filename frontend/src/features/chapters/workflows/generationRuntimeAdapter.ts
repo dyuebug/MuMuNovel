@@ -1,4 +1,5 @@
 import { chapterApi } from '../../../services/modules/chapters';
+import { claimBackgroundTaskPolling, releaseBackgroundTaskPolling } from '../../background-tasks/commands';
 import { getTrackedChapterTaskCancellationMessage } from '../../background-tasks/queries';
 import {
   startChapterGenerationWorkflow,
@@ -26,8 +27,10 @@ export const defaultChapterGenerationRuntimePort = createChapterGenerationRuntim
   createTask: (chapterId, payload, projectId) => (
     trackedChapterSingleTaskApi.createSingleGenerateTask(chapterId, payload, projectId)
   ),
-  getTaskStatus: (taskId, projectId) => (
-    trackedChapterSingleTaskApi.getSingleGenerateTaskStatus(taskId, projectId)
+  getTaskStatus: (taskId, projectId, guard) => (
+    trackedChapterSingleTaskApi.getSingleGenerateTaskStatus(taskId, projectId, () => (
+      (guard?.() ?? true) && !getTrackedChapterTaskCancellationMessage(taskId)
+    ))
   ),
   getChapter: chapterApi.getChapter,
   getCandidateDraft: chapterApi.getCandidateDraft,
@@ -37,6 +40,16 @@ export const defaultChapterGenerationRuntimePort = createChapterGenerationRuntim
   scheduleRefresh: scheduleNonUrgentGenerationDataRefresh,
 });
 
-export const startDefaultChapterGenerationWorkflow = (
+let nextPollingOwner = 0;
+
+export const startDefaultChapterGenerationWorkflow = async (
   options: GenerateChapterContentStreamOptions,
-) => startChapterGenerationWorkflow(options, defaultChapterGenerationRuntimePort);
+) => {
+  const result = await startChapterGenerationWorkflow(options, defaultChapterGenerationRuntimePort);
+  const owner = `chapter-single-session:${++nextPollingOwner}`;
+  claimBackgroundTaskPolling(result.generation_task_id, owner);
+  return {
+    ...result,
+    completion: result.completion.finally(() => releaseBackgroundTaskPolling(result.generation_task_id, owner)),
+  };
+};

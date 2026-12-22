@@ -6,14 +6,10 @@ use axum::{
     Router,
 };
 use chrono::{NaiveDateTime, Utc};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
-};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use uuid::Uuid;
 
 mod import_workflow_owner;
 
@@ -43,7 +39,8 @@ use crate::services::project_export_service::{
     build_project_export_artifact, ProjectExportServiceError, PROJECT_EXPORT_FORMAT_TXT,
 };
 use crate::services::project_service::{
-    ProjectAccessQueryError, ProjectCreateAttributes, ProjectService, ProjectUpdateAttributes,
+    ConsistencyAction, ConsistencyReport, ProjectAccessQueryError, ProjectCreateAttributes,
+    ProjectService, ProjectUpdateAttributes, RepairCounts,
 };
 use crate::services::runtime_metrics_service::{
     RuntimeMetricsAutopilotAuditSummaryV1, RuntimeMetricsQualitySummaryV1,
@@ -116,8 +113,8 @@ fn build_projects_route_owner_contract() -> Value {
             "export_query_owner": "backend-rs/src/api/projects.rs",
             "runtime_metrics_projection_owner": "backend-rs/src/services/runtime_metrics_service.rs",
             "import_workflow_owner": "backend-rs/src/api/projects/import_workflow_owner.rs",
-            "consistency_workflow_owner": "backend-rs/src/api/projects.rs",
-            "consistency_query_owner": "backend-rs/src/api/projects.rs"
+            "consistency_workflow_owner": "backend-rs/src/services/project_service/consistency.rs",
+            "consistency_query_owner": "backend-rs/src/services/project_service/consistency.rs"
         },
         "readiness_probes": [
             "projects-list-auth-guard-rust",
@@ -1439,12 +1436,6 @@ pub(crate) enum ProjectQueryContextError {
 
 type LoadProjectConsistencyContextError = ProjectQueryContextError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProjectConsistencyCounts {
-    organization_character_total: usize,
-    organization_total: usize,
-}
-
 #[derive(Debug)]
 enum ProjectConsistencyWriteWorkflowError {
     Context(LoadProjectConsistencyContextError),
@@ -1456,224 +1447,34 @@ fn normalize_project_consistency_auto_fix(raw: Option<&str>) -> bool {
         .unwrap_or(true)
 }
 
-async fn ensure_project_consistency_access(
+async fn project_consistency_report(
     db: &DatabaseConnection,
     project_id: &str,
     user_id: &str,
-) -> Result<(), LoadProjectConsistencyContextError> {
-    ProjectService::get(db, project_id, user_id)
+    action: ConsistencyAction,
+) -> Result<ConsistencyReport, ProjectConsistencyWriteWorkflowError> {
+    ProjectService::check_consistency(db, project_id, user_id, action)
         .await
-        .map_err(ProjectQueryContextError::Internal)?
-        .ok_or(ProjectQueryContextError::ProjectNotFound)?;
-    Ok(())
+        .map_err(|error| ProjectConsistencyWriteWorkflowError::Internal(error.to_string()))?
+        .ok_or(ProjectConsistencyWriteWorkflowError::Context(
+            ProjectQueryContextError::ProjectNotFound,
+        ))
 }
 
-async fn load_project_consistency_counts(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-) -> Result<ProjectConsistencyCounts, LoadProjectConsistencyContextError> {
-    ensure_project_consistency_access(db, project_id, user_id).await?;
+fn repair_payload(message: &str, counts: RepairCounts) -> Json<Value> {
+    Json(json!({
+        "message": message,
+        "fixed": counts.fixed,
+        "total": counts.checked,
+    }))
+}
 
-    let organization_character_total = character::Entity::find()
-        .filter(character::Column::ProjectId.eq(project_id))
-        .filter(character::Column::IsOrganization.eq(true))
-        .count(db)
-        .await
-        .map_err(|error| ProjectQueryContextError::Internal(error.to_string()))?
-        as usize;
-
-    let organization_total = organization::Entity::find()
-        .filter(organization::Column::ProjectId.eq(project_id))
-        .count(db)
-        .await
-        .map_err(|error| ProjectQueryContextError::Internal(error.to_string()))?
-        as usize;
-
-    Ok(ProjectConsistencyCounts {
-        organization_character_total,
-        organization_total,
+fn consistency_check_payload(counts: RepairCounts) -> Value {
+    json!({
+        "checked": counts.checked,
+        "fixed": counts.fixed,
+        "status": if counts.fixed == 0 { "ok" } else { "fixed" },
     })
-}
-
-async fn fix_missing_organization_records(
-    db: &DatabaseConnection,
-    project_id: &str,
-) -> Result<(usize, usize), String> {
-    let organization_characters = character::Entity::find()
-        .filter(character::Column::ProjectId.eq(project_id))
-        .filter(character::Column::IsOrganization.eq(true))
-        .all(db)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut fixed = 0usize;
-    for character_model in &organization_characters {
-        let existing = organization::Entity::find()
-            .filter(organization::Column::CharacterId.eq(&character_model.id))
-            .one(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        if existing.is_some() {
-            continue;
-        }
-
-        let now = Utc::now().naive_utc();
-        organization::ActiveModel {
-            id: Set(Uuid::new_v4().to_string()),
-            character_id: Set(character_model.id.clone()),
-            project_id: Set(project_id.to_string()),
-            parent_org_id: Set(None),
-            level: Set(1),
-            power_level: Set(50),
-            member_count: Set(0),
-            location: Set(None),
-            motto: Set(None),
-            color: Set(None),
-            created_at: Set(now),
-            updated_at: Set(Some(now)),
-        }
-        .insert(db)
-        .await
-        .map_err(|error| error.to_string())?;
-        fixed += 1;
-    }
-
-    Ok((fixed, organization_characters.len()))
-}
-
-async fn fix_organization_member_counts(
-    db: &DatabaseConnection,
-    project_id: &str,
-) -> Result<(usize, usize), String> {
-    let organizations = organization::Entity::find()
-        .filter(organization::Column::ProjectId.eq(project_id))
-        .all(db)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut fixed = 0usize;
-    for organization_model in &organizations {
-        let actual_count = organization_member::Entity::find()
-            .filter(organization_member::Column::OrganizationId.eq(&organization_model.id))
-            .filter(organization_member::Column::Status.eq("active"))
-            .count(db)
-            .await
-            .map_err(|error| error.to_string())? as i32;
-
-        if organization_model.member_count == actual_count {
-            continue;
-        }
-
-        let mut active_model: organization::ActiveModel = organization_model.clone().into();
-        active_model.member_count = Set(actual_count);
-        active_model.updated_at = Set(Some(Utc::now().naive_utc()));
-        active_model
-            .update(db)
-            .await
-            .map_err(|error| error.to_string())?;
-        fixed += 1;
-    }
-
-    Ok((fixed, organizations.len()))
-}
-
-async fn fix_project_organizations_write_workflow(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-) -> Result<Value, ProjectConsistencyWriteWorkflowError> {
-    ensure_project_consistency_access(db, project_id, user_id)
-        .await
-        .map_err(ProjectConsistencyWriteWorkflowError::Context)?;
-
-    let (fixed, total) = fix_missing_organization_records(db, project_id)
-        .await
-        .map_err(ProjectConsistencyWriteWorkflowError::Internal)?;
-
-    Ok(json!({
-        "message": "组织记录修复完成",
-        "fixed": fixed,
-        "total": total,
-    }))
-}
-
-async fn fix_project_member_counts_write_workflow(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-) -> Result<Value, ProjectConsistencyWriteWorkflowError> {
-    ensure_project_consistency_access(db, project_id, user_id)
-        .await
-        .map_err(ProjectConsistencyWriteWorkflowError::Context)?;
-
-    let (fixed, total) = fix_organization_member_counts(db, project_id)
-        .await
-        .map_err(ProjectConsistencyWriteWorkflowError::Internal)?;
-
-    Ok(json!({
-        "message": "成员计数修复完成",
-        "fixed": fixed,
-        "total": total,
-    }))
-}
-
-async fn check_project_consistency_write_workflow(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-    auto_fix: bool,
-) -> Result<Value, ProjectConsistencyWriteWorkflowError> {
-    let counts_without_fix = if auto_fix {
-        None
-    } else {
-        Some(
-            load_project_consistency_counts(db, project_id, user_id)
-                .await
-                .map_err(ProjectConsistencyWriteWorkflowError::Context)?,
-        )
-    };
-
-    let (organization_fixed, organization_total) = if auto_fix {
-        ensure_project_consistency_access(db, project_id, user_id)
-            .await
-            .map_err(ProjectConsistencyWriteWorkflowError::Context)?;
-        fix_missing_organization_records(db, project_id)
-            .await
-            .map_err(ProjectConsistencyWriteWorkflowError::Internal)?
-    } else {
-        let counts = counts_without_fix
-            .as_ref()
-            .expect("counts_without_fix should exist when auto_fix is false");
-        (0, counts.organization_character_total)
-    };
-
-    let (member_fixed, member_total) = if auto_fix {
-        fix_organization_member_counts(db, project_id)
-            .await
-            .map_err(ProjectConsistencyWriteWorkflowError::Internal)?
-    } else {
-        let counts = counts_without_fix
-            .as_ref()
-            .expect("counts_without_fix should exist when auto_fix is false");
-        (0, counts.organization_total)
-    };
-
-    Ok(json!({
-        "project_id": project_id,
-        "checks": {
-            "organization_records": {
-                "checked": organization_total,
-                "fixed": organization_fixed,
-                "status": if organization_fixed == 0 { "ok" } else { "fixed" },
-            },
-            "member_counts": {
-                "checked": member_total,
-                "fixed": member_fixed,
-                "status": if member_fixed == 0 { "ok" } else { "fixed" },
-            },
-        },
-    }))
 }
 
 fn map_novel_workflow_error(error: NovelWorkflowError) -> (StatusCode, Json<Value>) {
@@ -2228,11 +2029,18 @@ async fn fix_project_organizations(
     Extension(claims): Extension<Claims>,
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = fix_project_organizations_write_workflow(&db, &project_id, &claims.sub)
-        .await
-        .map_err(map_project_consistency_write_workflow_error)?;
-
-    Ok(Json(payload))
+    let report = project_consistency_report(
+        &db,
+        &project_id,
+        &claims.sub,
+        ConsistencyAction::RepairOrganizations,
+    )
+    .await
+    .map_err(map_project_consistency_write_workflow_error)?;
+    Ok(repair_payload(
+        "组织记录修复完成",
+        report.organization_records,
+    ))
 }
 
 async fn fix_project_member_counts(
@@ -2240,11 +2048,15 @@ async fn fix_project_member_counts(
     Extension(claims): Extension<Claims>,
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = fix_project_member_counts_write_workflow(&db, &project_id, &claims.sub)
-        .await
-        .map_err(map_project_consistency_write_workflow_error)?;
-
-    Ok(Json(payload))
+    let report = project_consistency_report(
+        &db,
+        &project_id,
+        &claims.sub,
+        ConsistencyAction::RepairMemberCounts,
+    )
+    .await
+    .map_err(map_project_consistency_write_workflow_error)?;
+    Ok(repair_payload("成员计数修复完成", report.member_counts))
 }
 
 async fn check_project_consistency(
@@ -2253,16 +2065,22 @@ async fn check_project_consistency(
     Path(project_id): Path<String>,
     Query(query): Query<CheckProjectConsistencyQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let payload = check_project_consistency_write_workflow(
-        &db,
-        &project_id,
-        &claims.sub,
-        normalize_project_consistency_auto_fix(query.auto_fix.as_deref()),
-    )
-    .await
-    .map_err(map_project_consistency_write_workflow_error)?;
+    let action = if normalize_project_consistency_auto_fix(query.auto_fix.as_deref()) {
+        ConsistencyAction::RepairAll
+    } else {
+        ConsistencyAction::Inspect
+    };
+    let report = project_consistency_report(&db, &project_id, &claims.sub, action)
+        .await
+        .map_err(map_project_consistency_write_workflow_error)?;
 
-    Ok(Json(payload))
+    Ok(Json(json!({
+        "project_id": project_id,
+        "checks": {
+            "organization_records": consistency_check_payload(report.organization_records),
+            "member_counts": consistency_check_payload(report.member_counts),
+        }
+    })))
 }
 
 pub fn routes() -> Router {
@@ -3539,6 +3357,35 @@ mod tests {
 
         assert!(!options.include_writing_styles);
         assert!(!options.include_careers);
+    }
+
+    #[test]
+    fn consistency_query_and_response_keep_existing_contracts() {
+        use super::{
+            consistency_check_payload, normalize_project_consistency_auto_fix, repair_payload,
+            RepairCounts,
+        };
+        assert!(normalize_project_consistency_auto_fix(None));
+        assert!(normalize_project_consistency_auto_fix(Some("true")));
+        assert!(!normalize_project_consistency_auto_fix(Some("false")));
+        assert!(!normalize_project_consistency_auto_fix(Some("0")));
+        assert_eq!(
+            repair_payload(
+                "组织记录修复完成",
+                RepairCounts {
+                    checked: 2,
+                    fixed: 1
+                }
+            )
+            .0,
+            json!({"message": "组织记录修复完成", "fixed": 1, "total": 2})
+        );
+        for (fixed, status) in [(0, "ok"), (1, "fixed")] {
+            assert_eq!(
+                consistency_check_payload(RepairCounts { checked: 2, fixed }),
+                json!({"checked": 2, "fixed": fixed, "status": status})
+            );
+        }
     }
 
     #[test]

@@ -343,12 +343,36 @@ pub(crate) async fn persist_single_generation_generated_result_with_contract_and
     db: &DatabaseConnection,
     chapter_model: &chapter::Model,
     prompt: String,
-    mut result: GeneratedChapterResult,
+    result: GeneratedChapterResult,
     generation_contract_snapshot: Option<&GenerationContractSnapshotV1>,
     generation_execution_audit: Option<&GenerationExecutionAuditV1>,
 ) -> Result<GeneratedChapterResult, String> {
+    persist_generation_attempt(
+        db,
+        chapter_model,
+        prompt,
+        result,
+        generation_contract_snapshot,
+        generation_execution_audit,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn persist_generation_attempt(
+    db: &DatabaseConnection,
+    chapter_model: &chapter::Model,
+    prompt: String,
+    mut result: GeneratedChapterResult,
+    generation_contract_snapshot: Option<&GenerationContractSnapshotV1>,
+    generation_execution_audit: Option<&GenerationExecutionAuditV1>,
+    attempt: Option<&crate::services::chapter_batch_generation_runtime_state_service::chapter_commit::ChapterAttempt<'_>>,
+) -> Result<GeneratedChapterResult, String> {
     let now = Utc::now().naive_utc();
     let txn = db.begin().await.map_err(|error| error.to_string())?;
+    if let Some(attempt) = attempt {
+        attempt.guard(&txn, chapter_model).await?;
+    }
     let previous_word_count = chapter_model.word_count.max(0);
     let should_persist_content = result.content_applied || result.provisional_draft_saved;
 
@@ -427,6 +451,9 @@ pub(crate) async fn persist_single_generation_generated_result_with_contract_and
             .map_err(|error| error.to_string())?;
     }
 
+    if let Some(attempt) = attempt {
+        attempt.record(&txn, &result).await?;
+    }
     txn.commit().await.map_err(|error| error.to_string())?;
 
     Ok(result)

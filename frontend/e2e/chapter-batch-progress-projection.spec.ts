@@ -27,6 +27,17 @@ test.describe('chapter batch progress projection', () => {
     })).toBe(0);
   });
 
+  test('uses identical progress for page and task center even for stale or invalid checkpoints', () => {
+    for (const [status, progress, expected] of [
+      ['completed', 50, 100], ['running', NaN, 25], ['running', 37.5, 38],
+    ] as const) {
+      const task = { status, completed: 1, total: 4, checkpoint: { progress } };
+      const center = buildChapterTaskStoreUpdate({ ...task, taskId: 'batch', taskType: 'chapters_batch_generate' });
+      expect(center.progress).toBe(expected);
+      expect(buildBatchProgressState(task).progress_percent).toBe(center.progress);
+    }
+  });
+
   test('falls back to terminal or completed-over-total progress', () => {
     expect(resolveBatchProgressPercent({
       status: 'completed',

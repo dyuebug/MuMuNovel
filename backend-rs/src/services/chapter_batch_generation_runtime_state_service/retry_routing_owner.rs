@@ -1,4 +1,4 @@
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Duration};
 
@@ -249,19 +249,59 @@ impl BatchGenerationRetryPersistencePlan {
         active.current_retry_count = Set(self.next_retry_count);
     }
 
-    pub(crate) async fn persist(self, db: &DatabaseConnection, task_id: &str) {
-        if let Ok(Some(task_model)) = batch_generation_task::Entity::find_by_id(task_id)
-            .one(db)
-            .await
-        {
-            let mut active: batch_generation_task::ActiveModel = task_model.into();
-            self.apply_to_active_model(&mut active);
-            let _ = active.update(db).await;
+    pub(super) async fn persist(
+        &self,
+        db: &DatabaseConnection,
+        task_id: &str,
+        quality_patch: Option<Value>,
+    ) -> Result<(), String> {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        let mut active = batch_generation_task::ActiveModel::default();
+        self.apply_to_active_model(&mut active);
+        // 退避期间可能被取消，也可能已有另一个尝试推进了计数。
+        let mut update = batch_generation_task::Entity::update_many()
+            .set(active)
+            .filter(batch_generation_task::Column::Id.eq(task_id))
+            .filter(batch_generation_task::Column::Status.eq("running"))
+            .filter(batch_generation_task::Column::CompletedChapters.eq(self.completed_chapters))
+            .filter(
+                batch_generation_task::Column::CurrentRetryCount
+                    .eq(self.next_retry_count.saturating_sub(1)),
+            );
+        if let Some(started) = super::chapter_commit::run_timestamp() {
+            update = update.filter(batch_generation_task::Column::StartedAt.eq(started));
         }
+        let update = update.exec(&txn).await.map_err(|e| e.to_string())?;
+        if update.rows_affected != 1 {
+            return Err("Batch generation retry rejected by task progress".into());
+        }
+        let mut waiting = self.build_waiting_snapshot();
+        if quality_patch.is_some() {
+            // 只有质量门明确要求重新生成时，才允许下一次尝试替换已保存的正文。
+            waiting[super::chapter_commit::KEY] = Value::Null;
+        }
+        upsert_batch_generation_runtime_snapshot(&txn, task_id, waiting).await?;
+        if let Some(patch) = quality_patch {
+            upsert_batch_generation_runtime_snapshot(&txn, task_id, patch).await?;
+        }
+        txn.commit().await.map_err(|e| e.to_string())
+    }
 
-        let _ =
-            upsert_batch_generation_runtime_snapshot(db, task_id, self.build_waiting_snapshot())
-                .await;
+    async fn persist_and_wait(
+        self,
+        db: &DatabaseConnection,
+        task_id: &str,
+        quality_patch: Option<Value>,
+    ) -> BatchGenerationAttemptProgression {
+        if self.persist(db, task_id, quality_patch).await.is_err() {
+            tracing::warn!("批量生成重试检查点未提交，停止推进");
+            return BatchGenerationAttemptProgression::Driver(
+                BatchGenerationRuntimeDriverProgression::Stop,
+            );
+        }
+        BatchGenerationRetryProgressionPlan::new(self.next_retry_count)
+            .execute()
+            .await
     }
 }
 
@@ -381,11 +421,7 @@ impl BatchGenerationGenericFailureRoutingPlan {
     ) -> BatchGenerationAttemptProgression {
         match self {
             BatchGenerationGenericFailureRoutingPlan::Retry(plan) => {
-                let next_retry_count = plan.next_retry_count;
-                plan.persist(db, task_id).await;
-                BatchGenerationRetryProgressionPlan::new(next_retry_count)
-                    .execute()
-                    .await
+                plan.persist_and_wait(db, task_id, None).await
             }
             BatchGenerationGenericFailureRoutingPlan::Stop(plan) => {
                 persist_batch_generation_runtime_plan(db, task_id, plan).await;
@@ -480,13 +516,10 @@ impl BatchGenerationQualityGateRoutingPlan {
             BatchGenerationQualityGateRoutingPlan::Retry {
                 runtime_state_patch,
                 persistence_plan,
-                next_retry_count,
+                ..
             } => {
-                persistence_plan.persist(db, task_id).await;
-                let _ = upsert_batch_generation_runtime_snapshot(db, task_id, runtime_state_patch)
-                    .await;
-                BatchGenerationRetryProgressionPlan::new(next_retry_count)
-                    .execute()
+                persistence_plan
+                    .persist_and_wait(db, task_id, Some(runtime_state_patch))
                     .await
             }
         }

@@ -580,6 +580,27 @@ mod tests {
     }
 
     #[test]
+    fn freshly_requeued_task_uses_new_snapshot_time() {
+        let now = Utc::now().naive_utc();
+        let mut task = build_task("pending");
+        task.created_at = Some(now - ChronoDuration::hours(1));
+        let mut snapshot = build_snapshot();
+        snapshot.updated_at = Some(now);
+        assert!(resolve_generation_task_auto_recovery_error_with_snapshot(
+            &task,
+            Some(&snapshot),
+            now
+        )
+        .is_none());
+        assert!(resolve_generation_task_auto_recovery_error_with_snapshot(
+            &task,
+            Some(&snapshot),
+            now + ChronoDuration::minutes(4)
+        )
+        .is_some());
+    }
+
+    #[test]
     fn should_resolve_running_generation_task_auto_recovery_error() {
         let mut task = build_task("running");
         let now = Utc::now().naive_utc();

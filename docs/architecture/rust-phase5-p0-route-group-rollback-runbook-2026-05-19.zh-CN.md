@@ -1,5 +1,8 @@
 # Rust Phase 5 P0 route-group rollback runbook（2026-05-19）
 
+> 这是迁移期回滚记录。旧 Python 服务及切换命令不适用于当前部署。回退前请查[部署指南](../09-部署指南.md)。
+
+
 ## 1. 目的
 
 本 runbook 承接：
@@ -198,7 +201,6 @@ python backend/tools/run_strangler_gateway_smoke.py `
   --base-url http://127.0.0.1:8005
 ```
 
-```powershell
 当前 `phase5-settings-owner` 仍覆盖 13 条 Rust owner probe。
 2026-06-07 起，随着 gateway `/api/settings` exact-root + shared-prefix 已直接切到
 Rust，active `phase5-settings-fallback` 与 `phase5-settings-asymmetric`

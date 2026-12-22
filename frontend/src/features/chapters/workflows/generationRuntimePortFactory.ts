@@ -1,6 +1,5 @@
 import type { ChapterSingleGeneratePayload } from '../../../services/modules/chapterSingleTasks';
 import type {
-  ChapterBatchGenerateStatusResponse,
   ChapterSingleGenerateResponse,
 } from '../../../services/modules/chapterTaskTypes';
 import type { ChapterCandidateDraft } from '../../../types';
@@ -12,10 +11,7 @@ export interface ChapterGenerationRuntimeDependencies {
     payload: ChapterSingleGeneratePayload,
     projectId?: string,
   ) => Promise<ChapterSingleGenerateResponse>;
-  getTaskStatus: (
-    taskId: string,
-    projectId?: string,
-  ) => Promise<ChapterBatchGenerateStatusResponse>;
+  getTaskStatus: ChapterGenerationRuntimePort['getTaskStatus'];
   getChapter: (chapterId: string) => Promise<{ content?: string | null }>;
   getCandidateDraft: (chapterId: string) => Promise<{
     candidate_draft?: Pick<ChapterCandidateDraft, 'content' | 'content_preview'> | null;

@@ -1,5 +1,4 @@
-use std::fmt;
-
+use super::repository::{database_error, invalid_config, reload_claimed};
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
@@ -353,14 +352,7 @@ impl NovelAutopilotRepository {
         }
         txn.commit().await.map_err(database_error)?;
 
-        Ok(ClaimedNovelAutopilotStep {
-            run: NovelAutopilotRepository::find_owned(db, &run.id, user_id).await?,
-            step: novel_autopilot_step_run::Entity::find_by_id(step_id)
-                .one(db)
-                .await
-                .map_err(database_error)?
-                .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
-        })
+        reload_claimed(db, step_id, &run.id, user_id).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -564,14 +556,7 @@ impl NovelAutopilotRepository {
         }
 
         txn.commit().await.map_err(database_error)?;
-        Ok(ClaimedNovelAutopilotStep {
-            run: NovelAutopilotRepository::find_owned(db, &run.id, user_id).await?,
-            step: novel_autopilot_step_run::Entity::find_by_id(step_id)
-                .one(db)
-                .await
-                .map_err(database_error)?
-                .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
-        })
+        reload_claimed(db, step_id, &run.id, user_id).await
     }
 
     pub(crate) async fn find_waiting_chapter_candidate_id(
@@ -1055,14 +1040,7 @@ impl NovelAutopilotRepository {
 
         txn.commit().await.map_err(database_error)?;
 
-        Ok(ClaimedNovelAutopilotStep {
-            run: NovelAutopilotRepository::find_owned(db, &run.id, user_id).await?,
-            step: novel_autopilot_step_run::Entity::find_by_id(step_id)
-                .one(db)
-                .await
-                .map_err(database_error)?
-                .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
-        })
+        reload_claimed(db, step_id, &run.id, user_id).await
     }
 }
 
@@ -1216,13 +1194,172 @@ fn validate_chapter_generate_commit(
     Ok(())
 }
 
-const fn invalid_config(field: &'static str) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::InvalidConfig {
-        field,
-        code: "invalid",
-    }
+pub(super) struct ChapterRevision<'a> {
+    pub(super) content: &'a str,
+    pub(super) word_count: i32,
+    pub(super) status: &'a str,
+    pub(super) quality_metrics: Option<&'a Value>,
+    pub(super) source: &'static str,
+    pub(super) result_digest: String,
+    pub(super) pending_rewrites: Option<Value>,
 }
 
-fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::Database(error.to_string())
+/// 修复与润色均不推进章节游标。调用方已校验各自的来源和步骤资格。
+pub(super) async fn commit_chapter_revision(
+    db: &DatabaseConnection,
+    run: &novel_autopilot_run::Model,
+    step: &novel_autopilot_step_run::Model,
+    expected_chapter: &ChapterBusinessSnapshot,
+    revision: ChapterRevision<'_>,
+) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
+    let now = Utc::now().naive_utc();
+    let word_count_delta = i64::from(revision.word_count) - i64::from(expected_chapter.word_count);
+    let txn = db.begin().await.map_err(database_error)?;
+
+    let history = build_applied_chapter_generation_history_active_model(
+        AppliedChapterGenerationHistoryContext {
+            project_id: &expected_chapter.project_id,
+            chapter_id: &expected_chapter.chapter_id,
+            chapter_number: expected_chapter.chapter_number,
+            chapter_title: &expected_chapter.title,
+            content: revision.content,
+            quality_metrics: revision.quality_metrics,
+            source: revision.source,
+            created_at: now,
+        },
+    );
+    persist_applied_chapter_content(
+        &txn,
+        AppliedChapterPersistenceContext {
+            project_id: &expected_chapter.project_id,
+            chapter_id: &expected_chapter.chapter_id,
+            previous_word_count: expected_chapter.word_count,
+            content: revision.content,
+            word_count: revision.word_count,
+            status: revision.status,
+            updated_at: now,
+            snapshot_condition: chapter_snapshot_condition(expected_chapter),
+            history,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        AppliedChapterPersistenceError::BusinessDataChanged => {
+            NovelAutopilotRepositoryError::BusinessDataChanged
+        }
+        AppliedChapterPersistenceError::Database(error) => database_error(error),
+    })?;
+
+    let mut run_update = novel_autopilot_run::Entity::update_many()
+        .col_expr(
+            novel_autopilot_run::Column::CurrentStep,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::ActiveBackgroundTaskId,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::CurrentChapterId,
+            Expr::value(Some(expected_chapter.chapter_id.clone())),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::CurrentChapterNumber,
+            Expr::value(Some(expected_chapter.chapter_number)),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::TotalWordCount,
+            Expr::col(novel_autopilot_run::Column::TotalWordCount).add(word_count_delta),
+        );
+    // 润色队首已校验，队列的并发变更由 version/epoch 检测，避免对 PostgreSQL json 做等值比较。
+    if let Some(queue) = revision.pending_rewrites {
+        run_update = run_update.col_expr(
+            novel_autopilot_run::Column::PendingRewrites,
+            Expr::value(queue),
+        );
+    }
+    let run_update = run_update
+        .col_expr(
+            novel_autopilot_run::Column::ConsecutiveProviderFailures,
+            Expr::value(0),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::ConsecutiveQualityFailures,
+            Expr::value(0),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::LastErrorCode,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            novel_autopilot_run::Column::Version,
+            Expr::col(novel_autopilot_run::Column::Version).add(1),
+        )
+        .col_expr(novel_autopilot_run::Column::UpdatedAt, Expr::value(now))
+        .filter(novel_autopilot_run::Column::Id.eq(&run.id))
+        .filter(novel_autopilot_run::Column::UserId.eq(&run.user_id))
+        .filter(novel_autopilot_run::Column::Version.eq(run.version))
+        .filter(novel_autopilot_run::Column::Epoch.eq(run.epoch))
+        .filter(novel_autopilot_run::Column::CurrentStep.eq(&step.step_key))
+        .filter(match step.background_task_id.as_deref() {
+            Some(id) => novel_autopilot_run::Column::ActiveBackgroundTaskId.eq(id),
+            None => novel_autopilot_run::Column::ActiveBackgroundTaskId.is_null(),
+        })
+        .filter(novel_autopilot_run::Column::Status.eq(NovelAutopilotRunStatus::Running.as_str()))
+        .exec(&txn)
+        .await
+        .map_err(database_error)?;
+    if run_update.rows_affected != 1 {
+        return Err(NovelAutopilotRepositoryError::StaleEpoch);
+    }
+
+    let step_update = novel_autopilot_step_run::Entity::update_many()
+        .col_expr(
+            novel_autopilot_step_run::Column::Status,
+            Expr::value(NovelAutopilotStepStatus::Completed.as_str()),
+        )
+        .col_expr(
+            novel_autopilot_step_run::Column::ResultDigest,
+            Expr::value(Some(revision.result_digest)),
+        )
+        .col_expr(
+            novel_autopilot_step_run::Column::QualityDecision,
+            Expr::value(Some(
+                NovelAutopilotQualityDecision::Accept.as_str().to_string(),
+            )),
+        )
+        .col_expr(
+            novel_autopilot_step_run::Column::ErrorCode,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            novel_autopilot_step_run::Column::CompletedAt,
+            Expr::value(Some(now)),
+        )
+        .col_expr(
+            novel_autopilot_step_run::Column::UpdatedAt,
+            Expr::value(now),
+        )
+        .filter(novel_autopilot_step_run::Column::Id.eq(&step.id))
+        .filter(novel_autopilot_step_run::Column::RunId.eq(&run.id))
+        .filter(novel_autopilot_step_run::Column::RunEpoch.eq(run.epoch))
+        .filter(novel_autopilot_step_run::Column::StepKey.eq(&step.step_key))
+        .filter(novel_autopilot_step_run::Column::Attempt.eq(step.attempt))
+        .filter(novel_autopilot_step_run::Column::StepType.eq(&step.step_type))
+        .filter(match step.background_task_id.as_deref() {
+            Some(id) => novel_autopilot_step_run::Column::BackgroundTaskId.eq(id),
+            None => novel_autopilot_step_run::Column::BackgroundTaskId.is_null(),
+        })
+        .filter(
+            novel_autopilot_step_run::Column::Status.eq(NovelAutopilotStepStatus::Running.as_str()),
+        )
+        .exec(&txn)
+        .await
+        .map_err(database_error)?;
+    if step_update.rows_affected != 1 {
+        return Err(NovelAutopilotRepositoryError::InvalidTransition);
+    }
+
+    txn.commit().await.map_err(database_error)?;
+    reload_claimed(db, &step.id, &run.id, &run.user_id).await
 }

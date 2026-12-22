@@ -209,7 +209,9 @@ test.describe('batch generation polling runtime', () => {
   test('invalidates an older same-task session before applying its delayed response', async () => {
     let releaseFirst: ((status: ChapterBatchGenerateStatusResponse) => void) | undefined;
     let requestCount = 0;
-    const harness = buildHarness(async () => {
+    const guards: Array<() => boolean> = [];
+    const harness = buildHarness(async (_id, _projectId, isCurrent) => {
+      guards.push(isCurrent);
       requestCount += 1;
       if (requestCount === 1) {
         return new Promise((resolve) => {
@@ -227,6 +229,7 @@ test.describe('batch generation polling runtime', () => {
     await flush();
 
     expect(first.events).toEqual([]);
+    expect(guards.map((guard) => guard())).toEqual([false, true]);
     expect(second.events).toContain('progress');
   });
 
@@ -279,7 +282,22 @@ test.describe('batch generation polling runtime', () => {
     session.stop();
   });
 
-  test('stop cancels polling, close timeout and deferred refresh handles', async () => {
+  test('cancels a pending progress refresh before the final refresh', async () => {
+    let completed = false;
+    const harness = buildHarness(async () => completed ? buildStatus({ status: 'completed', completed: 3 }) : buildStatus());
+    const state = buildOptions();
+    const session = harness.runtime(state.options);
+    await flush();
+    expect(harness.deferred.size).toBe(1);
+    completed = true;
+    harness.timeouts.values().next().value?.();
+    await flush();
+    expect(harness.deferred.size).toBe(0);
+    expect(state.events.filter((event) => event === 'chapters')).toHaveLength(1);
+    session.stop();
+  });
+
+  test('terminal responses schedule only the close timeout', async () => {
     const harness = buildHarness(async () => buildStatus({ status: 'completed', completed: 3 }));
     const state = buildOptions();
     const session = harness.runtime(state.options);
@@ -288,7 +306,7 @@ test.describe('batch generation polling runtime', () => {
     session.stop();
 
     expect(harness.clearedTimeouts).toHaveLength(1);
-    expect(harness.cancelledDeferred).toHaveLength(1);
+    expect(harness.cancelledDeferred).toHaveLength(0);
     expect(harness.timeouts.size).toBe(0);
     expect(harness.deferred.size).toBe(0);
   });

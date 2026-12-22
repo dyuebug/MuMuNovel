@@ -21,28 +21,23 @@ instruction.
 ## Directory Layout
 
 ```text
+backend-rs/
+  src/main.rs             CLI and HTTP bootstrap
+  src/api/                Axum routing, HTTP and SSE adapters
+  src/services/           use cases, rules and workflow persistence
+  src/models/             SeaORM entities
+  src/db/                 connections
+  src/tasks/              in-process registry, snapshot and recovery
+  src/ai/ and src/mcp/    external adapters
+  crates/generation-contract/    pure generation data contracts
 backend/
-├── app/
-│   ├── main.py
-│   ├── bootstrap/          # app factory, lifespan, router/static registration
-│   ├── api/                # FastAPI routers and request orchestration
-│   ├── services/           # business logic, AI orchestration, task runtime
-│   ├── models/             # SQLAlchemy ORM models
-│   ├── schemas/            # Pydantic request/response contracts
-│   ├── middleware/         # auth and request-id middleware
-│   ├── mcp/                # MCP integration
-│   ├── utils/              # focused helpers shared across modules
-│   ├── database.py         # engine/session management and health checks
-│   ├── config.py           # settings and environment loading
-│   └── logger.py           # unified logging setup
-├── alembic/                # PostgreSQL and SQLite migrations
-├── scripts/                # migration and operational scripts
-├── tests/                  # pytest API / service / schema coverage
-├── tools/                  # diagnostics, smoke scripts, support tooling
-└── static/                 # built frontend assets served by FastAPI
+  alembic/postgres/ and migrator_app/    revision history and metadata
+  tests/ and tools/                     Python support
+  scripts/                              database initialization and tooling
+  static/                               frontend build output
 ```
 
----
+Prefer domain-local helpers under the existing services. Add a module when it owns a rule, transaction or integration boundary. Avoid layers that only pass through arguments.
 
 ## Module Organization
 
@@ -96,10 +91,8 @@ backend/
 ### Database, migrations, and tooling
 
 - Runtime database access belongs to Rust service owners.
-- Schema evolution is handled by Alembic and related migrator support under
-  `backend/alembic/`, `backend/migrator_app/`, and `backend/scripts/`.
-- Do not introduce ad hoc startup-time schema mutation in feature code.
-
+- The Rust `migration-executor` applies PostgreSQL revisions in a separate job. Trace historical mappings in Python when needed.
+- Keep startup free of implicit schema mutations.
 
 ### Fast redeploy Rust migration contract
 
@@ -179,44 +172,15 @@ Invoke-DatabaseMigrator
 docker compose -f docker-compose.strangler.yml up -d --no-deps --force-recreate rust-backend
 ```
 
-### Tests
+### Tests and naming
 
-- Put backend tests under `backend/tests/`.
-- Existing suites are organized by concern, especially `test_api/`,
-  `test_services/`, and `test_schemas/`.
-- Follow that split instead of creating flat, mixed-purpose test files.
-- Use `backend/tests/test_support/` for retired Python runtime shims and
-  fixtures when a legacy test still needs them.
-
----
-
-## Naming Conventions
-
-- Use snake_case for Python files and folders.
-- Name API route files by domain or workflow, not by vague HTTP nouns.
-  Examples: `settings.py`, `background_tasks.py`,
-  `chapter_generation_routes.py`.
-- Name service files by responsibility and pipeline stage. If a workflow has
-  distinct create/query/runtime/finalize stages, reflect that in filenames.
-- Reserve `*_compat_service.py` for compatibility wrappers during gradual
-  refactors. Avoid putting fresh core logic there.
-- Keep chapter-domain files aligned with the existing split instead of adding
-  new logic back into a monolithic `chapters.py`.
-
----
+Put Rust regressions beside their owning module with `#[cfg(test)]` or in its test submodule. Reuse fixture setup without coupling expectations to production output. Keep Python tool checks in `backend/tests/test_tools/`. Use snake_case module names tied to the workflow.
 
 ## Examples
 
-- App composition:
-  `backend/app/main.py`, `backend/app/bootstrap/app_factory.py`
-- Thin route + service handoff:
-  `backend/app/api/background_tasks.py`,
-  `backend/app/services/background_task_manager.py`
-- ORM / schema separation:
-  `backend/app/models/chapter.py`,
-  `backend/app/schemas/chapter.py`
-- Session and health infrastructure:
-  `backend/app/database.py`
+- [Batch HTTP adapter](../../../backend-rs/src/api/chapter_batch_generation.rs)
+- [Batch workflow](../../../backend-rs/src/services/chapter_batch_generation_write_workflow_service/write_workflow_owner.rs)
+- [Task persistence](../../../backend-rs/src/tasks/persistence.rs)
 
 ## Anti-Patterns
 

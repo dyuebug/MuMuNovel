@@ -34,12 +34,14 @@ const installBatchGenerationSessionMocks = async (
   });
 
   await page.addInitScript(() => {
+    if (sessionStorage.getItem('batch-session-initialized')) return;
     localStorage.clear();
     sessionStorage.clear();
+    sessionStorage.setItem('batch-session-initialized', '1');
     localStorage.setItem('announcement_hide_forever', 'true');
   });
   await installCompletedTaskProjectShellMocks(page, projectId);
-  await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+  await page.route((url) => url.pathname === `/api/chapters/project/${projectId}`, async (route) => {
     await fulfillJson(route, {
       total: 1,
       items: [{
@@ -123,6 +125,34 @@ test.describe('chapter batch generation session', () => {
     await page.waitForTimeout(300);
     expect(api.counts().statusRequests).toBe(1);
     await expect(page.getByText('Restored the active batch generation task.')).toHaveCount(1);
+  });
+
+  test('restores after reload and ignores a pending poll after cancellation', async ({ page }) => {
+    const projectId = 'batch-session-cancel-project';
+    const taskId = `${projectId}-batch-task`;
+    const api = await installBatchGenerationSessionMocks(page, projectId, { delayStatusResponse: true });
+    await page.route(`**/api/chapters/batch-generate/${taskId}/cancel`, (route) => fulfillJson(route, {
+      batch_id: taskId, completed_chapters: 0, total_chapters: 3, message: '任务已取消',
+    }));
+    await page.goto(`/project/${projectId}/chapters`);
+    await api.waitForStatusRequest();
+    await page.reload();
+    await expect.poll(() => api.counts().statusRequests).toBeGreaterThanOrEqual(2);
+    const progress = page.getByText('正在生成第 1 / 3 章');
+    await expect(progress).toBeVisible();
+    await page.getByRole('button', { name: '取消任务', exact: true }).click();
+    await page.getByRole('button', { name: '停止任务', exact: true }).click();
+    await expect(progress).toBeHidden();
+    const readStatus = () => page.evaluate((id) => (
+      JSON.parse(localStorage.getItem('background-task-store') ?? '{}').state?.tasks[id]?.status
+    ), taskId);
+    await expect.poll(readStatus).toBe('cancelled');
+    const beforeRelease = api.counts().statusRequests;
+    api.releaseStatusResponse();
+    await page.waitForTimeout(2200);
+    expect(api.counts().statusRequests).toBe(beforeRelease);
+    expect(await readStatus()).toBe('cancelled');
+    await expect(progress).toBeHidden();
   });
 
   test('ignores an active-task restore response after the page becomes stale', async ({ page }) => {

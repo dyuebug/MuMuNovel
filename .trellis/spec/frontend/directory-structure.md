@@ -78,7 +78,7 @@ frontend/
 
 - Domain HTTP modules live in `src/services/modules/`.
 - Shared HTTP transport lives in `src/services/core/httpClient.ts`.
-- Aggregate service exports live in `src/services/modularApi.ts`.
+- Keep `src/services/modularApi.ts` and `src/services/api.ts` for compatibility only. Use direct module imports in runtime code.
 - Zustand stores live in `src/store/`.
 - Query/command/workflow helpers increasingly live in `src/features/<domain>/`.
 - New code should prefer the modular or feature-oriented layout rather than
@@ -117,9 +117,9 @@ frontend/
   `frontend/src/features/chapters/`,
   `frontend/src/features/projects/`
 - Service/store separation:
-  `frontend/src/services/modularApi.ts`,
+  `frontend/src/services/modules/chapterBatchTasks.ts`,
   `frontend/src/store/index.ts`,
-  `frontend/src/store/hooks.ts`
+  `frontend/src/features/projects/storeSync.ts`
 
 ## Anti-Patterns
 

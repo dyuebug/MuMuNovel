@@ -6,30 +6,14 @@
 
 ## Overview
 
-The backend uses SQLAlchemy ORM models under `app/models/`, async sessions
-from `backend/tests/test_support/database_test_support.py` for test-only
-support, and Alembic-based schema evolution. Query code is
-distributed between route files and service/query services, but the project
-expects schema changes, default semantics, and backward compatibility to be
-treated as high-risk changes.
-
----
+Rust services use SeaORM with entities under `backend-rs/src/models/`. Compose deploys PostgreSQL and runs the Rust migration executor before the server. SQLite remains a build and test capability. See the [database guide](../../../docs/08-数据库设计.md).
 
 ## Query Patterns
 
-- FastAPI routes usually receive `AsyncSession` via `Depends(get_db)`.
-- `backend/tests/test_support/database_test_support.py` is the remaining
-  Python database/session support boundary for tests; it tracks session
-  stats, rolls back open transactions, and always closes the session.
-- Keep user isolation explicit. Some tables have a direct `user_id`; others
-  are scoped indirectly via `project_id`. Before changing queries, identify
-  which isolation path applies.
-- Query-heavy logic should move into focused services or query services when
-  route code starts repeating.
-- Representative files:
-  `backend/tests/test_support/database_test_support.py`,
-  `backend/app/api/background_tasks.py`,
-  `backend/app/services/chapter_crud_query_service.py`.
+- Scope lookups by the authenticated owner and resource. Keep a stable order when paginating.
+- Preserve version, status and ownership checks at commit time. Check affected rows. Keep related writes in a transaction and verify rollback on partial failure.
+- Trace polling, SSE, replay and UI consumers before changing task columns or defaults.
+- Preserve query semantics when reusing repository code. Avoid holding transactions across model calls.
 
 ### Convention: Nullable CAS Fences Must Use Explicit NULL Predicates
 
@@ -51,14 +35,9 @@ branches, and validate critical orchestration paths against real PostgreSQL.
 
 ## Migrations
 
-- Schema evolution is managed through Alembic, not runtime schema sync.
-- The current repository also has explicit migration orchestration scripts
-  under `backend/scripts/`, including deployment-time migration runners.
-- If a model field changes, trace all of:
-  ORM model, Alembic migration, Pydantic schema, service logic, and tests.
-- Treat PostgreSQL and SQLite support as a compatibility concern when touching
-  migrations or bootstrap assumptions.
-- Do not rely on startup side effects to create or fix tables.
+Review the Rust revision catalog, executable steps, existing SQL, ORM model, service DTO, test data and downstream consumers together. Exercise empty, previous and current schemas in isolation. Check lock contention and failure recovery. Do not change startup schema sync to bypass migrations.
+
+The following Alembic rules apply to frozen metadata and support tooling.
 
 ### Convention: Central Alembic Model Registry
 
@@ -68,7 +47,7 @@ duplicating manual import lists.
 
 **Why**: The project still keeps a frozen Python migrator metadata package for
 schema health and legacy inspection. Centralizing the registry avoids env-file
-drift, keeps PostgreSQL and SQLite bootstrap behavior aligned, and makes it
+drift, keeps PostgreSQL inspection consistent, and makes it
 obvious which helper owns metadata population.
 
 **Signature**:
@@ -99,9 +78,7 @@ loaded_model_names: tuple[str, ...] = load_all_models()
   module names through `backend/tests/test_support/retired_runtime_test_support.py`, but
   live migration code must not import them.
 - The remaining Python database/session helper used by tests lives in
-  `backend/tests/test_support/database_test_support.py`; live Rust migration
-  contracts should point at that test-support boundary instead of the retired
-  runtime database module.
+  `backend/tests/test_support/database_test_support.py`; production migrations remain independent of this test fixture.
 
 **Validation & Error Matrix**:
 - Helper not called before `target_metadata` setup -> Alembic metadata may be
@@ -114,11 +91,8 @@ loaded_model_names: tuple[str, ...] = load_all_models()
   package than necessary.
 
 **Good/Base/Bad Cases**:
-- Good: one helper populates all migrator models, and both env files call it.
-- Base: PostgreSQL env uses the helper; SQLite env keeps the same call pattern
-  behind its legacy opt-in gate.
-- Bad: each env file hard-codes its own model import list.
-- Bad: an env file binds `Base.metadata` before the model registry is loaded.
+- Good: the PostgreSQL environment loads the central registry before accessing metadata.
+- Bad: an environment hard-codes imports, restores a retired SQLite gate or binds metadata before registration.
 
 **Tests Required**:
 - Add a focused test that calls `load_all_models()` and asserts representative
@@ -163,8 +137,7 @@ bootstrap logic, and false confidence that SQLite is still a supported
 migration path.
 
 **Contract**:
-- PostgreSQL migrations run through Rust `migration-executor` and
-  `backend/alembic/postgres/env.py`.
+- Rust `migration-executor` applies production migrations. The PostgreSQL Alembic environment supports historical inspection.
 - SQLite migration scripts, if any historical copies remain in the tree, are
   archive-only source-map artifacts and must not be treated as supported
   runtime inputs.
@@ -179,46 +152,8 @@ migration path.
 
 ---
 
-## Naming Conventions
+## Naming and review
 
-- ORM model files use snake_case and generally map one primary model group per
-  file, for example `project.py`, `chapter.py`, `batch_generation_task.py`.
-- Table/column naming is persistence-driven and should remain aligned with the
-  existing SQLAlchemy/Alembic shape instead of being renamed casually for API
-  aesthetics.
-- When adding broadly shared models, update `backend/app/models/__init__.py`
-  so callers can keep using the centralized import surface.
+Register SeaORM models in `backend-rs/src/models/mod.rs`. Preserve table names and nullability. Trace database defaults independently of Rust and Python defaults. For example, compare [batch tasks](../../../backend-rs/src/models/batch_generation_task.rs) with [snapshots](../../../backend-rs/src/models/batch_generation_snapshot.rs) and the recovery consumer. Never infer cross-process safety from the generic in-memory task registry.
 
----
-
-## Common Mistakes
-
-- Adding fields without checking Alembic coverage.
-- Silently widening nullability or relying only on Python-side defaults when
-  the database semantics matter to shared-runtime behavior.
-- Editing task/runtime tables without reviewing recovery, polling, and UI
-  consumers.
-- Bypassing `get_db()` session handling patterns in normal request code.
-
-## Additional Notes
-
-- Be explicit about default values and nullable behavior. This repository has
-  ongoing work around schema/default drift, especially for runtime task tables.
-- If a Python-side default encodes business semantics, verify whether the
-  database has an equivalent server default. Do not assume ORM defaults alone
-  are sufficient.
-- Task-oriented tables such as `analysis_tasks`, `batch_generation_tasks`,
-  and `regeneration_tasks` require extra care because they are consumed across
-  recovery, polling, and UI layers.
-
-## Examples
-
-- Session dependency and rollback/close behavior:
-  `backend/tests/test_support/database_test_support.py`
-- User-scoped settings lookup and auto-bootstrap:
-  `backend/app/api/background_tasks.py`
-- Runtime-task persistence model examples:
-  `backend/app/models/analysis_task.py`,
-  `backend/app/models/batch_generation_task.py`,
-  `backend/app/models/regeneration_task.py`
-
+Shared task admission and the queued audit must commit together. Use the database clock for leases and a new owner token on each takeover. Reject stale progress, output and terminal writes. Keep chapter content, history, word totals and the pending analysis receipt in one transaction. See the [PostgreSQL test matrix](../../../docs/06-后端开发.md).

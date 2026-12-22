@@ -531,6 +531,15 @@ pub(crate) fn spawn_startup_reconciliation(
 
         let mut recovered_count = 0_u64;
         for run in runs {
+            if dispatch_runtime.registry.shared.is_some() {
+                if let Some(id) = run.active_background_task_id.as_deref() {
+                    match dispatch_runtime.registry.try_get(id).await {
+                        Ok(Some(task)) if task.status.is_active() => continue,
+                        Err(_) => continue,
+                        _ => {}
+                    }
+                }
+            }
             let recovered = match NovelAutopilotRepository::prepare_startup_recovery(
                 &db,
                 &run.id,
@@ -603,9 +612,10 @@ async fn run_needs_dispatch_retry(
     let Some(task_id) = run.active_background_task_id.as_deref() else {
         return true;
     };
-    match registry.get(task_id).await {
-        Some(task) => !task.status.is_active(),
-        None => true,
+    match registry.try_get(task_id).await {
+        Ok(Some(task)) => !task.status.is_active(),
+        Ok(None) => true,
+        Err(_) => false,
     }
 }
 

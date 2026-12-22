@@ -1,8 +1,9 @@
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
     sea_query::{Expr, ExprTrait},
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -12,6 +13,24 @@ use crate::services::foreshadow_service::ForeshadowService;
 use crate::services::story_memory_vector_index_service::delete_story_memory_vector_records_by_chapter;
 
 pub struct ChapterService;
+
+#[derive(Debug, FromQueryResult, serde::Serialize)]
+pub struct ChapterListItem {
+    pub id: String,
+    pub project_id: String,
+    pub chapter_number: i32,
+    pub title: String,
+    pub summary: Option<String>,
+    pub word_count: i32,
+    pub status: String,
+    pub outline_id: Option<String>,
+    pub sub_index: i32,
+    pub expansion_plan: Option<String>,
+    pub has_content: bool,
+    pub content_preview: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: Option<NaiveDateTime>,
+}
 
 #[cfg(test)]
 pub(crate) fn project_current_words_after_delta(current_words: i32, delta: i32) -> i32 {
@@ -60,6 +79,7 @@ pub(crate) struct ChapterCreateAttributes<'a> {
     pub(crate) expansion_plan: Option<&'a str>,
 }
 
+#[cfg(test)]
 pub(crate) fn python_parity_navigation_neighbors(
     chapters: &[chapter::Model],
     current_chapter_number: i32,
@@ -79,60 +99,24 @@ pub(crate) fn python_parity_navigation_neighbors(
 }
 
 impl ChapterService {
-    async fn verify_project_access(
-        db: &DatabaseConnection,
+    async fn verify_project_access<C>(
+        db: &C,
         project_id: &str,
         user_id: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, String>
+    where
+        C: ConnectionTrait,
+    {
         let exists = project::Entity::find()
+            .select_only()
+            .column(project::Column::Id)
             .filter(project::Column::Id.eq(project_id))
             .filter(project::Column::UserId.eq(user_id))
+            .into_tuple::<String>()
             .one(db)
             .await
-            .map_err(|e| format!("{}", e))?;
+            .map_err(|error| error.to_string())?;
         Ok(exists.is_some())
-    }
-
-    async fn cleanup_chapter_generated_artifacts(
-        db: &DatabaseConnection,
-        project_id: &str,
-        chapter_id: &str,
-    ) {
-        if let Err(error) = story_memory::Entity::delete_many()
-            .filter(story_memory::Column::ProjectId.eq(project_id))
-            .filter(story_memory::Column::ChapterId.eq(chapter_id))
-            .exec(db)
-            .await
-        {
-            warn!(
-                project_id = %project_id,
-                chapter_id = %chapter_id,
-                error = %error,
-                "failed to delete chapter memories during chapter deletion cleanup"
-            );
-        }
-
-        if let Err(error) =
-            delete_story_memory_vector_records_by_chapter(project_id, chapter_id).await
-        {
-            warn!(
-                project_id = %project_id,
-                chapter_id = %chapter_id,
-                error = %error,
-                "failed to delete chapter memory vectors during chapter deletion cleanup"
-            );
-        }
-
-        if let Err(error) =
-            ForeshadowService::delete_chapter_analysis_foreshadows(db, project_id, chapter_id).await
-        {
-            warn!(
-                project_id = %project_id,
-                chapter_id = %chapter_id,
-                error = %error,
-                "failed to delete chapter analysis foreshadows during chapter deletion cleanup"
-            );
-        }
     }
 
     pub async fn create(
@@ -171,17 +155,16 @@ impl ChapterService {
             created_at: Set(now),
             updated_at: Set(Some(now)),
         };
-        let txn = db.begin().await.map_err(|e| format!("{}", e))?;
+        let txn = db.begin().await.map_err(|error| error.to_string())?;
         let chapter = model
             .insert(&txn)
             .await
-            .map_err(|e| format!("{}", e))
-            .map(Some)?;
+            .map_err(|error| error.to_string())?;
         adjust_project_current_words(&txn, project_id, word_count, now)
             .await
-            .map_err(|e| format!("{}", e))?;
-        txn.commit().await.map_err(|e| format!("{}", e))?;
-        Ok(chapter)
+            .map_err(|error| error.to_string())?;
+        txn.commit().await.map_err(|error| error.to_string())?;
+        Ok(Some(chapter))
     }
 
     /// Create a pending chapter (used by wizard outline one-to-one mode)
@@ -207,7 +190,7 @@ impl ChapterService {
             created_at: Set(now),
             updated_at: Set(Some(now)),
         };
-        model.insert(db).await.map_err(|e| format!("{}", e))
+        model.insert(db).await.map_err(|error| error.to_string())
     }
 
     pub async fn list_by_project(
@@ -223,7 +206,52 @@ impl ChapterService {
             .order_by_asc(chapter::Column::ChapterNumber)
             .all(db)
             .await
-            .map_err(|e| format!("{}", e))
+            .map_err(|error| error.to_string())
+            .map(Some)
+    }
+
+    pub async fn list_items_by_project(
+        db: &DatabaseConnection,
+        project_id: &str,
+        user_id: &str,
+    ) -> Result<Option<Vec<ChapterListItem>>, String> {
+        if !Self::verify_project_access(db, project_id, user_id).await? {
+            return Ok(None);
+        }
+
+        // 与前端 String.trim() 对齐，不能用字数或截断后的预览判断正文是否为空。
+        const JS_WHITESPACE: &str = "\t\n\u{000b}\u{000c}\r \u{00a0}\u{1680}\
+            \u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\
+            \u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+        let has_content = match db.get_database_backend() {
+            DbBackend::Postgres => "BTRIM(COALESCE(content, ''), $1) <> ''",
+            _ => "TRIM(COALESCE(content, ''), ?) <> ''",
+        };
+        chapter::Entity::find()
+            .select_only()
+            .column(chapter::Column::Id)
+            .column(chapter::Column::ProjectId)
+            .column(chapter::Column::ChapterNumber)
+            .column(chapter::Column::Title)
+            .column(chapter::Column::Summary)
+            .column(chapter::Column::WordCount)
+            .column(chapter::Column::Status)
+            .column(chapter::Column::OutlineId)
+            .column(chapter::Column::SubIndex)
+            .column(chapter::Column::ExpansionPlan)
+            .column_as(
+                Expr::cust_with_values(has_content, [JS_WHITESPACE]),
+                "has_content",
+            )
+            .column_as(Expr::cust("SUBSTR(content, 1, 151)"), "content_preview")
+            .column(chapter::Column::CreatedAt)
+            .column(chapter::Column::UpdatedAt)
+            .filter(chapter::Column::ProjectId.eq(project_id))
+            .order_by_asc(chapter::Column::ChapterNumber)
+            .into_model::<ChapterListItem>()
+            .all(db)
+            .await
+            .map_err(|error| error.to_string())
             .map(Some)
     }
 
@@ -232,34 +260,58 @@ impl ChapterService {
         chapter_id: &str,
         user_id: &str,
     ) -> Result<Option<chapter::Model>, String> {
-        let c = chapter::Entity::find_by_id(chapter_id)
+        let Some(chapter) = chapter::Entity::find_by_id(chapter_id)
             .one(db)
             .await
-            .map_err(|e| format!("{}", e))?;
-        match c {
-            Some(ref ch) => {
-                if !Self::verify_project_access(db, &ch.project_id, user_id).await? {
-                    return Ok(None);
-                }
-                Ok(Some(ch.clone()))
-            }
-            None => Ok(None),
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let authorized = Self::verify_project_access(db, &chapter.project_id, user_id).await?;
+        Ok(authorized.then_some(chapter))
+    }
+
+    async fn begin_chapter_write(
+        db: &DatabaseConnection,
+        chapter_id: &str,
+        user_id: &str,
+    ) -> Result<Option<(DatabaseTransaction, chapter::Model)>, String> {
+        let txn = db.begin().await.map_err(|error| error.to_string())?;
+        let Some(chapter) = chapter::Entity::find_by_id(chapter_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        if !Self::verify_project_access(&txn, &chapter.project_id, user_id).await? {
+            return Ok(None);
         }
+        Ok(Some((txn, chapter)))
     }
 
     pub async fn update(
         db: &DatabaseConnection,
         chapter_id: &str,
         user_id: &str,
-        title: Option<&str>,
-        content: Option<&str>,
-        summary: Option<&str>,
-        status: Option<&str>,
-    ) -> Result<Option<chapter::Model>, String> {
-        let existing = Self::get(db, chapter_id, user_id).await?;
-        let Some(model) = existing else {
+        edit: super::ChapterEdit<'_>,
+    ) -> Result<Option<chapter::Model>, super::WriteError> {
+        let Some((txn, model)) = Self::begin_chapter_write(db, chapter_id, user_id).await? else {
             return Ok(None);
         };
+        let super::ChapterEdit {
+            title,
+            content,
+            summary,
+            status,
+            expected_revision,
+        } = edit;
+        // 在所有权和行锁校验后比较快照。冲突时整笔事务不写入。
+        super::check_revision(&model, expected_revision)?;
+        if content.is_some() && expected_revision.is_none() {
+            super::LEGACY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let old_word_count = model.word_count;
         let project_id = model.project_id.clone();
         let mut next_word_count = old_word_count;
@@ -281,12 +333,10 @@ impl ChapterService {
         }
         let now = Utc::now().naive_utc();
         active.updated_at = Set(Some(now));
-        let txn = db.begin().await.map_err(|e| format!("{}", e))?;
         let updated = active
             .update(&txn)
             .await
-            .map_err(|e| format!("{}", e))
-            .map(Some)?;
+            .map_err(|error| error.to_string())?;
         adjust_project_current_words(
             &txn,
             &project_id,
@@ -294,9 +344,9 @@ impl ChapterService {
             now,
         )
         .await
-        .map_err(|e| format!("{}", e))?;
-        txn.commit().await.map_err(|e| format!("{}", e))?;
-        Ok(updated)
+        .map_err(|error| error.to_string())?;
+        txn.commit().await.map_err(|error| error.to_string())?;
+        Ok(Some(updated))
     }
 
     pub async fn delete(
@@ -304,26 +354,44 @@ impl ChapterService {
         chapter_id: &str,
         user_id: &str,
     ) -> Result<Option<()>, String> {
-        let existing = Self::get(db, chapter_id, user_id).await?;
-        let Some(chapter) = existing else {
+        let Some((txn, chapter)) = Self::begin_chapter_write(db, chapter_id, user_id).await? else {
             return Ok(None);
         };
         let project_id = chapter.project_id.clone();
         let word_count = chapter.word_count;
-        Self::cleanup_chapter_generated_artifacts(db, &project_id, chapter_id).await;
-        let now = Utc::now().naive_utc();
-        let txn = db.begin().await.map_err(|e| format!("{}", e))?;
-        let deleted = chapter::Entity::delete_by_id(chapter_id)
+        story_memory::Entity::delete_many()
+            .filter(story_memory::Column::ProjectId.eq(&project_id))
+            .filter(story_memory::Column::ChapterId.eq(chapter_id))
             .exec(&txn)
             .await
-            .map_err(|e| format!("{}", e))?;
+            .map_err(|error| format!("{}", error))?;
+        ForeshadowService::delete_chapter_analysis_foreshadows(&txn, &project_id, chapter_id)
+            .await
+            .map_err(|error| format!("{}", error))?;
+        let now = Utc::now().naive_utc();
+        let deleted = chapter::Entity::delete_many()
+            .filter(chapter::Column::Id.eq(chapter_id))
+            .filter(chapter::Column::ProjectId.eq(&project_id))
+            .exec(&txn)
+            .await
+            .map_err(|error| error.to_string())?;
         if deleted.rows_affected != 1 {
             return Err(DbErr::RecordNotUpdated.to_string());
         }
         adjust_project_current_words(&txn, &project_id, word_count.saturating_neg(), now)
             .await
-            .map_err(|e| format!("{}", e))?;
-        txn.commit().await.map_err(|e| format!("{}", e))?;
+            .map_err(|error| error.to_string())?;
+        txn.commit().await.map_err(|error| error.to_string())?;
+        if let Err(error) =
+            delete_story_memory_vector_records_by_chapter(&project_id, chapter_id).await
+        {
+            warn!(
+                project_id = %project_id,
+                chapter_id = %chapter_id,
+                error = %error,
+                "failed to delete chapter memory vectors after chapter deletion"
+            );
+        }
         Ok(Some(()))
     }
 
@@ -344,21 +412,22 @@ impl ChapterService {
             return Ok(None);
         };
 
-        let navigation_chapters = chapter::Entity::find()
+        let previous = chapter::Entity::find()
             .filter(chapter::Column::ProjectId.eq(&ch.project_id))
-            .filter(
-                chapter::Column::ChapterNumber
-                    .lt(ch.chapter_number)
-                    .or(chapter::Column::ChapterNumber.gt(ch.chapter_number)),
-            )
-            .all(db)
+            .filter(chapter::Column::ChapterNumber.lt(ch.chapter_number))
+            .order_by_desc(chapter::Column::ChapterNumber)
+            .one(db)
             .await
-            .map_err(|e| format!("{}", e))?;
+            .map_err(|error| error.to_string())?;
+        let next = chapter::Entity::find()
+            .filter(chapter::Column::ProjectId.eq(&ch.project_id))
+            .filter(chapter::Column::ChapterNumber.gt(ch.chapter_number))
+            .order_by_asc(chapter::Column::ChapterNumber)
+            .one(db)
+            .await
+            .map_err(|error| error.to_string())?;
 
-        let (prev, next) =
-            python_parity_navigation_neighbors(&navigation_chapters, ch.chapter_number);
-
-        Ok(Some((prev, current, next)))
+        Ok(Some((previous, current, next)))
     }
 
     pub async fn update_expansion_plan(
@@ -366,19 +435,23 @@ impl ChapterService {
         chapter_id: &str,
         user_id: &str,
         plan: &str,
+        summary: Option<&str>,
     ) -> Result<Option<chapter::Model>, String> {
-        let existing = Self::get(db, chapter_id, user_id).await?;
-        let Some(model) = existing else {
+        let Some((txn, model)) = Self::begin_chapter_write(db, chapter_id, user_id).await? else {
             return Ok(None);
         };
         let mut active: chapter::ActiveModel = model.into();
-        active.expansion_plan = Set(Some(plan.to_string()));
+        active.expansion_plan = Set(Some(plan.to_owned()));
+        if let Some(summary) = summary {
+            active.summary = Set(Some(summary.to_owned()));
+        }
         active.updated_at = Set(Some(Utc::now().naive_utc()));
-        active
-            .update(db)
+        let updated = active
+            .update(&txn)
             .await
-            .map_err(|e| format!("{}", e))
-            .map(Some)
+            .map_err(|error| error.to_string())?;
+        txn.commit().await.map_err(|error| error.to_string())?;
+        Ok(Some(updated))
     }
 }
 
@@ -454,7 +527,7 @@ mod tests {
         EntityTrait, Schema, Set,
     };
 
-    use crate::models::{chapter, project};
+    use crate::models::{chapter, foreshadow, plot_analysis, project, story_memory};
 
     use super::{
         adjust_project_current_words, build_chapter_service_owner_contract,
@@ -474,10 +547,31 @@ mod tests {
         for statement in [
             builder.build(&schema.create_table_from_entity(project::Entity)),
             builder.build(&schema.create_table_from_entity(chapter::Entity)),
+            builder.build(&schema.create_table_from_entity(story_memory::Entity)),
+            builder.build(&schema.create_table_from_entity(plot_analysis::Entity)),
+            builder.build(&schema.create_table_from_entity(foreshadow::Entity)),
         ] {
             db.execute(statement)
                 .await
                 .expect("create chapter service test table");
+        }
+        db
+    }
+
+    async fn setup_chapter_delete_rollback_db() -> DatabaseConnection {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect chapter delete rollback database");
+        let builder = DbBackend::Sqlite;
+        let schema = Schema::new(builder);
+        for statement in [
+            builder.build(&schema.create_table_from_entity(project::Entity)),
+            builder.build(&schema.create_table_from_entity(chapter::Entity)),
+            builder.build(&schema.create_table_from_entity(story_memory::Entity)),
+        ] {
+            db.execute(statement)
+                .await
+                .expect("create chapter delete rollback table");
         }
         db
     }
@@ -588,13 +682,233 @@ mod tests {
         assert_eq!(created.sub_index, 1);
         assert_eq!(load_project(&db).await.current_words, 4);
 
-        let updated =
-            ChapterService::update(&db, &created.id, USER_ID, None, Some("xy"), None, None)
-                .await
-                .expect("update chapter")
-                .expect("chapter update is authorized");
+        let updated = ChapterService::update(
+            &db,
+            &created.id,
+            USER_ID,
+            crate::services::chapter_service::ChapterEdit {
+                content: Some("xy"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update chapter")
+        .expect("chapter update is authorized");
         assert_eq!(updated.word_count, 2);
         assert_eq!(load_project(&db).await.current_words, 2);
+    }
+
+    #[tokio::test]
+    async fn stale_editor_cannot_overwrite_another_save_or_its_word_count() {
+        use crate::services::chapter_service::{revision, ChapterEdit, WriteError};
+        let db = setup_chapter_service_db().await;
+        insert_project(&db, 0).await;
+        let row = ChapterService::create_pending(&db, PROJECT_ID, "Title", 1)
+            .await
+            .unwrap();
+        let base = revision(
+            &ChapterService::get(&db, &row.id, USER_ID)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let edit = |text| ChapterEdit {
+            content: Some(text),
+            expected_revision: Some(base.as_str()),
+            ..Default::default()
+        };
+        let saved = ChapterService::update(&db, &row.id, USER_ID, edit("新版"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(revision(&saved), base);
+        assert!(matches!(
+            ChapterService::update(&db, &row.id, USER_ID, edit("更早的版本")).await,
+            Err(WriteError::Conflict)
+        ));
+        assert_eq!(load_project(&db).await.current_words, 2);
+        let current = ChapterService::get(&db, &row.id, USER_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.content.as_deref(), Some("新版"));
+    }
+
+    #[tokio::test]
+    async fn chapter_writes_require_ownership_and_plan_updates_preserve_content() {
+        let db = setup_chapter_service_db().await;
+        insert_project(&db, 0).await;
+        let chapter = ChapterService::create_pending(&db, PROJECT_ID, "Title", 1)
+            .await
+            .unwrap();
+        let id = chapter.id.as_str();
+        let unauthorized = "other-user";
+
+        assert!(ChapterService::get(&db, id, unauthorized)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ChapterService::update(
+            &db,
+            id,
+            unauthorized,
+            crate::services::chapter_service::ChapterEdit {
+                content: Some("bad"),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(ChapterService::delete(&db, id, unauthorized)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            ChapterService::update_expansion_plan(&db, id, unauthorized, "bad", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ChapterService::update_expansion_plan(&db, "missing", USER_ID, "{}", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let original = ChapterService::get(&db, id, USER_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.content, None);
+        assert_eq!(original.expansion_plan, None);
+        ChapterService::update(
+            &db,
+            id,
+            USER_ID,
+            crate::services::chapter_service::ChapterEdit {
+                content: Some("text"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let updated =
+            ChapterService::update_expansion_plan(&db, id, USER_ID, "{}", Some("summary"))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(updated.expansion_plan.as_deref(), Some("{}"));
+        assert_eq!(updated.content.as_deref(), Some("text"));
+        assert_eq!(updated.word_count, 4);
+        assert_eq!(updated.summary.as_deref(), Some("summary"));
+        let legacy = ChapterService::update_expansion_plan(&db, id, USER_ID, "legacy", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.summary, updated.summary);
+        let cleared = ChapterService::update_expansion_plan(&db, id, USER_ID, "{}", Some(""))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.summary.as_deref(), Some(""));
+        assert_eq!(load_project(&db).await.current_words, 4);
+    }
+
+    #[tokio::test]
+    async fn chapter_delete_commits_content_memory_and_project_word_changes_together() {
+        let db = setup_chapter_service_db().await;
+        insert_project(&db, 0).await;
+        let created = ChapterService::create(
+            &db,
+            PROJECT_ID,
+            USER_ID,
+            ChapterCreateAttributes {
+                title: "Chapter to delete",
+                chapter_number: 1,
+                content: Some("chapter body"),
+                summary: None,
+                status: None,
+                outline_id: None,
+                sub_index: None,
+                expansion_plan: None,
+            },
+        )
+        .await
+        .expect("create chapter")
+        .expect("chapter create is authorized");
+
+        let deleted = ChapterService::delete(&db, &created.id, USER_ID)
+            .await
+            .expect("delete chapter transaction");
+
+        assert_eq!(deleted, Some(()));
+        assert!(chapter::Entity::find_by_id(&created.id)
+            .one(&db)
+            .await
+            .expect("load deleted chapter")
+            .is_none());
+        assert_eq!(load_project(&db).await.current_words, 0);
+
+        let vector_path = std::path::Path::new("../backend/data/vector_memory")
+            .join(format!("{PROJECT_ID}.json"));
+        let _ = tokio::fs::remove_file(vector_path).await;
+    }
+
+    #[tokio::test]
+    async fn chapter_delete_rolls_back_database_cleanup_when_foreshadow_storage_is_unavailable() {
+        let db = setup_chapter_delete_rollback_db().await;
+        insert_project(&db, 12).await;
+        let chapter = ChapterService::create(
+            &db,
+            PROJECT_ID,
+            USER_ID,
+            ChapterCreateAttributes {
+                title: "Chapter with memory",
+                chapter_number: 1,
+                content: Some("chapter body"),
+                summary: None,
+                status: None,
+                outline_id: None,
+                sub_index: None,
+                expansion_plan: None,
+            },
+        )
+        .await
+        .expect("create chapter")
+        .expect("chapter create is authorized");
+        story_memory::ActiveModel {
+            id: Set("chapter-delete-memory".to_string()),
+            project_id: Set(PROJECT_ID.to_string()),
+            chapter_id: Set(Some(chapter.id.clone())),
+            memory_type: Set("event".to_string()),
+            content: Set("memory remains after rollback".to_string()),
+            story_timeline: Set(1),
+            chapter_position: Set(1),
+            text_length: Set(28),
+            is_foreshadow: Set(0),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert chapter memory");
+
+        let delete_result = ChapterService::delete(&db, &chapter.id, USER_ID).await;
+
+        assert!(delete_result.is_err());
+        assert!(chapter::Entity::find_by_id(&chapter.id)
+            .one(&db)
+            .await
+            .expect("load chapter after rollback")
+            .is_some());
+        assert!(story_memory::Entity::find_by_id("chapter-delete-memory")
+            .one(&db)
+            .await
+            .expect("load memory after rollback")
+            .is_some());
+        assert_eq!(load_project(&db).await.current_words, 24);
     }
 
     #[test]

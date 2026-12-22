@@ -22,6 +22,7 @@ import InlineDeferredPanel from '../components/InlineDeferredPanel';
 import { useDeferredMount } from '../hooks/useDeferredMount';
 import { useStore } from '../store';
 import { loadProjectChapters } from '../features/chapters/queries';
+import { hasChapterContent } from '../features/chapters/chapterContent';
 import { loadProjectCharacters } from '../features/characters/queries';
 import { isProjectCollectionFresh } from '../features/projects/collectionRefresh';
 import { designDisplayFont } from '../theme/themeConfig';
@@ -151,15 +152,12 @@ export default function Foreshadows() {
       {children}
     </Card>
   );
-  const chaptersWithContent = useMemo(
-    () => chapters.filter((chapter) => chapter.content && chapter.content.trim() !== ''),
-    [chapters],
-  );
   const currentMaxChapter = useMemo(
-    () => (chaptersWithContent.length > 0
-      ? Math.max(...chaptersWithContent.map((chapter) => chapter.chapter_number))
-      : undefined),
-    [chaptersWithContent],
+    () => chapters.reduce<number | undefined>((latest, chapter) => {
+      if (!hasChapterContent(chapter)) return latest;
+      return latest === undefined ? chapter.chapter_number : Math.max(latest, chapter.chapter_number);
+    }, undefined),
+    [chapters],
   );
   const statsContextKey = useMemo(
     () => `${projectId ?? ''}:${currentMaxChapter ?? 'none'}`,
@@ -501,12 +499,7 @@ export default function Foreshadows() {
       return null;
     }
     
-    const chaptersWithContent = chapters.filter(c => c.content);
-    const currentMaxChapter = chaptersWithContent.length > 0
-      ? Math.max(...chaptersWithContent.map(c => c.chapter_number))
-      : 0;
-    
-    const remaining = foreshadow.target_resolve_chapter_number - currentMaxChapter;
+    const remaining = foreshadow.target_resolve_chapter_number - (currentMaxChapter ?? 0);
     
     if (remaining < 0) {
       return <Badge status="error" text={`已超期${Math.abs(remaining)}章`} />;

@@ -231,7 +231,7 @@ const installApiMocks = async (page: Page, options: ApiMockOptions = {}) => {
     }
     await fulfillJson(route, { total: 0, items: [] });
   });
-  await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+  await page.route((url) => url.pathname === `/api/chapters/project/${projectId}`, async (route) => {
     businessRefreshCounts.chapters += 1;
     if (options.failFirstBusinessRefresh === 'chapters' && businessRefreshCounts.chapters === 1) {
       await fulfillJson(route, { detail: 'temporary chapters refresh failure' }, 503);
@@ -670,7 +670,7 @@ test.describe('durable novel autopilot workbench', () => {
     const firstChapterRefreshRelease = new Promise<void>((resolve) => {
       releaseFirstChapterRefresh = resolve;
     });
-    await page.route(`**/api/chapters/project/${projectId}`, async (route) => {
+    await page.route((url) => url.pathname === `/api/chapters/project/${projectId}`, async (route) => {
       chapterRefreshCount += 1;
       if (chapterRefreshCount === 1) {
         resolveFirstChapterRefreshStarted?.();

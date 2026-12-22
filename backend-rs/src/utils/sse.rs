@@ -179,9 +179,11 @@ impl SseProgress {
     }
 }
 
-/// Helper for building SSE streams via mpsc channel
+type EventSender = tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>;
+
+/// HTTP 请求发送 SSE 事件，后台任务可以只采集状态。
 pub struct SseChannel {
-    tx: tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
+    tx: Option<EventSender>,
     result_capture: Option<Arc<Mutex<Option<Value>>>>,
     state_capture: Option<Arc<Mutex<SseTaskCapture>>>,
 }
@@ -225,6 +227,8 @@ impl SseTaskOutputEvent {
 pub struct SseTaskCapture {
     pub message: Option<String>,
     pub progress: Option<u32>,
+    #[cfg(test)]
+    pub progress_events: Vec<u32>,
     pub status: Option<String>,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -288,39 +292,34 @@ fn utf8_tail(content: &str, max_bytes: usize) -> &str {
 }
 
 impl SseChannel {
-    pub fn new(tx: tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>) -> Self {
+    pub fn new(tx: EventSender) -> Self {
         Self {
-            tx,
+            tx: Some(tx),
             result_capture: None,
             state_capture: None,
         }
     }
 
-    pub fn with_result_capture(
-        tx: tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
-        result_capture: Arc<Mutex<Option<Value>>>,
-    ) -> Self {
+    pub fn with_result_capture(tx: EventSender, result_capture: Arc<Mutex<Option<Value>>>) -> Self {
         Self {
-            tx,
+            tx: Some(tx),
             result_capture: Some(result_capture),
             state_capture: None,
         }
     }
 
-    pub fn with_captures(
-        tx: tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>,
-        result_capture: Arc<Mutex<Option<Value>>>,
-        state_capture: Arc<Mutex<SseTaskCapture>>,
-    ) -> Self {
+    pub fn for_task(state_capture: Arc<Mutex<SseTaskCapture>>) -> Self {
         Self {
-            tx,
-            result_capture: Some(result_capture),
+            tx: None,
+            result_capture: None,
             state_capture: Some(state_capture),
         }
     }
 
-    pub async fn send(&self, event: Event) {
-        let _ = self.tx.send(Ok(event)).await;
+    async fn emit(&self, build: impl FnOnce() -> Event) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Ok(build())).await;
+        }
     }
 
     pub async fn progress(&self, message: &str, progress: u32, status: &str) {
@@ -328,9 +327,11 @@ impl SseChannel {
             let mut state = capture.lock().await;
             state.message = Some(message.to_string());
             state.progress = Some(progress.clamp(0, 100));
+            #[cfg(test)]
+            state.progress_events.push(progress.clamp(0, 100));
             state.status = Some(status.to_string());
         }
-        self.send(sse_progress(message, progress, status)).await;
+        self.emit(|| sse_progress(message, progress, status)).await;
     }
 
     pub async fn chunk(&self, content: &str) {
@@ -340,7 +341,7 @@ impl SseChannel {
                 .await
                 .capture_output(SseTaskOutputKind::Content, content);
         }
-        self.send(sse_chunk(content)).await;
+        self.emit(|| sse_chunk(content)).await;
     }
 
     pub async fn reasoning_chunk(&self, content: &str) {
@@ -350,7 +351,7 @@ impl SseChannel {
                 .await
                 .capture_output(SseTaskOutputKind::Reasoning, content);
         }
-        self.send(sse_reasoning_chunk(content)).await;
+        self.emit(|| sse_reasoning_chunk(content)).await;
     }
 
     pub async fn result(&self, data: &Value) {
@@ -361,7 +362,7 @@ impl SseChannel {
             let mut state = capture.lock().await;
             state.result = Some(data.clone());
         }
-        self.send(sse_result(data)).await;
+        self.emit(|| sse_result(data)).await;
     }
 
     pub async fn error(&self, error: &str, code: u16) {
@@ -370,14 +371,14 @@ impl SseChannel {
             state.error = Some(error.to_string());
             state.status = Some("error".to_string());
         }
-        self.send(sse_error(error, code)).await;
+        self.emit(|| sse_error(error, code)).await;
     }
 
     pub async fn done(&self) {
         if let Some(capture) = &self.state_capture {
             capture.lock().await.done = true;
         }
-        self.send(sse_done()).await;
+        self.emit(sse_done).await;
     }
 }
 
@@ -386,11 +387,34 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn capture_only_skips_wire_encoding_but_http_still_sends_events() {
+        let capture = Arc::new(Mutex::new(SseTaskCapture::default()));
+        let task = SseChannel::for_task(capture.clone());
+        task.emit(|| panic!("background tasks must not encode HTTP events"))
+            .await;
+        task.result(&serde_json::json!({"saved": true})).await;
+        assert_eq!(
+            capture.lock().await.result,
+            Some(serde_json::json!({"saved": true}))
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let http = SseChannel::new(tx);
+        http.progress("处理中", 42, "processing").await;
+        http.chunk("片段").await;
+        http.result(&serde_json::json!({"saved": true})).await;
+        http.done().await;
+        drop(http);
+        for _ in 0..4 {
+            assert!(rx.recv().await.unwrap().is_ok());
+        }
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn task_capture_keeps_reasoning_and_content_separate_and_ordered() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let result_capture = Arc::new(Mutex::new(None));
         let state_capture = Arc::new(Mutex::new(SseTaskCapture::default()));
-        let channel = SseChannel::with_captures(tx, result_capture, state_capture.clone());
+        let channel = SseChannel::for_task(state_capture.clone());
 
         channel.reasoning_chunk("先分析").await;
         channel.reasoning_chunk("再判断").await;

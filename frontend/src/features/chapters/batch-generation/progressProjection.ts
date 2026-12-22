@@ -35,13 +35,11 @@ const readCheckpointProgress = (checkpoint: unknown): number | null => {
     : null;
 };
 
-export const resolveBatchProgressPercent = (source: BatchProgressSource): number => {
+export const resolveBatchProgressPercent = (source: Pick<BatchProgressSource, 'status' | 'total' | 'completed' | 'checkpoint'>): number => {
+  if (source.status === 'completed') return 100;
   const checkpointProgress = readCheckpointProgress(source.checkpoint);
   if (checkpointProgress !== null) {
     return clampProgressPercent(checkpointProgress);
-  }
-  if (source.status === 'completed') {
-    return 100;
   }
 
   const total = Math.max(source.total || 0, 0);

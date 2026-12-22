@@ -43,8 +43,7 @@ A lightweight event bus exists for a small number of cross-view notifications.
 ## Store / Service Boundary
 
 - Services perform I/O; stores hold client runtime state.
-- `src/store/hooks.ts` and feature hooks are the preferred bridge between API
-  modules and store updates.
+- Feature hooks coordinate API modules and store updates. Store modules accept domain inputs. Services cannot import stores or features.
 - Avoid scattering direct API-to-store writes across unrelated pages.
 - If a state field is persisted, review pruning and cleanup behavior before
   extending it.
@@ -87,7 +86,7 @@ A lightweight event bus exists for a small number of cross-view notifications.
 - Persisted task runtime store:
   `frontend/src/store/backgroundTasks.ts`
 - Store/service bridge:
-  `frontend/src/store/hooks.ts`
+  `frontend/src/features/projects/storeSync.ts`
 - Local page state with route/layout concerns:
   `frontend/src/pages/ProjectDetail.tsx`
 

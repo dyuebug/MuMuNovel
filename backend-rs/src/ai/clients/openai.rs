@@ -660,6 +660,18 @@ impl OpenAIClient {
         body: &Value,
         request_options: OpenAIRequestOptions,
     ) -> Result<AIResponse, AIRequestError> {
+        crate::ai::capacity::run(
+            crate::ai::capacity::Provider::OpenAi,
+            self.perform_completion(body, request_options),
+        )
+        .await
+    }
+
+    async fn perform_completion(
+        &self,
+        body: &Value,
+        request_options: OpenAIRequestOptions,
+    ) -> Result<AIResponse, AIRequestError> {
         let primary_candidates = Self::build_chat_completion_base_url_candidates(
             &self.base_url,
             &self.compat_profile,
@@ -1037,7 +1049,11 @@ impl OpenAIClient {
         let base_url = self.base_url.clone();
 
         tokio::spawn(async move {
-            let result = Self::stream_inner(client, api_key, base_url, request, tx.clone()).await;
+            let result = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = crate::ai::capacity::run(crate::ai::capacity::Provider::OpenAi, Self::stream_inner(client, api_key, base_url, request, tx.clone())) => result,
+            };
             if let Err(e) = result {
                 let _ = tx.send(Err(e)).await;
             }

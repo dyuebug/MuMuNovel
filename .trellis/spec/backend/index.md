@@ -8,7 +8,7 @@
 
 This directory contains project-specific backend conventions extracted from the
 current MuMuNovel codebase. The goal is to describe how backend code actually
-works today, including the current bootstrap/app split, shared-runtime task
+works today, including the Rust bootstrap and module boundaries, shared-runtime task
 patterns, and migration-sensitive areas.
 
 ---
@@ -48,14 +48,10 @@ Also read `../guides/index.md` when the task involves cross-layer changes,
 repeated patterns, config changes, route/schema payload updates, or task/state
 shape changes.
 
-Useful repo-specific context before large backend work:
+## Current project references
 
-- `backend/CLAUDE.md`
-- `backend/app/api/CLAUDE.md`
-- `backend/app/services/CLAUDE.md`
-- `backend/app/models/CLAUDE.md`
-- `backend/app/schemas/CLAUDE.md`
+- [Architecture and task ownership](../../../docs/architecture/evolution.zh-CN.md)
+- [Rust implementation boundaries](../../../backend-rs/CLAUDE.md)
+- [Python support and retirement review](../../../backend/CLAUDE.md)
 
----
-
-**Language**: All documentation should be written in **English**.
+Use English for these specifications. Historical scenarios describe their original migration stage. Follow the current Rust entrypoints for new behavior.

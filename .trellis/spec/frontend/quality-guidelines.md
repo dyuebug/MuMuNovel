@@ -21,12 +21,12 @@ and E2E-aware validation matter more than in a heavily unit-tested UI repo.
 ## Design Expectations
 
 - Keep route ownership in `src/app/router/AppRouter.tsx`.
-- Reuse `services/modularApi.ts`, feature hooks, and Zustand stores instead of
+- Reuse `services/modules/*`, feature hooks, and Zustand stores instead of
   introducing page-local transport layers.
 - Respect the distinction between page components, heavy workflow components,
   and shared infrastructure.
 - Prefer extending existing domain modules (`features/`, `services/modules/`,
-  `store/hooks.ts`) over creating parallel abstractions.
+  `store/`) over creating parallel abstractions.
 
 ---
 
@@ -70,10 +70,10 @@ and E2E-aware validation matter more than in a heavily unit-tested UI repo.
 - Route tree and lazy wiring:
   `frontend/src/app/router/AppRouter.tsx`
 - Service validation boundary:
-  `frontend/src/services/modularApi.ts`,
+  `frontend/src/services/modules/chapterBatchTasks.ts`,
   `frontend/src/services/core/httpClient.ts`
 - Store synchronization:
-  `frontend/src/store/hooks.ts`
+  `frontend/src/features/projects/storeSync.ts`
 - E2E regression example:
   `frontend/e2e/auth.spec.ts`
 

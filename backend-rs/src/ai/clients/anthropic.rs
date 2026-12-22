@@ -139,6 +139,17 @@ impl AnthropicClient {
         &self,
         request: CompletionRequestRef<'_>,
     ) -> Result<AIResponse, AIRequestError> {
+        crate::ai::capacity::run(
+            crate::ai::capacity::Provider::Anthropic,
+            self.perform_completion(request),
+        )
+        .await
+    }
+
+    async fn perform_completion(
+        &self,
+        request: CompletionRequestRef<'_>,
+    ) -> Result<AIResponse, AIRequestError> {
         let url = format!("{}/messages", self.base_url);
         let body = Self::build_request_body(request, false).map_err(AIRequestError::new)?;
 
@@ -203,7 +214,11 @@ impl AnthropicClient {
         let base_url = self.base_url.clone();
 
         tokio::spawn(async move {
-            let result = Self::stream_inner(client, api_key, base_url, request, tx.clone()).await;
+            let result = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = crate::ai::capacity::run(crate::ai::capacity::Provider::Anthropic, Self::stream_inner(client, api_key, base_url, request, tx.clone())) => result,
+            };
             if let Err(e) = result {
                 let _ = tx.send(Err(e)).await;
             }

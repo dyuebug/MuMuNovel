@@ -1,0 +1,29 @@
+[
+  {
+    "failure": {
+      "phase": "quality_blocked",
+      "quality_gate_decision": "manual_review",
+      "retry_count": 2,
+      "quality_gate_label": "manual review"
+    },
+    "expected": {
+      "terminal_reason": "error",
+      "terminal_label": "执行失败",
+      "review_required": false,
+      "can_resume": true
+    }
+  },
+  {
+    "failure": {
+      "phase": "quality_blocked",
+      "quality_gate_decision": "manual_review",
+      "retry_count": 2
+    },
+    "expected": {
+      "terminal_reason": "error",
+      "terminal_label": "执行失败",
+      "review_required": false,
+      "can_resume": true
+    }
+  }
+]

@@ -1,5 +1,4 @@
-use std::fmt;
-
+use super::repository::{database_error, invalid_config, reload_claimed};
 use chrono::Utc;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
@@ -417,31 +416,4 @@ fn validate_analysis_commit(
         return Err(invalid_config("quality_decision"));
     }
     Ok(())
-}
-
-async fn reload_claimed(
-    db: &DatabaseConnection,
-    step_id: &str,
-    run_id: &str,
-    user_id: &str,
-) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
-    Ok(ClaimedNovelAutopilotStep {
-        run: NovelAutopilotRepository::find_owned(db, run_id, user_id).await?,
-        step: novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
-    })
-}
-
-const fn invalid_config(field: &'static str) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::InvalidConfig {
-        field,
-        code: "invalid",
-    }
-}
-
-fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::Database(error.to_string())
 }

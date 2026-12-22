@@ -1,5 +1,8 @@
 # Thinking Guides
 
+For this workspace, start with the [architecture roadmap](../../../docs/architecture/evolution.zh-CN.md) and trace one affected use case before proposing new layers.
+
+
 > **Purpose**: Expand your thinking to catch things you might not have considered.
 
 ---

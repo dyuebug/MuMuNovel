@@ -12,21 +12,15 @@
 
 ## 环境准备
 
-请确认以下服务已启动：
-- Backend API：`http://127.0.0.1:8003`
-- Frontend：`http://127.0.0.1:5175`
-- Docker fallback backend：`http://127.0.0.1:8004`
-- PostgreSQL：`5436`
+使用[隔离部署](09-部署指南.md)和专用测试账户，确保已配置本地登录。默认 Compose 网关为 `http://localhost:8005`。下列手工步骤以该网关为例，测试 Vite 页面时统一替换为实际地址，并核对代理目标。
 
-默认测试账号：
-- 用户名：`admin`
-- 密码：`admin123`
-
-快速 smoke check：
+Windows 下可从根目录运行 [check-auth-flow.ps1](../check-auth-flow.ps1)。脚本从本地配置读取账号与密码，依赖 `curl.exe`。避免分享临时登录文件、Cookie 或未脱敏的输出。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
+.\check-auth-flow.ps1 -BackendPort 8005 -SkipFrontend -SkipDockerReadyz
 ```
+
+这条命令只测网关。另测开发代理时，去掉 `-SkipFrontend` 并用 `-FrontendPort` 指定实际端口。OAuth 需要已配置的回调环境，未运行时单独记录。
 
 ## 回归范围
 
@@ -44,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 ## 用例 1：未登录访问受保护页面
 
 ### 操作
-1. 直接访问 `http://127.0.0.1:5175/projects`
+1. 直接访问 `http://localhost:8005/projects`
 2. 确保当前无有效 Cookie 或 token
 
 ### 预期
@@ -58,8 +52,8 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 
 ### 操作
 1. 停留在登录页
-2. 输入 `admin`
-3. 输入 `admin123`
+2. 输入测试用户名
+3. 输入该测试账号的正确密码
 4. 提交登录
 
 ### 预期
@@ -72,9 +66,9 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 ## 用例 3：账号密码登录失败
 
 ### 操作
-1. 访问 `http://127.0.0.1:5175/login`
-2. 输入 `admin`
-3. 输入 `wrong-password`
+1. 访问 `http://localhost:8005/login`
+2. 输入测试用户名
+3. 输入错误密码
 4. 提交
 
 ### 预期
@@ -100,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 
 ### 操作
 1. 登出或清空会话
-2. 访问 `http://127.0.0.1:5175/projects?tab=all#toolbar`
+2. 访问 `http://localhost:8005/projects?tab=all#toolbar`
 3. 完成登录
 
 ### 预期
@@ -113,7 +107,7 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 
 ### 操作
 1. 退出当前会话
-2. 访问 `http://127.0.0.1:5175/projects?tab=all#toolbar`
+2. 访问 `http://localhost:8005/projects?tab=all#toolbar`
 3. 点击 LinuxDO OAuth 登录
 4. 完成 OAuth 授权回跳
 
@@ -141,7 +135,7 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 ## 用例 8：backend `503` 降级
 
 ### 操作
-1. 暂停 backend 或使 `8003` 不可用
+1. 在隔离测试中模拟鉴权接口返回 503，保持前端页面可访问
 2. 刷新受保护页面或检查登录状态
 
 ### 预期
@@ -160,4 +154,4 @@ powershell -ExecutionPolicy Bypass -File .\check-auth-flow.ps1
 
 - 可配合执行 `npm run build`
 - 可配合执行 `npm run lint`
-- 如需自动化，建议补充 Playwright 回归用例
+- 使用 `npm run e2e:auth` 运行已有 Playwright 登录用例

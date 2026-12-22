@@ -1,5 +1,4 @@
-use std::fmt;
-
+use super::repository::{database_error, invalid_config, reload_claimed};
 use chrono::Utc;
 use sea_orm::{
     sea_query::Expr, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
@@ -7,19 +6,12 @@ use sea_orm::{
 
 use crate::{
     models::{novel_autopilot_run, novel_autopilot_step_run, plot_analysis},
-    services::{
-        chapter_content_digest_service::chapter_content_digest,
-        chapter_generation_history_persistence_service::{
-            build_applied_chapter_generation_history_active_model, persist_applied_chapter_content,
-            AppliedChapterGenerationHistoryContext, AppliedChapterPersistenceContext,
-            AppliedChapterPersistenceError,
-        },
-    },
+    services::chapter_content_digest_service::chapter_content_digest,
 };
 
 use super::{
     book_review_service::BookReviewRewriteReference,
-    chapter_repository::{chapter_snapshot_condition, ChapterBusinessSnapshot},
+    chapter_repository::{commit_chapter_revision, ChapterBusinessSnapshot, ChapterRevision},
     repository::{
         ClaimedNovelAutopilotStep, NovelAutopilotRepository, NovelAutopilotRepositoryError,
     },
@@ -74,160 +66,22 @@ impl NovelAutopilotRepository {
         let next_pending_rewrites = serde_json::to_value(pending_rewrites)
             .map_err(|_| invalid_config("pending_rewrites"))?;
 
-        let now = Utc::now().naive_utc();
-        let word_count_delta =
-            i64::from(commit.word_count) - i64::from(expected_chapter.word_count);
-        let txn = db.begin().await.map_err(database_error)?;
-
-        let history = build_applied_chapter_generation_history_active_model(
-            AppliedChapterGenerationHistoryContext {
-                project_id: &expected_chapter.project_id,
-                chapter_id: &expected_chapter.chapter_id,
-                chapter_number: expected_chapter.chapter_number,
-                chapter_title: &expected_chapter.title,
-                content: &commit.content,
-                quality_metrics: None,
-                source: "novel book autopilot book polish",
-                created_at: now,
-            },
-        );
-        persist_applied_chapter_content(
-            &txn,
-            AppliedChapterPersistenceContext {
-                project_id: &expected_chapter.project_id,
-                chapter_id: &expected_chapter.chapter_id,
-                previous_word_count: expected_chapter.word_count,
+        commit_chapter_revision(
+            db,
+            &run,
+            &step,
+            expected_chapter,
+            ChapterRevision {
                 content: &commit.content,
                 word_count: commit.word_count,
+                result_digest: commit.result_digest,
                 status: &expected_chapter.status,
-                updated_at: now,
-                snapshot_condition: chapter_snapshot_condition(expected_chapter),
-                history,
+                quality_metrics: None,
+                source: "novel book autopilot book polish",
+                pending_rewrites: Some(next_pending_rewrites),
             },
         )
         .await
-        .map_err(|error| match error {
-            AppliedChapterPersistenceError::BusinessDataChanged => {
-                NovelAutopilotRepositoryError::BusinessDataChanged
-            }
-            AppliedChapterPersistenceError::Database(error) => database_error(error),
-        })?;
-
-        let run_update = novel_autopilot_run::Entity::update_many()
-            .col_expr(
-                novel_autopilot_run::Column::CurrentStep,
-                Expr::value(None::<String>),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::ActiveBackgroundTaskId,
-                Expr::value(None::<String>),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::CurrentChapterId,
-                Expr::value(Some(expected_chapter.chapter_id.clone())),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::CurrentChapterNumber,
-                Expr::value(Some(expected_chapter.chapter_number)),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::TotalWordCount,
-                Expr::col(novel_autopilot_run::Column::TotalWordCount).add(word_count_delta),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::PendingRewrites,
-                Expr::value(next_pending_rewrites),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::ConsecutiveProviderFailures,
-                Expr::value(0),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::ConsecutiveQualityFailures,
-                Expr::value(0),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::LastErrorCode,
-                Expr::value(None::<String>),
-            )
-            .col_expr(
-                novel_autopilot_run::Column::Version,
-                Expr::col(novel_autopilot_run::Column::Version).add(1),
-            )
-            .col_expr(novel_autopilot_run::Column::UpdatedAt, Expr::value(now))
-            .filter(novel_autopilot_run::Column::Id.eq(&run.id))
-            .filter(novel_autopilot_run::Column::UserId.eq(user_id))
-            .filter(novel_autopilot_run::Column::Version.eq(expected_run_version))
-            .filter(novel_autopilot_run::Column::Epoch.eq(expected_run_epoch))
-            .filter(novel_autopilot_run::Column::CurrentStep.eq(expected_step_key))
-            // PostgreSQL 的 `json` 类型没有等号运算符；队首重写项已在事务前校验，
-            // 并且任何合法队列更新都必须推进 version，因此由 version/epoch CAS 防止并发覆盖。
-            .filter(
-                novel_autopilot_run::Column::ActiveBackgroundTaskId
-                    .eq(expected_background_task_id.map(str::to_string)),
-            )
-            .filter(
-                novel_autopilot_run::Column::Status.eq(NovelAutopilotRunStatus::Running.as_str()),
-            )
-            .exec(&txn)
-            .await
-            .map_err(database_error)?;
-        if run_update.rows_affected != 1 {
-            return Err(NovelAutopilotRepositoryError::StaleEpoch);
-        }
-
-        let step_update = novel_autopilot_step_run::Entity::update_many()
-            .col_expr(
-                novel_autopilot_step_run::Column::Status,
-                Expr::value(NovelAutopilotStepStatus::Completed.as_str()),
-            )
-            .col_expr(
-                novel_autopilot_step_run::Column::ResultDigest,
-                Expr::value(Some(commit.result_digest)),
-            )
-            .col_expr(
-                novel_autopilot_step_run::Column::QualityDecision,
-                Expr::value(Some(
-                    NovelAutopilotQualityDecision::Accept.as_str().to_string(),
-                )),
-            )
-            .col_expr(
-                novel_autopilot_step_run::Column::ErrorCode,
-                Expr::value(None::<String>),
-            )
-            .col_expr(
-                novel_autopilot_step_run::Column::CompletedAt,
-                Expr::value(Some(now)),
-            )
-            .col_expr(
-                novel_autopilot_step_run::Column::UpdatedAt,
-                Expr::value(now),
-            )
-            .filter(novel_autopilot_step_run::Column::Id.eq(step_id))
-            .filter(novel_autopilot_step_run::Column::RunEpoch.eq(expected_run_epoch))
-            .filter(novel_autopilot_step_run::Column::StepKey.eq(expected_step_key))
-            .filter(novel_autopilot_step_run::Column::Attempt.eq(step.attempt))
-            .filter(
-                novel_autopilot_step_run::Column::StepType
-                    .eq(NovelAutopilotStepType::BookPolish.as_str()),
-            )
-            .filter(
-                novel_autopilot_step_run::Column::BackgroundTaskId
-                    .eq(expected_background_task_id.map(str::to_string)),
-            )
-            .filter(
-                novel_autopilot_step_run::Column::Status
-                    .eq(NovelAutopilotStepStatus::Running.as_str()),
-            )
-            .exec(&txn)
-            .await
-            .map_err(database_error)?;
-        if step_update.rows_affected != 1 {
-            return Err(NovelAutopilotRepositoryError::InvalidTransition);
-        }
-
-        txn.commit().await.map_err(database_error)?;
-        reload_claimed(db, step_id, &run.id, user_id).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -448,31 +302,4 @@ fn validate_polish_commit(
         return Err(invalid_config("result_digest"));
     }
     Ok(())
-}
-
-async fn reload_claimed(
-    db: &DatabaseConnection,
-    step_id: &str,
-    run_id: &str,
-    user_id: &str,
-) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
-    Ok(ClaimedNovelAutopilotStep {
-        run: NovelAutopilotRepository::find_owned(db, run_id, user_id).await?,
-        step: novel_autopilot_step_run::Entity::find_by_id(step_id)
-            .one(db)
-            .await
-            .map_err(database_error)?
-            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
-    })
-}
-
-const fn invalid_config(field: &'static str) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::InvalidConfig {
-        field,
-        code: "invalid",
-    }
-}
-
-fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {
-    NovelAutopilotRepositoryError::Database(error.to_string())
 }

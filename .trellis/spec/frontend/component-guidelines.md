@@ -74,6 +74,8 @@ library.
 
 ## Reuse Expectations
 
+Share modal presentation when the inputs and behavior agree. Keep cancellation, retry and recovery decisions in the feature. Test late responses after switching projects or unmounting the panel.
+
 - Reuse existing workflow panels when the behavior is already present:
   generation settings, SSE progress UI, task-center UI, story quality helpers.
 - Before introducing a helper or shared prop shape, search for an existing

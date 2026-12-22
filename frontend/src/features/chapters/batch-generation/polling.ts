@@ -25,8 +25,8 @@ const scheduleNonUrgentRefresh = (callback: () => void): (() => void) => {
 };
 
 const startDefaultBatchGenerationPolling = createBatchGenerationPollingRuntime({
-  getStatus: (taskId, projectId) => (
-    trackedChapterBatchTaskApi.getBatchGenerateStatus(taskId, projectId)
+  getStatus: (taskId, projectId, isCurrent) => (
+    trackedChapterBatchTaskApi.getBatchGenerateStatus(taskId, projectId, isCurrent)
   ),
   timer: {
     setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),

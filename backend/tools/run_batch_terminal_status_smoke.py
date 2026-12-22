@@ -248,9 +248,12 @@ def verify_scenario(*, base_url: str, scenario_name: str, task_id: str, smoke_us
     )
     ok = (
         payload.get('status') == 'failed'
-        and payload.get('terminal_reason') == 'manual_review'
+        and payload.get('terminal_reason') == 'error'
         and payload.get('terminal_label') == expected_terminal_label
-        and payload.get('review_required') is True
+        and payload.get('review_required') is False
+        and isinstance(payload.get('failed_chapters'), list)
+        and any(isinstance(item, dict) and item.get('quality_gate_decision') == 'manual_review'
+                for item in payload['failed_chapters'])
         and payload.get('can_resume') is True
     )
     if not ok:
@@ -258,7 +261,7 @@ def verify_scenario(*, base_url: str, scenario_name: str, task_id: str, smoke_us
             'Status payload does not match expectation\n'
             f'task_id={task_id}\n'
             f'expected_terminal_label={expected_terminal_label}\n'
-            f'payload={json.dumps(payload, ensure_ascii=False, indent=2)}'
+            f"actual_reason={payload.get('terminal_reason')!r}"
         )
     return ScenarioResult(
         name=scenario_name,
@@ -291,7 +294,7 @@ def main() -> int:
                 title='chapter-2',
                 label='manual review',
             ),
-            'expected_terminal_label': 'manual review',
+            'expected_terminal_label': '执行失败',
         },
         {
             'name': 'without_label',
@@ -304,7 +307,7 @@ def main() -> int:
                 title='chapter-2',
                 label=None,
             ),
-            'expected_terminal_label': '\u9700\u4eba\u5de5\u590d\u6838',
+            'expected_terminal_label': '执行失败',
         },
     ]
     task_ids = [scenario['task_id'] for scenario in scenarios]

@@ -115,6 +115,14 @@ services:
       db-migrator:
         condition: service_completed_successfully
     environment:
+      - BACKGROUND_TASK_STORE=${BACKGROUND_TASK_STORE:-local}
+      - TASK_MAX_ACTIVE=${TASK_MAX_ACTIVE:-32}
+      - TASK_MAX_PER_USER=${TASK_MAX_PER_USER:-8}
+      - TASK_MAX_PER_PROJECT=${TASK_MAX_PER_PROJECT:-6}
+      - AI_MAX_IN_FLIGHT=${AI_MAX_IN_FLIGHT:-24}
+      - AI_MAX_PER_PROVIDER=${AI_MAX_PER_PROVIDER:-24}
+      - AI_MAX_WAITING=${AI_MAX_WAITING:-200}
+      - AI_WAIT_SECONDS=${AI_WAIT_SECONDS:-60}
       - APP_HOST=0.0.0.0
       - APP_PORT=8001
       - APP_NAME=${APP_NAME:-MuMuNovel}
@@ -136,6 +144,7 @@ services:
     volumes:
       - ./backend/static:/app/static:ro
       - ./.env:/app/.env:ro
+      - ./backend-rs/data/runtime:/app/data/runtime
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]

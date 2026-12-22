@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::models::{batch_generation_task, chapter};
@@ -600,6 +602,7 @@ impl BatchGenerationRuntimePersistencePlan {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn cancelled(completed_chapters: i32, total_chapters: i32) -> Self {
         Self {
             task_stage: BatchGenerationTaskStage::Cancelled,
@@ -714,8 +717,26 @@ impl BatchGenerationRuntimePersistencePlan {
         task_id: &str,
     ) -> Result<(), String> {
         let transaction = db.begin().await.map_err(|error| error.to_string())?;
+        let task_model = batch_generation_task::Entity::find_by_id(task_id)
+            .lock_exclusive()
+            .one(&transaction)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "Batch generation task not found during runtime persistence".to_string()
+            })?;
         let recorded_at = Utc::now();
-        let now = recorded_at.naive_utc();
+        let now = if matches!(self.task_stage, BatchGenerationTaskStage::Preparing) {
+            if task_model.status == "running" {
+                return Err(super::chapter_commit::STALE.into());
+            }
+            super::chapter_commit::run_timestamp().unwrap_or_else(|| recorded_at.naive_utc())
+        } else {
+            if !super::chapter_commit::matches_run(task_model.started_at) {
+                return Err(super::chapter_commit::STALE.into());
+            }
+            recorded_at.naive_utc()
+        };
         let existing_snapshot = load_chapter_generation_snapshot(&transaction, task_id).await?;
         let mut runtime_checkpoint = build_batch_generation_runtime_checkpoint_for_stage(
             self.checkpoint_stage,
@@ -725,6 +746,8 @@ impl BatchGenerationRuntimePersistencePlan {
             self.total_chapters,
         );
         if matches!(self.task_stage, BatchGenerationTaskStage::ChapterSucceeded) {
+            runtime_checkpoint[super::chapter_commit::KEY] = Value::Null;
+            runtime_checkpoint["batch_last_completed_chapter_id"] = json!(self.current_chapter_id);
             if let Some(workflow_runtime_state) = existing_snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.workflow_runtime_state.as_ref())
@@ -742,13 +765,6 @@ impl BatchGenerationRuntimePersistencePlan {
             }
         }
 
-        let task_model = batch_generation_task::Entity::find_by_id(task_id)
-            .one(&transaction)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| {
-                "Batch generation task not found during runtime persistence".to_string()
-            })?;
         let existing_failed_chapters = task_model.failed_chapters.clone();
         let mut active: batch_generation_task::ActiveModel = task_model.into();
         self.task_stage.apply_to_active_model(

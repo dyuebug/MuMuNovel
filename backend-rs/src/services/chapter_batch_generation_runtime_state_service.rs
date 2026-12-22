@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 pub(crate) mod attempt_input_owner;
+pub(crate) mod chapter_commit;
 pub(crate) mod follow_up_analysis_owner;
 pub(crate) mod quality_payload_owner;
 pub(crate) mod resume_restore_owner;

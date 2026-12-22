@@ -10,6 +10,8 @@ import type {
   QualityPreset,
   StoryFocus,
 } from '../../../types';
+import { StaleChapterTaskReadError } from '../../background-tasks/trackedResponseGuard';
+import { resolveBatchProgressPercent } from '../batch-generation/progressProjection';
 import { formatActiveStoryRepairLabel } from '../../../utils/activeStoryRepair';
 import { MAX_CONSECUTIVE_TASK_POLL_ERRORS } from '../../../utils/taskPolling';
 
@@ -17,6 +19,7 @@ export interface GenerateChapterContentStreamOptions {
   chapterId: string;
   projectId?: string;
   refreshGenerationData: () => Promise<unknown>;
+  isSessionActive?: () => boolean;
   onProgress?: (content: string) => void;
   onChunk?: (content: string) => void;
   onReasoningChunk?: (content: string) => void;
@@ -58,6 +61,7 @@ export interface ChapterGenerationRuntimePort {
   getTaskStatus: (
     taskId: string,
     projectId?: string,
+    guard?: () => boolean,
   ) => Promise<ChapterBatchGenerateStatusResponse>;
   getChapterContent: (chapterId: string) => Promise<string>;
   getCandidateDraftContent: (
@@ -142,6 +146,7 @@ export async function startChapterGenerationWorkflow({
   chapterId,
   projectId,
   refreshGenerationData,
+  isSessionActive = () => true,
   onProgress,
   onChunk,
   onReasoningChunk,
@@ -162,17 +167,10 @@ export async function startChapterGenerationWorkflow({
 }: GenerateChapterContentStreamOptions,
 port: ChapterGenerationRuntimePort,
 ): Promise<GenerateChapterContentStreamResult> {
-  const resolveTaskProgress = (
-    taskStatus: ChapterBatchGenerateStatusResponse,
-    fallback: number,
-  ): number => {
-    const checkpointProgress = taskStatus.checkpoint?.progress;
-    if (typeof checkpointProgress === 'number' && Number.isFinite(checkpointProgress)) {
-      return Math.max(0, Math.min(Math.round(checkpointProgress), 100));
-    }
-    return fallback;
+  const assertSessionActive = () => {
+    if (!isSessionActive()) throw new Error('Chapter generation session expired.');
   };
-
+  assertSessionActive();
   const startResult = await port.createTask(
     chapterId,
     {
@@ -198,16 +196,26 @@ port: ChapterGenerationRuntimePort,
     throw new Error('Missing generation task_id in response');
   }
 
+  assertSessionActive();
+  const assertTaskActive = async () => {
+    assertSessionActive();
+    const cancellation = await port.getTrackedCancellationMessage(taskId);
+    assertSessionActive();
+    if (cancellation) throw new Error(cancellation);
+  };
+
   onProgressUpdate?.(startResult.message || 'Generation task started.', 5);
 
   const completion = (async (): Promise<GenerateChapterContentCompletionResult> => {
     let fullContent = '';
-    let streamFailure: string | null = null;
+    let streamEnded = false;
+    let reconnectAttempts = 0;
     let latestAnalysisTaskId: string | undefined;
     let latestCandidateDraftSummary: Record<string, unknown> | null = null;
     const streamAbortController = new AbortController();
 
-    const streamPromise = (async () => {
+    const readStream = async () => {
+      streamEnded = false;
       try {
         const streamResponse = await port.fetchStream(`/api/chapters/batch-generate/${taskId}/stream`, {
           method: 'GET',
@@ -224,15 +232,20 @@ port: ChapterGenerationRuntimePort,
 
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || streamAbortController.signal.aborted) break;
+          if (!isSessionActive() || await port.getTrackedCancellationMessage(taskId)) {
+            streamAbortController.abort();
+            return;
+          }
+          if (streamAbortController.signal.aborted || !isSessionActive()) return;
 
           buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n\n');
+          const lines = buffer.split(/\r?\n\r?\n/);
           buffer = lines.pop() || '';
 
           for (const line of lines) {
             if (line.trim() === '' || line.startsWith(':')) continue;
-            const dataMatch = line.match(/^data: (.+)$/m);
+            const dataMatch = line.match(/^data: *(.+)$/m);
             if (!dataMatch) continue;
 
             try {
@@ -280,7 +293,9 @@ port: ChapterGenerationRuntimePort,
                   latestCandidateDraftSummary = resultPayload.candidate_draft as Record<string, unknown>;
                 }
               } else if (message.type === 'error') {
-                streamFailure = message.error || 'Generation stream failed.';
+                // 流超时或中断后仍以任务状态为准，避免把连接故障当成生成失败。
+                await reader.cancel();
+                return;
               }
             } catch (parseError) {
               console.error('Failed to parse chapter generation SSE message:', parseError);
@@ -292,8 +307,11 @@ port: ChapterGenerationRuntimePort,
         if (error.name !== 'AbortError') {
           console.warn('Chapter generation SSE stream ended unexpectedly:', error.message);
         }
+      } finally {
+        streamEnded = true;
       }
-    })();
+    };
+    void readStream();
 
     try {
       const maxPollCount = 900;
@@ -304,20 +322,16 @@ port: ChapterGenerationRuntimePort,
         await port.wait(2000);
         pollCount += 1;
 
-        if (streamFailure) {
-          throw new Error(streamFailure);
-        }
-
-        const cancellationMessage = await port.getTrackedCancellationMessage(taskId);
-        if (cancellationMessage) {
-          throw new Error(cancellationMessage);
-        }
+        await assertTaskActive();
 
         let taskStatus: ChapterBatchGenerateStatusResponse;
         try {
-          taskStatus = await port.getTaskStatus(taskId, projectId);
+          taskStatus = await port.getTaskStatus(taskId, projectId, isSessionActive);
+          if (taskStatus.batch_id !== taskId) throw new Error('Unexpected chapter generation task id.');
           consecutivePollErrors = 0;
         } catch (pollError) {
+          await assertTaskActive();
+          if (pollError instanceof StaleChapterTaskReadError) continue;
           consecutivePollErrors += 1;
           if (consecutivePollErrors < MAX_CONSECUTIVE_TASK_POLL_ERRORS) {
             console.warn('Polling chapter generation task failed; retrying.', pollError);
@@ -326,12 +340,18 @@ port: ChapterGenerationRuntimePort,
           throw pollError;
         }
 
+        await assertTaskActive();
+        // 仅对仍在生成的任务重连原订阅。重试节奏沿用串行轮询，不重复创建任务。
+        if (streamEnded && reconnectAttempts < 3 && (taskStatus.status === 'running' || taskStatus.status === 'pending')) {
+          reconnectAttempts += 1;
+          void readStream();
+        }
         const activeRepairStrategyLabel = formatActiveStoryRepairLabel(taskStatus.active_story_repair_payload);
 
         if (taskStatus.status === 'pending') {
           onProgressUpdate?.(
             `Waiting for chapter generation to start...${activeRepairStrategyLabel ? ` | ${activeRepairStrategyLabel}` : ''}`,
-            resolveTaskProgress(taskStatus, 15),
+            resolveBatchProgressPercent(taskStatus),
           );
           continue;
         }
@@ -344,12 +364,12 @@ port: ChapterGenerationRuntimePort,
           if (qualityMessage) {
             onProgressUpdate?.(
               `${qualityMessage} | Quality review in progress${retrySuffix}${activeRepairStrategyLabel ? ` | ${activeRepairStrategyLabel}` : ''}`,
-              resolveTaskProgress(taskStatus, 70),
+              resolveBatchProgressPercent(taskStatus),
             );
           } else {
             onProgressUpdate?.(
               `Generating content...${retrySuffix}${activeRepairStrategyLabel ? ` | ${activeRepairStrategyLabel}` : ''}`,
-              resolveTaskProgress(taskStatus, 65),
+              resolveBatchProgressPercent(taskStatus),
             );
           }
           continue;
@@ -367,9 +387,8 @@ port: ChapterGenerationRuntimePort,
           onProgressUpdate?.('Finalizing chapter content...', 95);
 
           streamAbortController.abort();
-          await streamPromise;
-
           port.scheduleRefresh(() => {
+            if (!isSessionActive()) return;
             void refreshGenerationData().catch((refreshError) => {
               console.error('Failed to refresh project data after single chapter generation.', refreshError);
             });
@@ -380,6 +399,7 @@ port: ChapterGenerationRuntimePort,
             port,
           );
 
+          await assertTaskActive();
           if (onProgress && finalContent !== fullContent) {
             onProgress(finalContent);
           }
@@ -403,7 +423,6 @@ port: ChapterGenerationRuntimePort,
       throw new Error('Chapter generation timed out while waiting for completion.');
     } finally {
       streamAbortController.abort();
-      await streamPromise.catch(() => undefined);
     }
   })();
 

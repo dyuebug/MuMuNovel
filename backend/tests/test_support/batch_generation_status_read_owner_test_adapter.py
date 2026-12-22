@@ -57,6 +57,25 @@ def build_batch_task_terminal_status(
     *,
     workflow_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Match Rust. Quality gate decisions remain in failed_chapters for diagnostics."""
+    reason, label = {
+        "failed": ("error", "执行失败"),
+        "cancelled": ("cancelled", "已取消"),
+        "completed": ("completed", "已完成"),
+    }.get(task.status, (None, None))
+    return {
+        "terminal_reason": reason,
+        "terminal_label": label,
+        "review_required": False,
+        "can_resume": task.status in {"failed", "cancelled"},
+    }
+
+
+def build_legacy_batch_task_terminal_status(
+    task: "BatchGenerationTask",
+    *,
+    workflow_snapshot: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     failed_chapters = task.failed_chapters if isinstance(task.failed_chapters, list) else []
     latest_failed = next(
         (item for item in reversed(failed_chapters) if isinstance(item, dict)),

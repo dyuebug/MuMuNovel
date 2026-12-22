@@ -8,12 +8,14 @@ const DEFAULT_CAPACITY: usize = 200;
 
 #[derive(Clone)]
 pub struct TaskStreamHub {
+    pub(crate) shared: Option<super::shared::SharedTasks>,
     senders: Arc<RwLock<HashMap<String, broadcast::Sender<String>>>>,
 }
 
 impl TaskStreamHub {
     pub fn new() -> Self {
         Self {
+            shared: None,
             senders: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -30,6 +32,12 @@ impl TaskStreamHub {
     }
 
     pub async fn fanout(&self, task_id: &str, event: &TaskEvent) {
+        if let Some(store) = &self.shared {
+            if event.content.is_some() && store.publish(task_id, event).await.is_err() {
+                tracing::warn!("background task live output unavailable");
+            }
+            return;
+        }
         let sender = self.senders.read().await.get(task_id).cloned();
         Self::send(sender, event);
     }

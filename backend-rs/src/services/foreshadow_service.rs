@@ -1193,11 +1193,14 @@ where
 pub struct ForeshadowService;
 
 impl ForeshadowService {
-    pub async fn delete_chapter_analysis_foreshadows(
-        db: &DatabaseConnection,
+    pub async fn delete_chapter_analysis_foreshadows<C>(
+        db: &C,
         project_id: &str,
         chapter_id: &str,
-    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>
+    where
+        C: ConnectionTrait,
+    {
         let analysis_ids = plot_analysis::Entity::find()
             .filter(plot_analysis::Column::ChapterId.eq(chapter_id))
             .all(db)

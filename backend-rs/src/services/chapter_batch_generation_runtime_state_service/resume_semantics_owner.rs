@@ -93,6 +93,7 @@ pub(crate) struct ResumeBatchGenerationCommandState {
     pub(crate) current_chapter_number: Option<i32>,
     pub(crate) max_retries: i32,
     pub(crate) created_at: Option<NaiveDateTime>,
+    pub(crate) completed_at: Option<NaiveDateTime>,
 }
 
 impl ResumeBatchGenerationCommandState {
@@ -112,6 +113,7 @@ impl ResumeBatchGenerationCommandState {
             current_chapter_number: task.current_chapter_number,
             max_retries: task.max_retries,
             created_at: task.created_at,
+            completed_at: task.completed_at,
         }
     }
 

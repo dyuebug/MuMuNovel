@@ -1,6 +1,3 @@
-import { projectApi } from '../services/modules/projects';
-import type { Project } from '../types';
-
 export function initializeChapterProjectWorkflow({
   projectId,
   activateAnalysisProject,
@@ -25,34 +22,6 @@ export function initializeChapterProjectWorkflow({
   void checkAndRestoreBatchTask();
 }
 
-export async function reloadChapterProjectWorkflow({
-  projectId,
-  isPageActiveRef,
-  currentProjectIdRef,
-  setCurrentProject,
-}: {
-  projectId?: string | null;
-  isPageActiveRef?: { current: boolean };
-  currentProjectIdRef?: { current: string | null };
-  setCurrentProject: (project: Project | null) => void;
-}): Promise<void> {
-  if (!projectId) {
-    return;
-  }
-
-  if (isPageActiveRef && !isPageActiveRef.current) {
-    return;
-  }
-
-  const updatedProject = await projectApi.getProject(projectId);
-
-  if ((isPageActiveRef && !isPageActiveRef.current) || (currentProjectIdRef && currentProjectIdRef.current !== projectId)) {
-    return;
-  }
-
-  setCurrentProject(updatedProject);
-}
-
 export async function deleteChapterWithRefreshWorkflow({
   chapterId,
   deleteChapter,
@@ -60,6 +29,7 @@ export async function deleteChapterWithRefreshWorkflow({
   reloadCurrentProject,
   onSuccess,
   onError,
+  onRefreshError,
 }: {
   chapterId: string;
   deleteChapter: (chapterId: string) => Promise<unknown>;
@@ -67,13 +37,20 @@ export async function deleteChapterWithRefreshWorkflow({
   reloadCurrentProject: () => Promise<void>;
   onSuccess: () => void;
   onError: (error: Error) => void;
-}): Promise<void> {
+  onRefreshError?: (error: Error) => void;
+}): Promise<boolean> {
   try {
     await deleteChapter(chapterId);
-    await refreshChapters();
-    await reloadCurrentProject();
-    onSuccess();
   } catch (error) {
-    onError(error as Error);
+    onError(error instanceof Error ? error : new Error('Chapter deletion failed'));
+    return false;
   }
+
+  onSuccess();
+  try {
+    await Promise.all([refreshChapters(), reloadCurrentProject()]);
+  } catch (error) {
+    onRefreshError?.(error instanceof Error ? error : new Error('Project refresh failed'));
+  }
+  return true;
 }

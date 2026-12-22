@@ -16,6 +16,7 @@ import {
   mergeAnalysisTaskStatusSnapshot,
   pruneAnalysisTasksForChapterSnapshot,
 } from '../analysisTaskSnapshot';
+import { hasChapterContent } from '../chapterContent';
 import { startSerialPolling } from '../../../utils/serialPolling';
 
 type AnalysisTaskMap = Record<string, AnalysisTask>;
@@ -261,7 +262,7 @@ export function useChapterAnalysisTaskCoordinator({
     }
 
     const targetChapterIds = targetChapters
-      .filter((chapter) => Boolean(chapter.content?.trim()))
+      .filter(hasChapterContent)
       .map((chapter) => chapter.id);
     if (targetChapterIds.length === 0) {
       updateAnalysisTasksMap(prunedTasks);

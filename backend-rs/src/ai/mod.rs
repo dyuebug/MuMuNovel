@@ -1,3 +1,4 @@
+pub mod capacity;
 pub mod clients;
 pub mod config;
 pub mod execution_trace;

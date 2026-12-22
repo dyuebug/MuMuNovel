@@ -29,6 +29,7 @@ import type { ResolveStoryCreationPromptState } from '../features/chapters/story
 
 export async function startBatchGenerationWorkflow({
   values,
+  isCurrent,
   projectId,
   selectedStyleId,
   targetWordCount,
@@ -56,6 +57,7 @@ export async function startBatchGenerationWorkflow({
   showBrowserNotification,
 }: {
   values: BatchGenerateFormValues;
+  isCurrent: () => boolean;
   projectId: string;
   selectedStyleId?: number;
   targetWordCount: number;
@@ -123,10 +125,12 @@ export async function startBatchGenerationWorkflow({
       resolveCreationPresetByModes,
     });
 
+    if (!isCurrent()) return;
     const result = await chapterBatchTaskApi.createBatchGenerateTask(projectId, requestBody);
+    registerTaskMeta(result.batch_id, taskMeta);
+    if (!isCurrent()) return;
 
     setBatchTaskId(result.batch_id);
-    registerTaskMeta(result.batch_id, taskMeta);
     setBatchProgress(createInitialBatchProgressState({
       startChapterNumber: values.startChapterNumber,
       total: result.chapters_to_generate.length,
@@ -142,6 +146,7 @@ export async function startBatchGenerationWorkflow({
 
     startBatchPolling(result.batch_id);
   } catch (error: unknown) {
+    if (!isCurrent()) return;
     const err = error as Error;
     message.error('Batch generation failed: ' + (err.message || 'Unknown error'));
     setBatchGenerating(false);
@@ -152,6 +157,7 @@ export async function startBatchGenerationWorkflow({
 
 export async function openBatchGenerationWorkflow({
   batchGenerating,
+  isCurrent,
   firstIncompleteChapter,
   canGenerateChapter,
   getGenerateDisabledReason,
@@ -168,6 +174,7 @@ export async function openBatchGenerationWorkflow({
   setBatchGenerateVisible,
 }: {
   batchGenerating: boolean;
+  isCurrent: () => boolean;
   firstIncompleteChapter?: Chapter;
   canGenerateChapter: (chapter: Chapter) => boolean;
   getGenerateDisabledReason: (chapter: Chapter) => string;
@@ -206,6 +213,7 @@ export async function openBatchGenerationWorkflow({
   }
 
   const defaultModel = await loadAvailableModels();
+  if (!isCurrent()) return;
 
   resetBatchStoryCreationCockpit();
   setBatchSelectedModel(defaultModel || undefined);
@@ -216,6 +224,7 @@ export async function openBatchGenerationWorkflow({
       chapterNumber: firstIncompleteChapter.chapter_number,
       totalChapters: knownStructureChapterCount,
     });
+    if (!isCurrent()) return;
     setBatchSelectedPlotStage(inferredStage);
   }
 
@@ -229,64 +238,21 @@ export async function openBatchGenerationWorkflow({
 
   setBatchGenerateVisible(true);
 }
+
 export async function cancelBatchGenerationWorkflow({
   batchTaskId,
   projectId,
-  isPageActiveRef,
-  currentProjectIdRef,
-  removeTaskMeta,
-  refreshChapters,
-  loadAnalysisTasks,
-  reloadCurrentProject,
+  isCurrent,
 }: {
   batchTaskId: string | null;
   projectId?: string;
-  isPageActiveRef?: { current: boolean };
-  currentProjectIdRef?: { current: string | null };
-  removeTaskMeta: (taskId: string) => void;
-  refreshChapters: () => Promise<Chapter[]>;
-  loadAnalysisTasks: (chaptersToLoad?: Chapter[]) => Promise<void>;
-  reloadCurrentProject: () => Promise<void>;
+  isCurrent: () => boolean;
 }): Promise<void> {
-  if (!batchTaskId) {
-    return;
-  }
-
+  if (!batchTaskId || !isCurrent()) return;
   try {
     await chapterBatchTaskApi.cancelBatchGenerateTask(batchTaskId, projectId);
-    if (
-      (isPageActiveRef && !isPageActiveRef.current)
-      || (projectId && currentProjectIdRef && currentProjectIdRef.current !== projectId)
-    ) {
-      return;
-    }
-
-    removeTaskMeta(batchTaskId);
-    message.success('Batch generation cancelled.');
-
-    const latestChapters = await refreshChapters();
-    if (
-      (isPageActiveRef && !isPageActiveRef.current)
-      || (projectId && currentProjectIdRef && currentProjectIdRef.current !== projectId)
-    ) {
-      return;
-    }
-    await loadAnalysisTasks(latestChapters);
-    if (
-      (isPageActiveRef && !isPageActiveRef.current)
-      || (projectId && currentProjectIdRef && currentProjectIdRef.current !== projectId)
-    ) {
-      return;
-    }
-    await reloadCurrentProject();
-  } catch (error: unknown) {
-    if (
-      (isPageActiveRef && !isPageActiveRef.current)
-      || (projectId && currentProjectIdRef && currentProjectIdRef.current !== projectId)
-    ) {
-      return;
-    }
-    const err = error as Error;
-    message.error('Cancel batch generation failed: ' + (err.message || 'Unknown error'));
+    if (isCurrent()) message.success('批量生成已取消。');
+  } catch (error) {
+    if (isCurrent()) message.error('取消批量生成失败：' + ((error as Error).message || '未知错误'));
   }
 }

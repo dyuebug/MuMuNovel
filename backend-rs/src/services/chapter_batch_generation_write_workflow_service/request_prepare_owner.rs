@@ -1,4 +1,4 @@
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::{json, Value};
 
 pub(crate) mod request_contract_owner;
@@ -112,40 +112,42 @@ impl BatchGenerationCreateWorkflowRequest {
             return Err(PrepareBatchGenerationCreateRequestError::InvalidCount);
         }
 
-        let project_chapters = chapter::Entity::find()
-            .filter(chapter::Column::ProjectId.eq(project_id))
-            .order_by_asc(chapter::Column::ChapterNumber)
+        let project = chapter::Entity::find().filter(chapter::Column::ProjectId.eq(project_id));
+        let map_error = |error: sea_orm::DbErr| {
+            PrepareBatchGenerationCreateRequestError::Internal(error.to_string())
+        };
+        let chapters = self
+            .select_chapters_for_generation_range(project.clone())
             .all(db)
             .await
-            .map_err(|error| {
-                PrepareBatchGenerationCreateRequestError::Internal(error.to_string())
-            })?;
+            .map_err(map_error)?;
+        if !chapters.is_empty() {
+            return Ok(chapters);
+        }
 
-        self.select_chapters_for_generation_range(project_chapters)
+        // 仅在区间为空时区分空项目与越界，避免为小批次加载整本书的正文。
+        let any = project
+            .select_only()
+            .column(chapter::Column::Id)
+            .into_tuple::<String>()
+            .one(db)
+            .await
+            .map_err(map_error)?;
+        Err(if any.is_some() {
+            PrepareBatchGenerationCreateRequestError::ChaptersNotFound
+        } else {
+            PrepareBatchGenerationCreateRequestError::ProjectHasNoChapters
+        })
     }
 
-    pub(crate) fn select_chapters_for_generation_range(
+    fn select_chapters_for_generation_range(
         &self,
-        project_chapters: Vec<chapter::Model>,
-    ) -> Result<Vec<chapter::Model>, PrepareBatchGenerationCreateRequestError> {
-        if project_chapters.is_empty() {
-            return Err(PrepareBatchGenerationCreateRequestError::ProjectHasNoChapters);
-        }
-
-        let end_chapter_number = self.start_chapter_number + self.count - 1;
-        let chapters_to_generate = project_chapters
-            .into_iter()
-            .filter(|chapter| {
-                self.start_chapter_number <= chapter.chapter_number
-                    && chapter.chapter_number <= end_chapter_number
-            })
-            .collect::<Vec<_>>();
-
-        if chapters_to_generate.is_empty() {
-            return Err(PrepareBatchGenerationCreateRequestError::ChaptersNotFound);
-        }
-
-        Ok(chapters_to_generate)
+        project: sea_orm::Select<chapter::Entity>,
+    ) -> sea_orm::Select<chapter::Entity> {
+        let end = self.start_chapter_number.saturating_add(self.count - 1);
+        project
+            .filter(chapter::Column::ChapterNumber.between(self.start_chapter_number, end))
+            .order_by_asc(chapter::Column::ChapterNumber)
     }
 }
 

@@ -45,11 +45,13 @@ export function useChapterGenerationWorkflow({
     storyPreserveStrengths?: string[],
     onChunk?: (content: string) => void,
     onReasoningChunk?: (content: string) => void,
+    isSessionActive?: () => boolean,
   ) => {
     return startDefaultChapterGenerationWorkflow({
       chapterId,
       projectId: currentProjectId,
       refreshGenerationData,
+      isSessionActive,
       onProgress,
       onChunk,
       onReasoningChunk,

@@ -1,5 +1,8 @@
 # 11 - 小说生成质量优化路线图（中文版）
 
+> 这是迁移前的质量目标和方案记录。旧 Python 路径仅供追溯。现行规则见[章节质量](12-novel-quality-runtime-architecture.zh-CN.md)，实施顺序见[架构路线](architecture/evolution.zh-CN.md)。
+
+
 > 对应英文完整版：[`11-novel-quality-roadmap.md`](./11-novel-quality-roadmap.md)
 
 ## 目标

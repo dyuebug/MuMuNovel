@@ -1,6 +1,7 @@
 import { message } from 'antd';
 import { chapterApi } from '../services/modules/chapters';
 import { trackedChapterApi } from '../features/chapters/trackedClient';
+import { hasChapterContent } from '../features/chapters/chapterContent';
 import type { AnalysisTask, Chapter } from '../types';
 
 export function selectDeferredBatchAnalysisCandidates({
@@ -18,7 +19,7 @@ export function selectDeferredBatchAnalysisCandidates({
 
   return latestChapters.filter((chapter) => (
     targetChapterNumbers.has(chapter.chapter_number)
-    && Boolean(chapter.content && chapter.content.trim() !== '')
+    && hasChapterContent(chapter)
   ));
 }
 

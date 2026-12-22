@@ -179,6 +179,14 @@ fn map_autopilot_invocation_audit_error(
 
 fn map_task_create_error(error: AuthenticatedTaskCreateError) -> (StatusCode, Json<Value>) {
     match error {
+        AuthenticatedTaskCreateError::Capacity(scope) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(crate::tasks::capacity::rejected(scope)),
+        ),
+        AuthenticatedTaskCreateError::StorageUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"code":"task_store_unavailable"})),
+        ),
         AuthenticatedTaskCreateError::ProjectRequired => (
             StatusCode::BAD_REQUEST,
             Json(json!({

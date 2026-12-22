@@ -4,6 +4,7 @@ import {
   startSerialPolling,
   type SerialPollingTimer,
 } from '../../../utils/serialPolling';
+import { StaleChapterTaskReadError } from '../../background-tasks/trackedResponseGuard';
 import { getBatchManualReviewInfo } from '../../background-tasks/model/chapterTaskProjection';
 import type { ChapterBatchBrowserNotifier } from './browserNotification';
 import { buildBatchProgressState } from './progressProjection';
@@ -19,7 +20,8 @@ export interface BatchGenerationPollingSession {
 export interface BatchGenerationPollingRuntimePort {
   getStatus: (
     taskId: string,
-    projectId?: string,
+    projectId: string | undefined,
+    isCurrent: () => boolean,
   ) => Promise<ChapterBatchGenerateStatusResponse>;
   timer: SerialPollingTimer;
   scheduleNonUrgentRefresh: (callback: () => void) => () => void;
@@ -53,7 +55,6 @@ export const createBatchGenerationPollingRuntime = (
 ) => {
   let nextSessionGeneration = 0;
   const activeSessionGenerations = new Map<string, number>();
-  const statusRequests = new Map<string, Promise<ChapterBatchGenerateStatusResponse>>();
 
   return ({
     taskId,
@@ -81,6 +82,7 @@ export const createBatchGenerationPollingRuntime = (
     let lastSyncedCompleted = -1;
     let progressRefreshInFlight = false;
     let stopped = false;
+    let terminal = false;
 
     const stopPolling = () => {
       stopPollingRuntime?.();
@@ -108,19 +110,6 @@ export const createBatchGenerationPollingRuntime = (
       && isPollingSessionActive()
     );
 
-    const loadStatus = () => {
-      const existingRequest = statusRequests.get(sessionKey);
-      if (existingRequest) return existingRequest;
-
-      const request = port.getStatus(taskId, projectId).finally(() => {
-        if (statusRequests.get(sessionKey) === request) {
-          statusRequests.delete(sessionKey);
-        }
-      });
-      statusRequests.set(sessionKey, request);
-      return request;
-    };
-
     const refreshProgressData = () => {
       if (!isSessionActive()) {
         progressRefreshInFlight = false;
@@ -129,11 +118,11 @@ export const createBatchGenerationPollingRuntime = (
 
       void refreshChapters()
         .then((latestChapters) => {
-          if (!isSessionActive()) return;
+          if (terminal || !isSessionActive()) return;
           return loadAnalysisTasks(latestChapters);
         })
         .then(() => {
-          if (!isSessionActive()) return;
+          if (terminal || !isSessionActive()) return;
           return reloadCurrentProject();
         })
         .catch((error) => {
@@ -147,7 +136,10 @@ export const createBatchGenerationPollingRuntime = (
     };
 
     const finishTerminalTask = async (status: ChapterBatchGenerateStatusResponse) => {
+      terminal = true;
       stopPolling();
+      cancelDeferredRefresh?.();
+      cancelDeferredRefresh = null;
       setBatchGenerating(false);
 
       const taskMeta = resolveTaskMeta(taskId, projectId);
@@ -215,13 +207,20 @@ export const createBatchGenerationPollingRuntime = (
         return;
       }
 
-      const status = await loadStatus();
+      const status = await port.getStatus(taskId, projectId, () => isPollingOwnerActive() && isSessionActive());
       if (!isPollingOwnerActive() || !isSessionActive()) {
         if (!isSessionActive()) stop();
         return;
       }
 
+      if (status.batch_id !== taskId) {
+        throw new Error('Unexpected batch generation task id.');
+      }
       setBatchProgress(buildBatchProgressState(status));
+      if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
+        await finishTerminalTask(status);
+        return;
+      }
       if (status.completed > 0 && status.completed !== lastSyncedCompleted) {
         lastSyncedCompleted = status.completed;
         if (!progressRefreshInFlight) {
@@ -233,14 +232,10 @@ export const createBatchGenerationPollingRuntime = (
           });
         }
       }
-
-      if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
-        await finishTerminalTask(status);
-      }
     };
 
     const reportPollingError = (error: unknown) => {
-      if (isSessionActive()) {
+      if (isSessionActive() && !(error instanceof StaleChapterTaskReadError)) {
         port.reportError('Failed to poll batch generate task.', error);
       }
     };

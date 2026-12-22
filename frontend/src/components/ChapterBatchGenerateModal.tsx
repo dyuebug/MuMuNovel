@@ -49,6 +49,7 @@ import {
 } from '../utils/creationPresetsBatch';
 import { buildCreationBlueprint, buildVolumePacingPlan } from '../utils/creationPresetsStory';
 import type { Chapter, WritingStyle } from '../types';
+import { hasChapterContent } from '../features/chapters/chapterContent';
 import { CREATION_PLOT_STAGE_OPTIONS, CREATION_PRESETS, getCreationPresetByModes } from '../utils/creationPresetsCore';
 import { QUALITY_PRESET_OPTIONS, type PreferenceOption } from '../utils/generationPreferenceOptions';
 import {
@@ -68,7 +69,7 @@ export type ChapterBatchGenerateModalProps = {
 type ModelOption = { value?: unknown; label?: unknown };
 type NormalizedModelOption = { value: string; label: string };
 type BatchWritingStyleOption = Pick<WritingStyle, 'id' | 'name' | 'description'> & { is_default?: boolean };
-type BatchChapterOption = Pick<Chapter, 'id' | 'chapter_number' | 'title' | 'content'>;
+type BatchChapterOption = Pick<Chapter, 'id' | 'chapter_number' | 'title' | 'content' | 'has_content'>;
 
 type RenderDebugGlobal = typeof globalThis & {
   __NOVEL_RENDER_DEBUG__?: boolean;
@@ -611,7 +612,7 @@ const batchStoryInsightCards = useMemo(
 
             initialValues={{
 
-              startChapterNumber: sortedChapters.find((ch: BatchChapterOption) => !ch.content || ch.content.trim() === '')?.chapter_number || 1,
+              startChapterNumber: sortedChapters.find((ch: BatchChapterOption) => !hasChapterContent(ch))?.chapter_number || 1,
 
               count: 5,
 

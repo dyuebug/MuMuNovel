@@ -426,6 +426,8 @@ export interface CharacterUpdate {
 }
 
 // 展开规划数据结构
+export type ChapterPlanUpdate = ExpansionPlanData & { summary?: string };
+
 export interface ExpansionPlanData {
   key_events: string[];
   character_focus: string[];
@@ -441,22 +443,27 @@ export interface ExpansionPlanData {
 }
 
 // 章节类型定义
+export type ChapterStatus = 'pending' | 'draft' | 'writing' | 'completed';
+
 export interface Chapter {
+  revision?: string;
   id: string;
   project_id: string;
   title: string;
-  content?: string;
+  content?: string | null;
+  has_content?: boolean;
+  content_preview?: string | null;
   summary?: string;
   chapter_number: number;
   word_count: number;
-  status: 'draft' | 'writing' | 'completed';
+  status: ChapterStatus;
   expansion_plan?: string; // JSON字符串，解析后为ExpansionPlanData
   outline_id?: string; // 关联的大纲ID
   sub_index?: number; // 大纲下的子章节序号
   outline_title?: string; // 大纲标题（从后端联表查询获得）
   outline_order?: number; // 大纲排序序号（从后端联表查询获得）
   created_at: string;
-  updated_at: string;
+  updated_at: string | null;
 }
 
 export interface ChapterCreate {
@@ -468,7 +475,12 @@ export interface ChapterCreate {
   status?: 'draft' | 'writing' | 'completed';
 }
 
+export type ChapterBasicFormValues = Pick<ChapterUpdate, 'title' | 'status'> & {
+  chapter_number: number;
+};
+
 export interface ChapterUpdate {
+  expected_revision?: string;
   title?: string;
   content?: string;
   // chapter_number 不允许修改，由大纲顺序决定

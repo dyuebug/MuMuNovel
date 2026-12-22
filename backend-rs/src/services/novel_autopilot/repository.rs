@@ -2899,6 +2899,30 @@ async fn find_active_by_project(
         .map_err(database_error)
 }
 
-fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {
+pub(super) async fn reload_claimed(
+    db: &DatabaseConnection,
+    step_id: &str,
+    run_id: &str,
+    user_id: &str,
+) -> Result<ClaimedNovelAutopilotStep, NovelAutopilotRepositoryError> {
+    Ok(ClaimedNovelAutopilotStep {
+        run: NovelAutopilotRepository::find_owned(db, run_id, user_id).await?,
+        step: novel_autopilot_step_run::Entity::find_by_id(step_id)
+            .filter(novel_autopilot_step_run::Column::RunId.eq(run_id))
+            .one(db)
+            .await
+            .map_err(database_error)?
+            .ok_or(NovelAutopilotRepositoryError::NotFoundOrAccessDenied)?,
+    })
+}
+
+pub(super) const fn invalid_config(field: &'static str) -> NovelAutopilotRepositoryError {
+    NovelAutopilotRepositoryError::InvalidConfig {
+        field,
+        code: "invalid",
+    }
+}
+
+pub(super) fn database_error(error: impl fmt::Display) -> NovelAutopilotRepositoryError {
     NovelAutopilotRepositoryError::Database(error.to_string())
 }

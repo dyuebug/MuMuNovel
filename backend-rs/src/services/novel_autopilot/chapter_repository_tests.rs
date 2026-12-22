@@ -2297,6 +2297,68 @@ async fn chapter_analysis_provider_failure_updates_budget_without_persisting_ana
 }
 
 #[tokio::test]
+async fn revision_rolls_back_before_retry_when_final_step_write_fails() {
+    let db = setup_repository_db().await;
+    insert_project(&db).await;
+    insert_chapter(&db).await;
+    let claimed = claim_chapter_repair_step(&db).await;
+    let expected = ChapterBusinessSnapshot::load(&db, PROJECT_ID, CHAPTER_ID)
+        .await
+        .unwrap();
+    let before = load_chapter(&db).await;
+    let words = load_project_current_words(&db).await;
+    let commit = || {
+        NovelAutopilotRepository::commit_chapter_repair_step(
+            &db,
+            &claimed.step.id,
+            USER_ID,
+            claimed.run.version,
+            claimed.run.epoch,
+            REPAIR_STEP_KEY,
+            Some(REPAIR_TASK_ID),
+            &expected,
+            accepted_repair_commit(),
+        )
+    };
+    db.execute_unprepared("CREATE TRIGGER reject_step BEFORE UPDATE ON novel_autopilot_step_runs BEGIN SELECT RAISE(ABORT, 'step rejected'); END").await.unwrap();
+    assert!(
+        matches!(commit().await, Err(NovelAutopilotRepositoryError::Database(message)) if message.contains("step rejected"))
+    );
+    assert_eq!(load_chapter(&db).await, before);
+    assert_eq!(load_project_current_words(&db).await, words);
+    assert_eq!(
+        generation_history::Entity::find().count(&db).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        NovelAutopilotRepository::find_owned(&db, &claimed.run.id, USER_ID)
+            .await
+            .unwrap(),
+        claimed.run
+    );
+    assert_eq!(
+        novel_autopilot_step_run::Entity::find_by_id(&claimed.step.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap(),
+        claimed.step
+    );
+    db.execute_unprepared("DROP TRIGGER reject_step")
+        .await
+        .unwrap();
+    commit().await.expect("retry after rollback");
+    assert!(matches!(
+        commit().await,
+        Err(NovelAutopilotRepositoryError::StaleVersion)
+    ));
+    assert_eq!(
+        generation_history::Entity::find().count(&db).await.unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn chapter_repair_commit_updates_content_by_delta_without_advancing_chapter_cursor() {
     let db = setup_repository_db().await;
     insert_project(&db).await;
