@@ -56,9 +56,13 @@ def _rust_backfill_sql(source: str) -> str:
 
 def test_shared_tasks_follow_project_current_words_backfill(monkeypatch):
     scripts = _alembic_scripts()
-    head = "20261221_shared_tasks"
+    head = "20261222_runtime_indexes"
     assert scripts.get_current_head() == head
-    shared = scripts.get_revision(head)
+    indexes = scripts.get_revision(head)
+    assert indexes.down_revision == "20261221_shared_tasks"
+    sql = RUST_MIGRATION_METADATA.with_name("schema_migration_runtime_indexes.sql")
+    assert indexes.module.UPGRADE_SQL.strip() == sql.read_text(encoding="utf-8").strip()
+    shared = scripts.get_revision(indexes.down_revision)
     assert shared.down_revision == REVISION
     statements = []
     monkeypatch.setattr(shared.module.op, "execute", statements.append)

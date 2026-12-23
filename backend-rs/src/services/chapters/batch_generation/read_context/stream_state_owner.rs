@@ -1,11 +1,8 @@
-use std::convert::Infallible;
-
-use axum::response::sse::Event;
+use crate::utils::generation::GenerationEvent;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use std::collections::VecDeque;
 use tokio::time::{sleep, Duration};
-use tokio_stream::wrappers::ReceiverStream;
 
 use super::{load_owned_batch_generation_task_read_state, LoadOwnedBatchGenerationTaskError};
 use crate::models::{batch_generation_snapshot, batch_generation_task};
@@ -21,8 +18,6 @@ use crate::services::chapters::generation::execution_contract::active_story_repa
 const STATUS_POLL_ATTEMPTS: usize = 300;
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STATUS_HEARTBEAT_POLL_INTERVAL: usize = 15;
-
-pub(crate) type BatchGenerationStatusStream = ReceiverStream<Result<Event, Infallible>>;
 
 pub(crate) fn build_batch_generation_stream_state_owner_contract() -> Value {
     json!({
@@ -158,15 +153,7 @@ pub(crate) enum BatchGenerationStreamTerminalKind {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BatchGenerationResolvedStreamStatus {
-    Pending,
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-    Unknown,
-}
+pub(crate) use crate::services::chapters::task_status::ChapterTaskStatus as BatchGenerationResolvedStreamStatus;
 
 impl BatchGenerationStreamState {
     #[cfg(test)]
@@ -275,7 +262,7 @@ impl BatchGenerationStreamState {
             message,
             phase,
             event_status,
-            terminal_kind: resolved_status.terminal_kind(retryable_repair_terminal_label.as_ref()),
+            terminal_kind: resolved_status.terminal_kind(),
             analysis_task_id,
             analysis_task_message,
             analysis_task_progress,
@@ -539,17 +526,6 @@ fn resolve_stream_event_status(
 }
 
 impl BatchGenerationResolvedStreamStatus {
-    pub(crate) fn from_status(status: &str) -> Self {
-        match status {
-            "pending" => Self::Pending,
-            "running" => Self::Running,
-            "completed" => Self::Completed,
-            "failed" => Self::Failed,
-            "cancelled" => Self::Cancelled,
-            _ => Self::Unknown,
-        }
-    }
-
     pub(crate) fn default_progress(self) -> i32 {
         match self {
             Self::Pending => 10,
@@ -589,15 +565,9 @@ impl BatchGenerationResolvedStreamStatus {
         }
     }
 
-    pub(crate) fn terminal_kind(
-        self,
-        retryable_repair_terminal_label: Option<&String>,
-    ) -> Option<BatchGenerationStreamTerminalKind> {
+    pub(crate) fn terminal_kind(self) -> Option<BatchGenerationStreamTerminalKind> {
         match self {
             Self::Completed => Some(BatchGenerationStreamTerminalKind::Completed),
-            Self::Failed if retryable_repair_terminal_label.is_some() => {
-                Some(BatchGenerationStreamTerminalKind::Failed)
-            }
             Self::Failed => Some(BatchGenerationStreamTerminalKind::Failed),
             Self::Cancelled => Some(BatchGenerationStreamTerminalKind::Cancelled),
             Self::Pending | Self::Running | Self::Unknown => None,
@@ -628,18 +598,6 @@ pub(crate) fn batch_generation_stream_timeout_event_payload() -> Value {
         "error": "批量生成任务流等待超时",
         "code": 408
     })
-}
-
-pub(crate) fn batch_generation_stream_heartbeat_comment() -> &'static str {
-    "heartbeat"
-}
-
-pub(crate) fn batch_generation_stream_data_event(payload: Value) -> Event {
-    Event::default().data(payload.to_string())
-}
-
-pub(crate) fn batch_generation_stream_heartbeat_event() -> Event {
-    Event::default().comment(batch_generation_stream_heartbeat_comment())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -717,100 +675,116 @@ pub(crate) async fn load_owned_batch_generation_stream_state(
     ))
 }
 
-async fn send_stream_event(tx: &mpsc::Sender<Result<Event, Infallible>>, event: Event) {
-    let _ = tx.send(Ok(event)).await;
-}
-
-async fn send_stream_events(tx: &mpsc::Sender<Result<Event, Infallible>>, events: Vec<Value>) {
-    for event in events {
-        send_stream_event(tx, batch_generation_stream_data_event(event)).await;
-    }
-}
-
 pub(crate) async fn load_owned_batch_generation_status_stream(
     db: DatabaseConnection,
     batch_id: String,
     user_id: String,
-) -> Result<BatchGenerationStatusStream, LoadOwnedBatchGenerationTaskError> {
-    let initial_state = load_owned_batch_generation_stream_state(&db, &batch_id, &user_id).await?;
-
-    Ok(build_batch_generation_status_stream(
-        db,
-        batch_id,
-        user_id,
-        initial_state,
-    ))
+) -> Result<impl futures::Stream<Item = GenerationEvent>, LoadOwnedBatchGenerationTaskError> {
+    let initial = load_owned_batch_generation_stream_state(&db, &batch_id, &user_id).await?;
+    Ok(build_batch_generation_status_stream(initial, move || {
+        let (db, batch_id, user_id) = (db.clone(), batch_id.clone(), user_id.clone());
+        async move { load_owned_batch_generation_stream_state(&db, &batch_id, &user_id).await }
+    }))
 }
 
-pub(crate) fn build_batch_generation_status_stream(
-    db: DatabaseConnection,
-    batch_id: String,
-    user_id: String,
-    initial_state: BatchGenerationStreamState,
-) -> BatchGenerationStatusStream {
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+/// 订阅只读任务。连接释放时，未完成的等待和查询随流一起释放。
+struct StatusSubscription<F> {
+    load: F,
+    cursor: BatchGenerationStreamCursor,
+    pending: VecDeque<GenerationEvent>,
+    polls: usize,
+    idle: usize,
+    finished: bool,
+}
 
-    tokio::spawn(async move {
-        let mut cursor = BatchGenerationStreamCursor { observation: None };
-        let mut idle_poll_count = 0usize;
-        let mut pending_state = Some(initial_state);
-        send_stream_event(
-            &tx,
-            batch_generation_stream_data_event(batch_generation_stream_connected_event_payload()),
-        )
-        .await;
-
-        for _ in 0..STATUS_POLL_ATTEMPTS {
-            let state = if let Some(state) = pending_state.take() {
-                state
-            } else {
-                match load_owned_batch_generation_stream_state(&db, &batch_id, &user_id).await {
-                    Ok(state) => state,
-                    Err(_) => {
-                        send_stream_event(
-                            &tx,
-                            batch_generation_stream_data_event(
-                                batch_generation_stream_task_not_found_event_payload(),
-                            ),
-                        )
-                        .await;
-                        return;
-                    }
+impl<F, Fut> StatusSubscription<F>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = Result<BatchGenerationStreamState, LoadOwnedBatchGenerationTaskError>,
+    >,
+{
+    fn observe(&mut self, state: &BatchGenerationStreamState) {
+        self.polls += 1;
+        let events = match self.cursor.resolve_event_batch(state) {
+            Some(BatchGenerationStreamEventResolution::Continue {
+                events,
+                next_cursor,
+            }) => {
+                self.cursor = *next_cursor;
+                events
+            }
+            Some(BatchGenerationStreamEventResolution::Close { events }) => {
+                self.finished = true;
+                events
+            }
+            None => {
+                self.idle += 1;
+                if self.idle >= STATUS_HEARTBEAT_POLL_INTERVAL {
+                    self.pending.push_back(GenerationEvent::Heartbeat);
+                    self.idle = 0;
                 }
-            };
+                return;
+            }
+        };
+        self.idle = 0;
+        self.pending
+            .extend(events.into_iter().map(GenerationEvent::Payload));
+    }
 
-            if let Some(event_batch) = cursor.resolve_event_batch(&state) {
-                match event_batch {
-                    BatchGenerationStreamEventResolution::Continue {
-                        events,
-                        next_cursor,
-                    } => {
-                        send_stream_events(&tx, events).await;
-                        cursor = *next_cursor;
-                        idle_poll_count = 0;
-                    }
-                    BatchGenerationStreamEventResolution::Close { events } => {
-                        send_stream_events(&tx, events).await;
-                        return;
-                    }
-                }
-            } else {
-                idle_poll_count += 1;
-                if idle_poll_count >= STATUS_HEARTBEAT_POLL_INTERVAL {
-                    send_stream_event(&tx, batch_generation_stream_heartbeat_event()).await;
-                    idle_poll_count = 0;
+    async fn next(mut self) -> Option<(GenerationEvent, Self)> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some((event, self));
+            }
+            if self.finished {
+                return None;
+            }
+            sleep(STATUS_POLL_INTERVAL).await;
+            if self.polls >= STATUS_POLL_ATTEMPTS {
+                self.finished = true;
+                return Some((
+                    GenerationEvent::Payload(batch_generation_stream_timeout_event_payload()),
+                    self,
+                ));
+            }
+            match (self.load)().await {
+                Ok(state) => self.observe(&state),
+                Err(_) => {
+                    self.finished = true;
+                    return Some((
+                        GenerationEvent::Payload(
+                            batch_generation_stream_task_not_found_event_payload(),
+                        ),
+                        self,
+                    ));
                 }
             }
-
-            sleep(STATUS_POLL_INTERVAL).await;
         }
+    }
+}
 
-        send_stream_event(
-            &tx,
-            batch_generation_stream_data_event(batch_generation_stream_timeout_event_payload()),
-        )
-        .await;
-    });
-
-    ReceiverStream::new(rx)
+pub(super) fn build_batch_generation_status_stream<F, Fut>(
+    initial: BatchGenerationStreamState,
+    load: F,
+) -> impl futures::Stream<Item = GenerationEvent>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = Result<BatchGenerationStreamState, LoadOwnedBatchGenerationTaskError>,
+    >,
+{
+    let mut subscription = StatusSubscription {
+        load,
+        cursor: BatchGenerationStreamCursor { observation: None },
+        pending: [GenerationEvent::Payload(
+            batch_generation_stream_connected_event_payload(),
+        )]
+        .into(),
+        polls: 0,
+        idle: 0,
+        finished: false,
+    };
+    subscription.observe(&initial);
+    futures::stream::unfold(subscription, StatusSubscription::next)
 }

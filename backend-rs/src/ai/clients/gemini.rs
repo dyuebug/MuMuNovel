@@ -1,5 +1,5 @@
+use super::sse::{Frame, Reader};
 use chrono::Utc;
-use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -395,47 +395,30 @@ impl GeminiClient {
             });
         }
 
-        let mut buffer = String::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|e| AIRequestError::new(format!("Gemini stream error: {e}")))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
-
-                let Some(data) = line.strip_prefix("data: ") else {
-                    continue;
-                };
-                let Ok(payload) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-
-                let response = Self::parse_response(&payload).map_err(AIRequestError::new)?;
-                if !response.content.is_empty() {
-                    let _ = tx
-                        .send(Ok(AIStreamChunk {
-                            content: Some(response.content),
-                            reasoning_content: None,
-                            tool_calls: None,
-                            done: false,
-                            finish_reason: None,
-                        }))
-                        .await;
-                }
-                if let Some(tool_calls) = response.tool_calls {
-                    let _ = tx
-                        .send(Ok(AIStreamChunk {
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: Some(tool_calls),
-                            done: false,
-                            finish_reason: None,
-                        }))
-                        .await;
-                }
+        let mut stream = Reader::new(resp.bytes_stream());
+        while let Some(Frame::Json(payload)) = stream.next().await? {
+            let response = Self::parse_response(&payload).map_err(AIRequestError::new)?;
+            if !response.content.is_empty() {
+                let _ = tx
+                    .send(Ok(AIStreamChunk {
+                        content: Some(response.content),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        done: false,
+                        finish_reason: None,
+                    }))
+                    .await;
+            }
+            if let Some(tool_calls) = response.tool_calls {
+                let _ = tx
+                    .send(Ok(AIStreamChunk {
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(tool_calls),
+                        done: false,
+                        finish_reason: None,
+                    }))
+                    .await;
             }
         }
 

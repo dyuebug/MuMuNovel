@@ -98,6 +98,45 @@ async fn check_expired_invalid_and_sensitive_tasks(db: &DatabaseConnection, stor
     assert!(store.claim().await.unwrap().is_none());
 }
 
+async fn check_admission_snapshot(store: &SharedTasks, existing_id: &str) {
+    use crate::tasks::{capacity::Limits, shared::AdmissionResult};
+    let mut task = TaskRecord::new(
+        "probe".into(),
+        "polish_text".into(),
+        "user".into(),
+        "project".into(),
+        "interactive".into(),
+    );
+    task.payload_fingerprint = Some("another".into());
+    let tx = store.begin().await.unwrap();
+    let AdmissionResult::Inserted(usage) = store.admit(&tx, &task, &json!({})).await.unwrap()
+    else {
+        panic!("new fingerprint should insert");
+    };
+    assert_eq!((usage.global, usage.user, usage.project), (1, 1, 1));
+    assert_eq!(
+        usage.exceeded(
+            &Limits {
+                global: 1,
+                ..Limits::default()
+            },
+            "project"
+        ),
+        Some("global")
+    );
+    tx.rollback().await.unwrap();
+    assert!(store.get("probe").await.unwrap().is_none());
+
+    task.payload_fingerprint = Some("request".into());
+    let tx = store.begin().await.unwrap();
+    let AdmissionResult::Existing(existing) = store.admit(&tx, &task, &json!({})).await.unwrap()
+    else {
+        panic!("duplicate should skip capacity check");
+    };
+    assert_eq!(existing.task_id, existing_id);
+    tx.rollback().await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires an empty disposable PostgreSQL database"]
 async fn postgres_shared_background_task_lifecycle() {
@@ -129,6 +168,7 @@ async fn postgres_shared_background_task_lifecycle() {
         }
         _ => panic!("expected a single winner"),
     };
+    check_admission_snapshot(peer, id).await;
     assert!(put(peer, "other", "other", "polish_text")
         .await
         .unwrap()
@@ -155,7 +195,7 @@ async fn postgres_shared_background_task_lifecycle() {
     let registry = TaskRegistry::from_shared(owner.clone());
     let mut hub = TaskStreamHub::new();
     hub.shared = Some(owner.clone());
-    assert!(mark_task_running(&registry, &hub, id, "start").await);
+    assert!(apply_worker_change(&registry, &hub, id, WorkerChange::Start("start")).await);
     let event = TaskEvent {
         event_type: "chunk".into(),
         task_id: Some(id.into()),
@@ -228,7 +268,7 @@ async fn postgres_shared_background_task_lifecycle() {
         .is_empty());
     let registry = TaskRegistry::from_shared(next.clone());
     let remote = TaskRegistry::from_shared(peer.clone());
-    assert!(mark_task_running(&registry, &hub, id, "running").await);
+    assert!(apply_worker_change(&registry, &hub, id, WorkerChange::Start("running")).await);
     assert!(try_cancel_active_task(&remote, id, "other")
         .await
         .unwrap()

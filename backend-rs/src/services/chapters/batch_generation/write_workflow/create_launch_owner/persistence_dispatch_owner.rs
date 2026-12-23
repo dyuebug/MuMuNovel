@@ -1,9 +1,12 @@
 use chrono::NaiveDateTime;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{DatabaseConnection, EntityTrait};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::models::{batch_generation_task, project};
+#[cfg(test)]
+use crate::models::batch_generation_task;
+use crate::models::project;
+pub(crate) use crate::services::chapters::batch_generation::runtime_state::BatchGenerationTaskPersistenceSeed;
 use crate::services::chapters::batch_generation::runtime_state::{
     dispatch_batch_generation_runtime, BatchGenerationExecutionInput,
     BatchGenerationQueuedCreateResponseChapter, BatchGenerationQueuedSnapshotPlan,
@@ -76,54 +79,6 @@ pub(crate) fn build_batch_generation_create_persistence_owner_contract() -> Valu
             "delete_or_freeze_requires": "same_round_rollback_policy_and_active_batch_create_route_smoke"
         }
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchGenerationTaskPersistenceSeed {
-    pub(crate) id: String,
-    pub(crate) project_id: String,
-    pub(crate) user_id: String,
-    pub(crate) start_chapter_number: i32,
-    pub(crate) chapter_count: i32,
-    pub(crate) chapter_ids: Value,
-    pub(crate) style_id: Option<i32>,
-    pub(crate) target_word_count: i32,
-    pub(crate) enable_analysis: bool,
-    pub(crate) total_chapters: i32,
-    pub(crate) current_chapter_id: Option<String>,
-    pub(crate) current_chapter_number: Option<i32>,
-    pub(crate) max_retries: i32,
-}
-
-impl BatchGenerationTaskPersistenceSeed {
-    pub(crate) fn into_active_model(
-        self,
-        now: NaiveDateTime,
-    ) -> batch_generation_task::ActiveModel {
-        batch_generation_task::ActiveModel {
-            id: Set(self.id),
-            project_id: Set(self.project_id),
-            user_id: Set(self.user_id),
-            start_chapter_number: Set(self.start_chapter_number),
-            chapter_count: Set(self.chapter_count),
-            chapter_ids: Set(self.chapter_ids),
-            style_id: Set(self.style_id),
-            target_word_count: Set(self.target_word_count),
-            enable_analysis: Set(self.enable_analysis),
-            status: Set("pending".to_string()),
-            total_chapters: Set(self.total_chapters),
-            completed_chapters: Set(0),
-            failed_chapters: Set(json!([])),
-            current_chapter_id: Set(self.current_chapter_id),
-            current_chapter_number: Set(self.current_chapter_number),
-            current_retry_count: Set(0),
-            max_retries: Set(self.max_retries),
-            created_at: Set(Some(now)),
-            started_at: Set(None),
-            completed_at: Set(None),
-            error_message: Set(None),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -363,55 +318,17 @@ impl BatchGenerationCreateLaunchPersistencePlan {
         let task_id = task_seed.id.clone();
         let task = task_seed.into_active_model(now);
 
-        let db_error = |error: sea_orm::DbErr| {
-            CreateBatchGenerationWriteWorkflowError::Internal(error.to_string())
-        };
-        let txn = db.begin().await.map_err(db_error)?;
-        task.insert(&txn).await.map_err(db_error)?;
         startup_snapshot_plan
-            .persist(&txn, &task_id)
+            .persist(db, &task_id, task)
             .await
-            .map_err(CreateBatchGenerationWriteWorkflowError::Internal)?;
-        txn.commit().await.map_err(db_error)?;
+            .map_err(|err| {
+                err.map(
+                    CreateBatchGenerationWriteWorkflowError::Capacity,
+                    CreateBatchGenerationWriteWorkflowError::Internal,
+                )
+            })?;
         dispatch_batch_generation_runtime(db.clone(), task_id, runtime_input);
 
         Ok(response_payload)
     }
-}
-
-pub(crate) async fn prepare_owned_batch_generation_create_workflow(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-    request: BatchGenerationCreateWorkflowRequest,
-    candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
-) -> Result<BatchGenerationCreateLaunchPersistencePlan, CreateBatchGenerationWriteWorkflowError> {
-    BatchGenerationCreateLaunchPersistencePlan::prepare(
-        db,
-        project_id,
-        user_id,
-        request,
-        candidate_gateway_config,
-    )
-    .await
-}
-
-pub(crate) async fn start_owned_batch_generation_create_launch(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-    request: BatchGenerationCreateWorkflowRequest,
-    candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
-    now: NaiveDateTime,
-) -> Result<Value, CreateBatchGenerationWriteWorkflowError> {
-    prepare_owned_batch_generation_create_workflow(
-        db,
-        project_id,
-        user_id,
-        request,
-        candidate_gateway_config,
-    )
-    .await?
-    .persist_and_dispatch(db, now)
-    .await
 }

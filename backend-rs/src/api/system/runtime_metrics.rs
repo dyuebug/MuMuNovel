@@ -9,6 +9,9 @@ use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+mod history;
+pub use history::start;
+
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 static CLIENT_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -65,19 +68,37 @@ pub async fn runtime(
     db: Option<Extension<DatabaseConnection>>,
 ) -> Result<Json<Value>, UserAdminApiError> {
     check_admin(&claims)?;
+    let mut data = sample(&registry, db.as_ref().map(|Extension(db)| db)).await;
+    data["history"] = history::recent().await;
+    Ok(Json(data))
+}
+
+async fn sample(registry: &TaskRegistry, db: Option<&DatabaseConnection>) -> Value {
+    let database = match db {
+        Some(db) => crate::db::runtime::diagnostics(db, registry.shared.is_some())
+            .await
+            .unwrap_or_else(|_| Some(json!({"unavailable":true}))),
+        None => None,
+    };
+    let batches = match db {
+        Some(db) => crate::tasks::batch_capacity::active_count(db).await.ok(),
+        None => None,
+    };
     let (scope, active) = match &registry.shared {
         Some(store) => ("postgres", store.active_count().await.ok()),
         None => ("local", Some(registry.active_task_ids().await.len() as i64)),
     };
-    Ok(Json(json!({
+    json!({
         "scope":"process",
         "http":{"requests":REQUESTS.load(Relaxed),"errors_5xx":FAILURES.load(Relaxed),
             "errors_4xx":CLIENT_ERRORS.load(Relaxed),"response_headers_ms_bounds":BUCKETS,
             "bucket_counts":LATENCY.each_ref().map(|n|n.load(Relaxed))},
-        "database_pool":db.as_ref().and_then(|Extension(db)|pool_stats(db)),
+        "database":database,
+        "database_pool":db.and_then(pool_stats),
+        "batches":{"active":batches, "rejected":crate::tasks::batch_capacity::rejections()},
         "tasks":{"active":active,"store":scope,"rejected":capacity::rejections(),
             "sse_subscriptions":SSE.load(Relaxed),"limits":capacity::limits()},
         "model":crate::ai::capacity::snapshot(),
         "chapter_writes":crate::services::chapters::crud::write_stats()
-    })))
+    })
 }

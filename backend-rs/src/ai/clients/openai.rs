@@ -1,8 +1,8 @@
+use super::sse::{Frame, Reader};
 use chrono::Utc;
-use futures::StreamExt;
 use reqwest::{header::CONTENT_TYPE, Client, Url};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -34,6 +34,43 @@ struct EndpointTarget {
     base_url: String,
     endpoint_role: &'static str,
     endpoint_index: usize,
+}
+
+/// HTTP 缓冲响应与实时流共用参数拼接。按调用索引排序，跳号不创建空工具。
+#[derive(Default)]
+struct StreamTools(BTreeMap<usize, ToolCall>);
+
+impl StreamTools {
+    fn append(&mut self, delta: &Value) {
+        let Some(parts) = delta.get("tool_calls").and_then(Value::as_array) else {
+            return;
+        };
+        for part in parts {
+            let index = part.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let call = self.0.entry(index).or_insert_with(|| ToolCall {
+                id: String::new(),
+                call_type: "function".into(),
+                function: ToolCallFunction {
+                    name: String::new(),
+                    arguments: String::new(),
+                },
+            });
+            if let Some(id) = part["id"].as_str() {
+                call.id = id.to_owned();
+            }
+            let function = &part["function"];
+            if let Some(name) = function["name"].as_str() {
+                call.function.name = name.to_owned();
+            }
+            if let Some(args) = function["arguments"].as_str() {
+                call.function.arguments.push_str(args);
+            }
+        }
+    }
+
+    fn finish(self) -> Option<Vec<ToolCall>> {
+        (!self.0.is_empty()).then(|| self.0.into_values().collect())
+    }
 }
 
 impl OpenAIClient {
@@ -1145,137 +1182,65 @@ impl OpenAIClient {
             )));
         }
 
-        let mut stream = resp.bytes_stream();
-        let mut buffer = Vec::new();
-        let mut tool_calls_buffer: Vec<ToolCall> = Vec::new();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| AIRequestError::new(format!("stream error: {e}")))?;
-            // 网络分块可能切开中文 UTF-8 字符；完整 SSE 行到齐后再解码。
-            buffer.extend_from_slice(&chunk);
-
-            while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
-                let line = String::from_utf8_lossy(&buffer[..pos]).trim().to_string();
-                buffer.drain(..=pos);
-
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data: ") else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    let _ = tx
-                        .send(Ok(AIStreamChunk {
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: if tool_calls_buffer.is_empty() {
-                                None
-                            } else {
-                                Some(std::mem::take(&mut tool_calls_buffer))
-                            },
-                            done: true,
-                            finish_reason: Some("stop".into()),
-                        }))
-                        .await;
-                    return Ok(());
-                }
-
-                if let Ok(event) = serde_json::from_str::<Value>(data) {
-                    let choices = event.get("choices").and_then(|c| c.as_array());
-                    if let Some(choices) = choices {
-                        for choice in choices {
-                            if let Some(delta) = choice.get("delta") {
-                                if let Some(reasoning_content) = delta
-                                    .get("reasoning_content")
-                                    .and_then(Value::as_str)
-                                    .filter(|value| !value.is_empty())
-                                {
-                                    let _ = tx
-                                        .send(Ok(AIStreamChunk {
-                                            content: None,
-                                            reasoning_content: Some(reasoning_content.to_string()),
-                                            tool_calls: None,
-                                            done: false,
-                                            finish_reason: None,
-                                        }))
-                                        .await;
-                                }
-                                if let Some(content) = delta.get("content").and_then(|c| c.as_str())
-                                {
-                                    let _ = tx
-                                        .send(Ok(AIStreamChunk {
-                                            content: Some(content.to_string()),
-                                            reasoning_content: None,
-                                            tool_calls: None,
-                                            done: false,
-                                            finish_reason: None,
-                                        }))
-                                        .await;
-                                }
-                                if let Some(tc_deltas) =
-                                    delta.get("tool_calls").and_then(|t| t.as_array())
-                                {
-                                    for tc_delta in tc_deltas {
-                                        let idx = tc_delta
-                                            .get("index")
-                                            .and_then(|i| i.as_i64())
-                                            .unwrap_or(0)
-                                            as usize;
-                                        while tool_calls_buffer.len() <= idx {
-                                            tool_calls_buffer.push(ToolCall {
-                                                id: String::new(),
-                                                call_type: "function".into(),
-                                                function: ToolCallFunction {
-                                                    name: String::new(),
-                                                    arguments: String::new(),
-                                                },
-                                            });
-                                        }
-                                        if let Some(id) =
-                                            tc_delta.get("id").and_then(|i| i.as_str())
-                                        {
-                                            tool_calls_buffer[idx].id = id.to_string();
-                                        }
-                                        if let Some(func) = tc_delta.get("function") {
-                                            if let Some(name) =
-                                                func.get("name").and_then(|n| n.as_str())
-                                            {
-                                                tool_calls_buffer[idx].function.name =
-                                                    name.to_string();
-                                            }
-                                            if let Some(args) =
-                                                func.get("arguments").and_then(|a| a.as_str())
-                                            {
-                                                tool_calls_buffer[idx]
-                                                    .function
-                                                    .arguments
-                                                    .push_str(args);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(reason) =
-                                choice.get("finish_reason").and_then(|r| r.as_str())
-                            {
-                                if reason == "stop" || reason == "tool_calls" {
-                                    let _ = tx
-                                        .send(Ok(AIStreamChunk {
-                                            content: None,
-                                            reasoning_content: None,
-                                            tool_calls: if tool_calls_buffer.is_empty() {
-                                                None
-                                            } else {
-                                                Some(std::mem::take(&mut tool_calls_buffer))
-                                            },
-                                            done: true,
-                                            finish_reason: Some(reason.to_string()),
-                                        }))
-                                        .await;
-                                    return Ok(());
-                                }
-                            }
+        let mut stream = Reader::new(resp.bytes_stream());
+        let mut tools = StreamTools::default();
+        while let Some(frame) = stream.next().await? {
+            let Frame::Json(event) = frame else {
+                let _ = tx
+                    .send(Ok(AIStreamChunk {
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: tools.finish(),
+                        done: true,
+                        finish_reason: Some("stop".into()),
+                    }))
+                    .await;
+                return Ok(());
+            };
+            let choices = event.get("choices").and_then(|c| c.as_array());
+            if let Some(choices) = choices {
+                for choice in choices {
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(reasoning_content) = delta
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                        {
+                            let _ = tx
+                                .send(Ok(AIStreamChunk {
+                                    content: None,
+                                    reasoning_content: Some(reasoning_content.to_string()),
+                                    tool_calls: None,
+                                    done: false,
+                                    finish_reason: None,
+                                }))
+                                .await;
+                        }
+                        if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                            let _ = tx
+                                .send(Ok(AIStreamChunk {
+                                    content: Some(content.to_string()),
+                                    reasoning_content: None,
+                                    tool_calls: None,
+                                    done: false,
+                                    finish_reason: None,
+                                }))
+                                .await;
+                        }
+                        tools.append(delta);
+                    }
+                    if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
+                        if reason == "stop" || reason == "tool_calls" {
+                            let _ = tx
+                                .send(Ok(AIStreamChunk {
+                                    content: None,
+                                    reasoning_content: None,
+                                    tool_calls: tools.finish(),
+                                    done: true,
+                                    finish_reason: Some(reason.to_string()),
+                                }))
+                                .await;
+                            return Ok(());
                         }
                     }
                 }
@@ -1325,27 +1290,17 @@ impl OpenAIClient {
     fn parse_stream_text(raw_sse_text: &str) -> Result<AIResponse, String> {
         let mut content = String::new();
         let mut reasoning_content = String::new();
-        let mut tool_calls_buffer: Vec<ToolCall> = Vec::new();
+        let mut tools = StreamTools::default();
         let mut finish_reason: Option<String> = None;
 
         for raw_line in raw_sse_text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with(':') {
-                continue;
-            }
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                if finish_reason.is_none() {
-                    finish_reason = Some("stop".to_string());
+            let event = match super::sse::parse_line(raw_line)? {
+                None => continue,
+                Some(Frame::Done) => {
+                    finish_reason.get_or_insert_with(|| "stop".to_owned());
+                    break;
                 }
-                continue;
-            }
-
-            let event: Value = match serde_json::from_str(data) {
-                Ok(value) => value,
-                Err(_) => continue,
+                Some(Frame::Json(event)) => event,
             };
             let Some(choices) = event.get("choices").and_then(|c| c.as_array()) else {
                 continue;
@@ -1361,33 +1316,7 @@ impl OpenAIClient {
                     {
                         reasoning_content.push_str(delta_reasoning);
                     }
-                    if let Some(tc_deltas) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-                        for tc_delta in tc_deltas {
-                            let idx = tc_delta.get("index").and_then(|i| i.as_i64()).unwrap_or(0)
-                                as usize;
-                            while tool_calls_buffer.len() <= idx {
-                                tool_calls_buffer.push(ToolCall {
-                                    id: String::new(),
-                                    call_type: "function".into(),
-                                    function: ToolCallFunction {
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    },
-                                });
-                            }
-                            if let Some(id) = tc_delta.get("id").and_then(|i| i.as_str()) {
-                                tool_calls_buffer[idx].id = id.to_string();
-                            }
-                            if let Some(func) = tc_delta.get("function") {
-                                if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
-                                    tool_calls_buffer[idx].function.name = name.to_string();
-                                }
-                                if let Some(args) = func.get("arguments").and_then(|a| a.as_str()) {
-                                    tool_calls_buffer[idx].function.arguments.push_str(args);
-                                }
-                            }
-                        }
-                    }
+                    tools.append(delta);
                 }
 
                 if let Some(message) = choice.get("message") {
@@ -1399,12 +1328,12 @@ impl OpenAIClient {
                     {
                         reasoning_content.push_str(message_reasoning);
                     }
-                    if tool_calls_buffer.is_empty() {
+                    if tools.0.is_empty() {
                         if let Some(tool_calls) = message
                             .get("tool_calls")
                             .and_then(|tc| serde_json::from_value::<Vec<ToolCall>>(tc.clone()).ok())
                         {
-                            tool_calls_buffer = tool_calls;
+                            tools.0 = tool_calls.into_iter().enumerate().collect();
                         }
                     }
                 }
@@ -1418,11 +1347,7 @@ impl OpenAIClient {
         Ok(AIResponse {
             content,
             reasoning_content: (!reasoning_content.is_empty()).then_some(reasoning_content),
-            tool_calls: if tool_calls_buffer.is_empty() {
-                None
-            } else {
-                Some(tool_calls_buffer)
-            },
+            tool_calls: tools.finish(),
             finish_reason,
             transport_diagnostics: None,
         })

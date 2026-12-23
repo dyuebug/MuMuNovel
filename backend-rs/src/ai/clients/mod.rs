@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod openai;
+mod sse;
 
 pub(super) fn should_bypass_system_proxy(base_url: &str) -> bool {
     reqwest::Url::parse(base_url.trim())

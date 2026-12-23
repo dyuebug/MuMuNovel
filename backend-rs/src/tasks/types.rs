@@ -165,11 +165,183 @@ pub struct TaskEvent {
     pub error: Option<String>,
 }
 
+/// 执行者写入受租约保护。用户控制命令仅需匹配任务归属。
+pub(crate) enum WorkerChange<'a> {
+    Start(&'a str),
+    Progress {
+        message: Option<&'a str>,
+        percent: Option<u32>,
+    },
+    Complete {
+        result: serde_json::Value,
+        message: Option<String>,
+    },
+    Fail(&'a str),
+}
+
+pub(crate) enum UserChange {
+    Cancel,
+    Workflow(TaskWorkflowUpdate),
+}
+
+impl WorkerChange<'_> {
+    pub(super) fn apply(self, task: &mut TaskRecord) {
+        match self {
+            Self::Start(message) => {
+                task.status = TaskStatus::Running;
+                task.message = message.into();
+                task.progress = task.progress.max(1);
+                task.updated_at = Utc::now();
+                task.started_at = Some(task.updated_at);
+            }
+            Self::Progress { message, percent } => {
+                if let Some(message) = message {
+                    task.message = message.into();
+                }
+                if let Some(percent) = percent {
+                    task.progress = task.progress.max(percent.min(100) as i32);
+                }
+                task.updated_at = Utc::now();
+            }
+            Self::Complete { result, message } => {
+                task.progress = 100;
+                task.result = Some(result);
+                task.error = None;
+                task.finish(
+                    TaskStatus::Completed,
+                    message.unwrap_or_else(|| "任务执行完成".into()),
+                );
+            }
+            Self::Fail(error) => {
+                task.error = Some(error.into());
+                task.finish(TaskStatus::Failed, error.into());
+            }
+        }
+    }
+}
+
+impl UserChange {
+    pub(super) fn apply(self, task: &mut TaskRecord) {
+        match self {
+            Self::Cancel => {
+                task.finish(TaskStatus::Cancelled, "任务已取消".into());
+                task.checkpoint = Some(super::checkpoint::touch_checkpoint_at(
+                    task.checkpoint.as_ref(),
+                    "cancelled",
+                    Some(task.progress),
+                    Some(&task.message),
+                    Some(&serde_json::json!({"error":"用户取消"})),
+                    task.updated_at,
+                ));
+            }
+            Self::Workflow(update) => {
+                if let Some(v) = update.stage_code {
+                    task.stage_code = Some(v);
+                }
+                if let Some(v) = update.execution_mode {
+                    task.execution_mode = v;
+                }
+                if let Some(v) = update.workflow_scope {
+                    task.workflow_scope = Some(v);
+                }
+                if let Some(v) = update.message {
+                    task.message = v;
+                }
+                if let Some(v) = update.progress {
+                    task.progress = v.clamp(0, 100);
+                }
+                if let Some(v) = update.checkpoint {
+                    task.checkpoint = Some(v);
+                }
+                task.updated_at = Utc::now();
+            }
+        }
+    }
+}
+
+impl TaskRecord {
+    fn finish(&mut self, status: TaskStatus, message: String) {
+        self.status = status;
+        self.message = message;
+        self.updated_at = Utc::now();
+        self.completed_at = Some(self.updated_at);
+    }
+
+    /// 本地与共享订阅共用终态事件顺序，保留两种存储原有的可选字段。
+    pub(crate) fn emit_events(&self, shared: bool, mut emit: impl FnMut(&TaskEvent)) {
+        let mut event = TaskEvent {
+            event_type: match self.status {
+                TaskStatus::Completed => "result",
+                TaskStatus::Cancelled => "cancelled",
+                TaskStatus::Failed => "error",
+                TaskStatus::Running | TaskStatus::Pending => "progress",
+            }
+            .into(),
+            task_id: Some(self.task_id.clone()),
+            message: Some(self.message.clone()),
+            progress: (shared || self.status != TaskStatus::Cancelled).then_some(self.progress),
+            status: Some(self.status.to_string()),
+            content: None,
+            data: if shared || self.status == TaskStatus::Completed {
+                self.result.clone()
+            } else {
+                None
+            },
+            error: if shared || self.status == TaskStatus::Failed {
+                self.error.clone()
+            } else {
+                None
+            },
+        };
+        emit(&event);
+        if self.status == TaskStatus::Completed {
+            event.event_type = "done".into();
+            emit(&event);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
 
-    use super::TaskRecord;
+    use super::{TaskRecord, TaskStatus};
+
+    #[test]
+    fn lifecycle_events_preserve_terminal_order_and_transport_fields() {
+        let mut task = TaskRecord::new(
+            "task".into(),
+            "polish_text".into(),
+            "u".into(),
+            "p".into(),
+            "interactive".into(),
+        );
+        task.progress = 37;
+        for (status, expected) in [
+            (TaskStatus::Pending, vec!["progress"]),
+            (TaskStatus::Running, vec!["progress"]),
+            (TaskStatus::Completed, vec!["result", "done"]),
+            (TaskStatus::Failed, vec!["error"]),
+            (TaskStatus::Cancelled, vec!["cancelled"]),
+        ] {
+            task.status = status;
+            task.error = (task.status == TaskStatus::Failed).then(|| "failed".into());
+            task.result =
+                (task.status == TaskStatus::Completed).then(|| serde_json::json!({"ok": true}));
+            for shared in [false, true] {
+                let mut events = Vec::new();
+                task.emit_events(shared, |event| {
+                    assert_eq!(event.task_id.as_deref(), Some("task"));
+                    assert_eq!(event.data, task.result);
+                    assert_eq!(event.error, task.error);
+                    let omit_progress = !shared && task.status == TaskStatus::Cancelled;
+                    assert_eq!(event.progress, (!omit_progress).then_some(37));
+                    events.push(event.event_type.clone());
+                });
+                assert_eq!(events, expected);
+            }
+        }
+    }
 
     #[test]
     fn task_record_without_recovery_fields_remains_backward_compatible() {

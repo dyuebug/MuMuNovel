@@ -35,6 +35,29 @@ React 浏览器端
 
 请求经过 HTTP 适配、用例编排和业务判断。用例协调数据读写和外部调用，纯业务规则只接收必要数据，不依赖 Axum、SeaORM 或供应商 SDK。简单查询沿用现有服务。出现事务复用或复杂查询时，再在业务模块内封装持久化。保留现有 HTTP 字段、SSE 事件、历史快照和错误语义。
 
+## 生成业务的控制流与数据流
+
+```text
+控制流  页面操作 → 单章或批量客户端 → HTTP 路由 → 用例校验 → 任务事务 → 执行器
+数据流  请求参数 → 业务输入 → 上下文和生成配置 → 模型输出 → 业务结果 → 正文、历史、快照
+展示    业务事件 → SSE 编码 → 页面
+        已提交任务和快照 → 状态查询 → 前端状态映射 → 任务中心和页面
+```
+
+单章和批量各自创建任务，共用[查询、取消、恢复接口](../../frontend/src/services/modules/chapterTaskOperations.ts)。[跟踪客户端](../../frontend/src/features/chapters/trackedChapterTask.ts)校验读取结果的任务 ID 和请求归属，再映射进度、检查点和人工复核信息。单章优先使用当前章节 ID，批量保留服务端检查点。路由将请求转换为用例输入，保留各入口的字段默认值、校验顺序及错误映射。
+
+[章节状态](../../backend-rs/src/services/chapters/task_status.rs)统一控制活动查询和命令条件。仅 pending、running 可取消，仅 failed、cancelled 可申请恢复，未知历史值保留读取能力。恢复还要核对原终态和完成时间。单章后台执行从 pending 领取，写入前锁定任务并核对用户、章节、running 和数据库回读的启动时间。批量还校验进度和重试轮次。[正文写入事务](../../backend-rs/src/services/chapters/generation/history_persistence/persistence_owner.rs)协调章节、历史和项目字数。单章完成或失败与相应快照在后续同一事务提交。取消会阻止后续执行写入，已提交的正文仍保留。
+
+[业务事件](../../backend-rs/src/utils/generation.rs)由 [SSE 适配器](../../backend-rs/src/utils/sse.rs)编码。批量订阅断开即停止该连接的查询和心跳，后台任务继续。单章直接生成和整章重写保留已启动的写入流程，局部重写预览断开时停止等待模型输出。用户需要终止后台任务时应调用取消接口。
+
+[模型调用](../../backend-rs/src/services/generation/client.rs)封装配置、文本生成和 JSON 解析。[角色与组织](../../backend-rs/src/services/cast/cast_generation.rs)共用项目上下文和提示词渲染。向导世界观、职业、角色、大纲、基础设定与大纲展开共用[流收集](../../backend-rs/src/services/generation/stream.rs)，分离推理和正文，按正文字符更新进度。各用例决定部分输出是否可用、重试、审计与保存。[灵感服务](../../backend-rs/src/services/story/inspiration.rs)供 HTTP 和后台任务调用，流结束前任何错误都会使本次输出失效。研究结果以实际状态和素材为准。自动创作复用生成能力，继续独立管理运行版本、步骤、预算和人工决策。
+
+### 模型传输与编辑器回填
+
+[模型 SSE 读取器](../../backend-rs/src/ai/clients/sse.rs)按字节缓存数据，完整行到达后才解码 UTF-8。OpenAI、Anthropic、Gemini 各自解析业务字段。HTTP 200 之后的错误帧仍是失败，OpenAI 实时和缓冲响应共用错误判断与工具参数拼接。[模型服务](../../backend-rs/src/ai/service.rs)仅在主模型首包报告可回退错误时切换模型。调用方释放接收端后，转发任务停止等待首包、后续分片或备用模型，底层请求随接收端释放。
+
+[单章生成工作流](../../frontend/src/features/chapters/workflows/generationRuntime.ts)从同一次详情读取中保留正文和版本。[编辑器回填](../../frontend/src/features/chapters/editorGeneration.ts)核对所属项目、章节、原版本、标题和正文。当前编辑会话未变且草稿仍与原始内容一致时，已保存结果同步更新表单与保存版本。候选内容仅写入草稿，保留原版本供提交时检查。
+
 ## 任务状态与恢复
 
 以下是几类不同的机制。一次请求可能同时产生业务记录和面向界面的进度信息，排障时先确定任务类别。
@@ -42,7 +65,7 @@ React 浏览器端
 | 任务 | 当前记录与入口 | 变更时需要验证 |
 | --- | --- | --- |
 | 通用后台任务 | 默认[本地快照](../../backend-rs/src/tasks/persistence.rs)，可选[共享任务表](../../backend-rs/src/tasks/shared.rs)和[跨实例订阅](../../backend-rs/src/api/workflows/background_tasks/shared.rs) | 分别验证本地损坏恢复、共享领取、取消、旧执行者拒写和重订阅 |
-| 批量章节生成 | [任务表](../../backend-rs/src/models/batch_generation_task.rs)、[快照表](../../backend-rs/src/models/batch_generation_snapshot.rs)、[读取与恢复](../../backend-rs/src/services/chapters/batch_generation/read_context.rs) | 任务归属、取消与完成竞争、历史字段缺失、恢复后避免重复写章 |
+| 单章后台与批量章节生成 | [任务表](../../backend-rs/src/models/batch_generation_task.rs)、[快照表](../../backend-rs/src/models/batch_generation_snapshot.rs)、[读取与恢复](../../backend-rs/src/services/chapters/batch_generation/read_context.rs) | 任务归属、取消与完成竞争、历史字段缺失、恢复后避免重复写章 |
 | 全书自动创作 | [运行表](../../backend-rs/src/models/novel_autopilot_run.rs)、[步骤表](../../backend-rs/src/models/novel_autopilot_step_run.rs)、[持久化](../../backend-rs/src/services/novel_autopilot/repository.rs) | 运行版本、步骤领取、用户决策、旧执行者提交、启动时对账 |
 
 ### 任务边界与验证范围
@@ -51,16 +74,20 @@ React 浏览器端
 
 - 同用户、项目、类型和非空请求指纹的活动记录共享一项任务。数据库时间控制 30 秒租约，执行者每 2 秒续租。接管使用行锁和新令牌，过期执行者不能提交进度、结果或分片。远程取消的协作信号由续租检测，已完成的外部调用无法撤销。
 - 仅单段润色和三个灵感生成入口允许自动重跑。带可识别凭据字段的请求不保存重放参数。其他任务按恢复策略标记中断，整书任务通过 Run 的版本和 epoch 对账。过期任务记录无法解析时，用独立列重建失败提示并要求人工检查，后续任务可继续领取。模型调用可能重复计费。任务结果、检查点和可重放输入按敏感业务数据保护，终态清空重放输入。
-- 共享 SSE 连接先返回当前快照，活动订阅每 350 毫秒检查版本。短期分片保存在 PostgreSQL UNLOGGED 表，每项最多 200 条，仅读取最近 60 秒，定期清理。分片可能因断流、接管或数据库重启丢失。重连重读当前状态，不能依赖完整分片回放。已结束的任务收到迟到的进度更新时，向所属用户返回当前状态并保留终态。终态任务按两小时及总量 2,000 条清理，保留活动任务。
+- 共享 SSE 先订阅 PostgreSQL 通知再读快照，任务变化后按用户和游标重读，350 毫秒轮询兜底。短期分片保存在 PostgreSQL UNLOGGED 表，每项最多 200 条，仅读取最近 60 秒，定期清理。分片可能因断流、接管或数据库重启丢失。重连重读当前状态，不能依赖完整分片回放。已结束的任务收到迟到的进度更新时，向所属用户返回当前状态并保留终态。清理器每 30 秒按两小时及总量 2,000 条清理终态任务，保留活动任务。两次清理间总量可暂时高于 2,000 条。
 - 批量章节使用[正文提交凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。正文、历史、字数与凭据一起提交，分析完成后更新检查点。中断后从已保存章节继续分析，用户修改正文时阻止自动覆盖。历史快照沿用原有兼容路径。运行中断仍需通过业务入口恢复，通用租约不接管独立批次。
 
 ### 正文安全与运行保护
 
-[章节冲突、通用任务容量和运行指标](safety-capacity-monitoring.zh-CN.md)已接入新版编辑器、两种任务存储和管理员界面。旧客户端可继续无版本写入。通用任务上限在共享模式跨实例生效，模型名额按进程分配。
+[章节冲突、通用任务容量和运行指标](safety-capacity-monitoring.zh-CN.md)已接入新版编辑器、两种任务存储和管理员界面。旧客户端默认可继续无版本写入并收到升级提示。章节生成的创建和恢复共用独立数据库限额。共享模式下通用任务与模型并发配额跨实例生效。管理员可查看每实例的采样历史和最近告警。
+
+### Rust 任务生命周期与数据库优化
+
+[2026-12-22 P2 实施与对照](rust-database-optimization.zh-CN.md)记录通用任务状态写入、四类向导共用执行入口和单章、批量、恢复共用排队事务。当前迁移头为 `20261222_runtime_indexes`。管理员可核对实例连接预算、数据库等待和两类准入锁耗时。后续应优先复测高并发下的准入锁与真实数据分布，保留章节快照和全书运行各自的恢复契约。
 
 ### 业务负载与发布验收
 
-[2026-12-22 本机候选基线](release-workload.zh-CN.md)记录并发编辑、润色、跨实例接管、默认单实例重启和备份还原。后续先复测共享任务从完成到 SSE 可见的延迟，同时观察数据库压力。项目还没有统一的性能放行阈值。
+[2026-12-22 本机候选基线](release-workload.zh-CN.md)记录并发编辑、润色、跨实例接管、默认单实例重启和备份还原。[运行风险复测](runtime-risks.zh-CN.md)单独记录跨实例通知与持续负载。项目还没有统一的性能放行阈值。
 
 ### 边界优化验收记录
 

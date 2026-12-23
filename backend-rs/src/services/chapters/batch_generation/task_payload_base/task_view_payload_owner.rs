@@ -369,12 +369,7 @@ pub(crate) fn build_batch_generation_task_view_payload_with_quality_context(
             );
             payload.insert("max_retries".to_string(), json!(task.max_retries));
             payload.insert("failed_chapters".to_string(), task.failed_chapters.clone());
-            insert_batch_generation_terminal_status_payload(
-                &mut payload,
-                task,
-                Some(&task.failed_chapters),
-                quality_status_context,
-            );
+            insert_batch_generation_terminal_status_payload(&mut payload, task);
         }
     }
 

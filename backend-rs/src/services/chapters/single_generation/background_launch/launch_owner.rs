@@ -1,4 +1,6 @@
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+pub(crate) use crate::services::chapters::batch_generation::runtime_state::BatchGenerationTaskPersistenceSeed as SingleGenerationTaskPersistenceSeed;
+use crate::services::chapters::batch_generation::runtime_state::GenerationTaskWrite;
+use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 
 use crate::models::batch_generation_task;
@@ -10,7 +12,7 @@ use crate::services::chapters::generation::runtime::quality_runtime_context_owne
     GenerationQualityRuntimeContext,
 };
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
-    build_chapter_generation_snapshot_owner_contract, upsert_chapter_generation_runtime_snapshot,
+    build_chapter_generation_snapshot_owner_contract, merge_chapter_generation_runtime_state,
 };
 use crate::services::chapters::single_generation::prepare::{
     build_single_generation_runtime_payload_base, estimated_single_generation_task_minutes,
@@ -124,54 +126,6 @@ pub(crate) fn build_single_generation_background_launch_owner_contract() -> Valu
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SingleGenerationTaskPersistenceSeed {
-    pub(crate) id: String,
-    pub(crate) project_id: String,
-    pub(crate) user_id: String,
-    pub(crate) start_chapter_number: i32,
-    pub(crate) chapter_count: i32,
-    pub(crate) chapter_ids: Value,
-    pub(crate) style_id: Option<i32>,
-    pub(crate) target_word_count: i32,
-    pub(crate) enable_analysis: bool,
-    pub(crate) total_chapters: i32,
-    pub(crate) current_chapter_id: Option<String>,
-    pub(crate) current_chapter_number: Option<i32>,
-    pub(crate) max_retries: i32,
-}
-
-impl SingleGenerationTaskPersistenceSeed {
-    pub(crate) fn into_active_model(
-        self,
-        now: chrono::NaiveDateTime,
-    ) -> batch_generation_task::ActiveModel {
-        batch_generation_task::ActiveModel {
-            id: Set(self.id),
-            project_id: Set(self.project_id),
-            user_id: Set(self.user_id),
-            start_chapter_number: Set(self.start_chapter_number),
-            chapter_count: Set(self.chapter_count),
-            chapter_ids: Set(self.chapter_ids),
-            style_id: Set(self.style_id),
-            target_word_count: Set(self.target_word_count),
-            enable_analysis: Set(self.enable_analysis),
-            status: Set("pending".to_string()),
-            total_chapters: Set(self.total_chapters),
-            completed_chapters: Set(0),
-            failed_chapters: Set(json!([])),
-            current_chapter_id: Set(self.current_chapter_id),
-            current_chapter_number: Set(self.current_chapter_number),
-            current_retry_count: Set(0),
-            max_retries: Set(self.max_retries),
-            created_at: Set(Some(now)),
-            started_at: Set(None),
-            completed_at: Set(None),
-            error_message: Set(None),
-        }
-    }
-}
-
 pub(crate) fn build_single_generation_pending_checkpoint(
     chapter_target: &SingleChapterGenerationTarget,
 ) -> Value {
@@ -244,7 +198,7 @@ impl SingleGenerationStartupSnapshotPlan {
         runtime_state_seed: Value,
     ) -> Self {
         let runtime_state =
-            merge_single_generation_runtime_state(Some(&pending_checkpoint), &runtime_state_seed);
+            merge_chapter_generation_runtime_state(Some(pending_checkpoint), runtime_state_seed);
         let quality_runtime_context =
             resolve_generation_quality_runtime_context_from_persisted_sources(
                 "chapter",
@@ -304,14 +258,11 @@ impl SingleGenerationStartupSnapshotPlan {
         self,
         db: &DatabaseConnection,
         task_id: &str,
-    ) -> Result<(), String> {
-        upsert_chapter_generation_runtime_snapshot(
-            db,
-            task_id,
-            self.runtime_state,
-            chrono::Utc::now().naive_utc(),
-        )
-        .await
+        task: batch_generation_task::ActiveModel,
+    ) -> Result<(), crate::tasks::batch_capacity::AdmissionError> {
+        GenerationTaskWrite::Create
+            .persist(db, task_id, task, self.runtime_state)
+            .await
     }
 }
 
@@ -360,6 +311,19 @@ impl SingleGenerationBackgroundLaunchPersistenceDispatchPlan {
         db: &DatabaseConnection,
         candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) -> Result<Value, PrepareSingleChapterGenerationRequestError> {
+        let (response, launch) = self.persist(db, candidate_gateway_config).await?;
+        launch.spawn(db.clone());
+        Ok(response)
+    }
+
+    pub(crate) async fn persist(
+        self,
+        db: &DatabaseConnection,
+        candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+    ) -> Result<
+        (Value, SingleGenerationRuntimeLifecyclePlan),
+        PrepareSingleChapterGenerationRequestError,
+    > {
         let Self {
             task_id,
             task,
@@ -368,21 +332,21 @@ impl SingleGenerationBackgroundLaunchPersistenceDispatchPlan {
             runtime_input,
         } = self;
 
-        task.insert(db).await.map_err(|error| {
-            PrepareSingleChapterGenerationRequestError::Internal(error.to_string())
-        })?;
         startup_snapshot_plan
-            .persist(db, &task_id)
+            .persist(db, &task_id, task)
             .await
-            .map_err(PrepareSingleChapterGenerationRequestError::Internal)?;
-        SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config(
+            .map_err(|err| {
+                err.map(
+                    PrepareSingleChapterGenerationRequestError::Capacity,
+                    PrepareSingleChapterGenerationRequestError::Internal,
+                )
+            })?;
+        let launch = SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config(
             task_id,
             runtime_input,
             candidate_gateway_config,
-        )
-        .spawn(db.clone());
-
-        Ok(response_payload)
+        );
+        Ok((response_payload, launch))
     }
 }
 
@@ -545,22 +509,4 @@ pub(crate) fn build_background_launch_parts_from_prepared_request(
         startup_snapshot_plan,
         runtime_input,
     )
-}
-
-fn merge_single_generation_runtime_state(
-    current_workflow_runtime_state: Option<&Value>,
-    incoming_workflow_runtime_state: &Value,
-) -> Value {
-    match (
-        current_workflow_runtime_state.cloned(),
-        incoming_workflow_runtime_state.clone(),
-    ) {
-        (Some(Value::Object(mut current)), Value::Object(incoming)) => {
-            for (key, value) in incoming {
-                current.insert(key, value);
-            }
-            Value::Object(current)
-        }
-        (_, incoming) => incoming,
-    }
 }

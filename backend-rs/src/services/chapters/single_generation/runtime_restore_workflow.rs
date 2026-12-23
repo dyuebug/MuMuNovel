@@ -937,10 +937,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn should_persist_db_backed_single_generation_background_task_and_snapshot_from_rust_owner(
-    ) {
-        let db = fixtures::task_db().await;
+    async fn persist_single_launch(
+        db: &sea_orm::DatabaseConnection,
+    ) -> Result<(serde_json::Value, crate::services::chapters::single_generation::runtime_state::SingleGenerationRuntimeLifecyclePlan), PrepareSingleChapterGenerationRequestError>{
         let chapter_target = SingleChapterGenerationTarget {
             project_id: "project-single-db-smoke".to_string(),
             chapter_id: "chapter-single-db-smoke".to_string(),
@@ -976,10 +975,13 @@ mod tests {
             }),
             runtime_input,
         );
-        let response_payload = restored_launch
-            .into_background_launch_parts("single-db-smoke-task".to_string())
-            .persist_and_dispatch(
-                &db,
+        crate::services::chapters::single_generation::background_launch::SingleGenerationBackgroundLaunchPersistenceDispatchPlan::from_launch_parts(
+            restored_launch.into_background_launch_parts("single-db-smoke-task".to_string()),
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 10)
+                .expect("valid smoke date")
+                .and_hms_opt(3, 30, 0)
+                .expect("valid smoke time"),
+        ).persist(db,
                 ChapterCandidateRouteGatewayConfig {
                     rust_executor_enabled: true,
                     fallback_on_rust_error: false,
@@ -988,11 +990,41 @@ mod tests {
                     ),
                     rollback_boundary: "legacy_single_generation_direct_ai".to_string(),
                 },
-                chrono::NaiveDate::from_ymd_opt(2026, 6, 10)
-                    .expect("valid smoke date")
-                    .and_hms_opt(3, 30, 0)
-                    .expect("valid smoke time"),
-            )
+        )
+            .await
+    }
+
+    #[tokio::test]
+    async fn single_launch_rolls_back_task_when_snapshot_fails() {
+        use sea_orm::ConnectionTrait;
+        let db = fixtures::task_db().await;
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_snapshot BEFORE INSERT ON batch_generation_snapshots
+             BEGIN SELECT RAISE(ABORT, 'snapshot rejected'); END",
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(persist_single_launch(&db).await,
+            Err(PrepareSingleChapterGenerationRequestError::Internal(message))
+                if message.contains("snapshot rejected")));
+        assert!(batch_generation_task::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(batch_generation_snapshot::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn should_persist_db_backed_single_generation_background_task_and_snapshot_from_rust_owner(
+    ) {
+        let db = fixtures::task_db().await;
+        let (response_payload, launch) = persist_single_launch(&db)
             .await
             .expect("persist single generation background launch");
 
@@ -1060,6 +1092,24 @@ mod tests {
         );
         assert!(persisted_snapshot.latest_quality_metrics.is_none());
         assert!(persisted_snapshot.quality_metrics_summary.is_none());
+
+        // 提交后再派发，验证执行器成功领取，不和初始快照的读取竞争。
+        launch.spawn(db.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let task = batch_generation_task::Entity::find_by_id("single-db-smoke-task")
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if task.started_at.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runtime claimed the persisted task");
     }
 
     #[test]

@@ -1463,31 +1463,21 @@ mod tests {
         };
 
         let mut completed_payload = serde_json::Map::new();
-        insert_batch_generation_terminal_status_payload(
-            &mut completed_payload,
-            &completed,
-            None,
-            None,
-        );
+        insert_batch_generation_terminal_status_payload(&mut completed_payload, &completed);
         assert_eq!(completed_payload["terminal_reason"], "completed");
         assert_eq!(completed_payload["terminal_label"], "已完成");
         assert_eq!(completed_payload["review_required"], false);
         assert_eq!(completed_payload["can_resume"], false);
 
         let mut cancelled_payload = serde_json::Map::new();
-        insert_batch_generation_terminal_status_payload(
-            &mut cancelled_payload,
-            &cancelled,
-            None,
-            None,
-        );
+        insert_batch_generation_terminal_status_payload(&mut cancelled_payload, &cancelled);
         assert_eq!(cancelled_payload["terminal_reason"], "cancelled");
         assert_eq!(cancelled_payload["terminal_label"], "已取消");
         assert_eq!(cancelled_payload["review_required"], false);
         assert_eq!(cancelled_payload["can_resume"], true);
 
         let mut pending_payload = serde_json::Map::new();
-        insert_batch_generation_terminal_status_payload(&mut pending_payload, &pending, None, None);
+        insert_batch_generation_terminal_status_payload(&mut pending_payload, &pending);
         assert_eq!(pending_payload["terminal_reason"], Value::Null);
         assert_eq!(pending_payload["terminal_label"], Value::Null);
         assert_eq!(pending_payload["review_required"], false);
@@ -1502,12 +1492,7 @@ mod tests {
         for case in cases.as_array().unwrap() {
             completed.failed_chapters = json!([case["failure"]]);
             let mut payload = serde_json::Map::new();
-            insert_batch_generation_terminal_status_payload(
-                &mut payload,
-                &completed,
-                Some(&completed.failed_chapters),
-                None,
-            );
+            insert_batch_generation_terminal_status_payload(&mut payload, &completed);
             assert_eq!(Value::Object(payload), case["expected"]);
         }
     }

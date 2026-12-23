@@ -10,7 +10,7 @@ use crate::services::chapters::single_generation::existing_background_task::load
 use crate::services::chapters::single_generation::prepare::SingleChapterGenerationTarget;
 use crate::services::chapters::single_generation::prepare::{
     load_single_chapter_generation_target, PrepareSingleChapterGenerationRequestError,
-    SingleChapterGenerationRouteRequest,
+    SingleChapterGenerationRequest,
 };
 
 use super::restore_owner::PreparedSingleChapterGenerationRestoredRuntimeLaunch;
@@ -28,11 +28,11 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
         db: &DatabaseConnection,
         chapter_id: &str,
         user_id: &str,
-        route_request: SingleChapterGenerationRouteRequest,
+        request: SingleChapterGenerationRequest,
         candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
         now: chrono::NaiveDateTime,
     ) -> Result<Value, PrepareSingleChapterGenerationRequestError> {
-        Self::prepare(db, chapter_id, user_id, route_request)
+        Self::prepare(db, chapter_id, user_id, request)
             .await?
             .persist_and_dispatch(db, candidate_gateway_config, now)
             .await
@@ -42,7 +42,7 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
         db: &DatabaseConnection,
         chapter_id: &str,
         user_id: &str,
-        route_request: SingleChapterGenerationRouteRequest,
+        request: SingleChapterGenerationRequest,
     ) -> Result<Self, PrepareSingleChapterGenerationRequestError> {
         let chapter_target = load_single_chapter_generation_target(db, chapter_id, user_id).await?;
         if let Some(existing_task_payload) =
@@ -59,10 +59,10 @@ impl SingleGenerationBackgroundWriteWorkflowEntry {
         }
 
         let task_id = Uuid::new_v4().to_string();
-        let launch_parts = PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_background_launch_parts_from_route_target(
+        let launch_parts = PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_background_launch_parts_from_target(
             db,
             user_id,
-            route_request,
+            &request,
             chapter_target,
             task_id,
         )

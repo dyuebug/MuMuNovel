@@ -14,5 +14,6 @@ pub(crate) mod query;
 pub(crate) mod regeneration;
 pub(crate) mod repair_generation;
 pub(crate) mod single_generation;
+pub(crate) mod task_status;
 #[cfg(test)]
 mod test_support;

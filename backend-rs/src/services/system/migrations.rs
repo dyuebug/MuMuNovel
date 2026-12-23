@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
-pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "20261221_shared_tasks";
+pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "20261222_runtime_indexes";
 const MIGRATION_RUNTIME_OWNER: &str = "rust_db_migrator_migration_executor";
 const RUST_METADATA_OWNER: &str = "schema_migration_metadata_service";
 const MIGRATION_LOCK_NAME: &str = "mumuainovel:alembic";
@@ -181,9 +181,14 @@ const POSTGRES_REVISION_CATALOG: &[MigrationRevisionCatalogEntry] = &[
         filename: "20260810_1200_project_current_words_backfill.py",
     },
     MigrationRevisionCatalogEntry {
-        revision: POSTGRES_ALEMBIC_HEAD,
+        revision: "20261221_shared_tasks",
         down_revision: Some("20260810_project_current_words_backfill"),
         filename: "20261221_1200_shared_tasks.py",
+    },
+    MigrationRevisionCatalogEntry {
+        revision: POSTGRES_ALEMBIC_HEAD,
+        down_revision: Some("20261221_shared_tasks"),
+        filename: "20261222_1200_runtime_indexes.py",
     },
 ];
 
@@ -1871,7 +1876,7 @@ const RUST_EXECUTABLE_POSTGRES_REVISIONS: &[RustMigrationExecutableRevision] = &
         downgrade_steps: PROJECT_CURRENT_WORDS_BACKFILL_DOWNGRADE_STEPS,
     },
     RustMigrationExecutableRevision {
-        revision: POSTGRES_ALEMBIC_HEAD,
+        revision: "20261221_shared_tasks",
         filename: "20261221_1200_shared_tasks.py",
         execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
         upgrade_steps: &[RustMigrationSqlStep {
@@ -1881,6 +1886,19 @@ const RUST_EXECUTABLE_POSTGRES_REVISIONS: &[RustMigrationExecutableRevision] = &
         downgrade_steps: &[RustMigrationSqlStep {
             sql: "DROP TABLE background_task_events;\nDROP TABLE background_tasks",
             statement_kind: "drop_table",
+        }],
+    },
+    RustMigrationExecutableRevision {
+        revision: POSTGRES_ALEMBIC_HEAD,
+        filename: "20261222_1200_runtime_indexes.py",
+        execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
+        upgrade_steps: &[RustMigrationSqlStep {
+            sql: include_str!("schema_migration_runtime_indexes.sql"),
+            statement_kind: "create_index",
+        }],
+        downgrade_steps: &[RustMigrationSqlStep {
+            sql: "DROP INDEX ix_batch_generation_active;\nDROP INDEX ix_chapters_project_number",
+            statement_kind: "drop_index",
         }],
     },
 ];
@@ -3698,7 +3716,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.upgrade_steps.len())
                 .sum::<usize>(),
-            137
+            138
         );
         assert!(executable
             .iter()
@@ -3916,8 +3934,24 @@ mod tests {
     }
 
     #[test]
-    fn shared_tasks_migration_splits_upgrade_and_downgrade_in_dependency_order() {
+    fn runtime_indexes_follow_shared_tasks_and_rollback_in_reverse_order() {
         let revision = rust_executable_revision(POSTGRES_ALEMBIC_HEAD).unwrap();
+        let statements = split_sql_script_statements(revision.upgrade_steps[0].sql);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].contains("chapters (project_id, chapter_number)"));
+        assert!(statements[1].contains("WHERE status IN ('pending', 'running')"));
+        assert_eq!(
+            split_sql_script_statements(revision.downgrade_steps[0].sql),
+            [
+                "DROP INDEX ix_batch_generation_active",
+                "DROP INDEX ix_chapters_project_number"
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_tasks_migration_splits_upgrade_and_downgrade_in_dependency_order() {
+        let revision = rust_executable_revision("20261221_shared_tasks").unwrap();
         let upgrade = split_sql_script_statements(revision.upgrade_steps[0].sql);
         assert_eq!(upgrade.len(), 6);
         assert!(upgrade[0].starts_with("CREATE TABLE background_tasks"));
@@ -3936,7 +3970,7 @@ mod tests {
         let revision = rust_executable_revision("20260810_project_current_words_backfill")
             .expect("project current words backfill revision should be executable");
 
-        assert_eq!(POSTGRES_ALEMBIC_HEAD, "20261221_shared_tasks");
+        assert_eq!(POSTGRES_ALEMBIC_HEAD, "20261222_runtime_indexes");
         assert_eq!(
             revision.filename,
             "20260810_1200_project_current_words_backfill.py"
@@ -4261,6 +4295,7 @@ mod tests {
                 "20260807_autopilot_retry_backoff",
                 "20260807_autopilot_human_decisions",
                 "20260810_project_current_words_backfill",
+                "20261221_shared_tasks",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
@@ -4296,11 +4331,12 @@ mod tests {
                 "20260807_autopilot_retry_backoff",
                 "20260807_autopilot_human_decisions",
                 "20260810_project_current_words_backfill",
+                "20261221_shared_tasks",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
         assert!(plan.pending_revisions_all_have_rust_steps);
-        assert_eq!(plan.rust_executable_pending_sql_step_count, 137);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 138);
         assert!(plan.ddl_replay_ready);
         assert!(plan.can_replace_python_migrator);
     }
@@ -4327,6 +4363,7 @@ mod tests {
                 "20260807_autopilot_retry_backoff",
                 "20260807_autopilot_human_decisions",
                 "20260810_project_current_words_backfill",
+                "20261221_shared_tasks",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
@@ -4342,10 +4379,11 @@ mod tests {
                 "20260807_autopilot_retry_backoff",
                 "20260807_autopilot_human_decisions",
                 "20260810_project_current_words_backfill",
+                "20261221_shared_tasks",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
-        assert_eq!(plan.rust_executable_pending_sql_step_count, 19);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 20);
         assert!(plan.pending_revisions_all_have_rust_steps);
         assert!(plan.ddl_replay_ready);
     }

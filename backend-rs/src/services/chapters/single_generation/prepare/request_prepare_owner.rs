@@ -183,6 +183,7 @@ impl SingleChapterGenerationRequest {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PrepareSingleChapterGenerationRequestError {
+    Capacity(&'static str),
     Chapter(LoadAccessibleChapterForGenerationError),
     Config(String),
     PrerequisitesBlocked(String),
@@ -200,6 +201,7 @@ pub(crate) enum PrepareSingleChapterGenerationRequestError {
 impl PrepareSingleChapterGenerationRequestError {
     pub(crate) fn detail_message(&self) -> String {
         match self {
+            Self::Capacity(_) => "Chapter generation capacity exceeded".to_string(),
             Self::Chapter(LoadAccessibleChapterForGenerationError::ChapterNotFound) => {
                 "Chapter not found".to_string()
             }

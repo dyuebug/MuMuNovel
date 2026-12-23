@@ -18,12 +18,13 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
-use crate::ai::service::AIService;
 use crate::models::{character, generation_history, organization, organization_member, project};
 use crate::services::accounts::auth::Claims;
-use crate::services::prompts::prompt_template::PromptTemplateService;
-use crate::services::system::settings::SettingsService;
-use crate::services::wizard::setup::clean_json_response;
+use crate::services::cast::cast_generation::{
+    load_interactive_template, render_prompt, CastContext,
+};
+use crate::services::generation::client::GenerationClient;
+use crate::services::projects::manage::ProjectService;
 
 const ORGANIZATIONS_LIST_CREATE_ROUTE: &str = "/organizations";
 const ORGANIZATIONS_GENERATE_STREAM_ROUTE: &str = "/organizations/generate-stream";
@@ -442,97 +443,6 @@ fn value_text(value: Option<&Value>) -> Option<String> {
     }
 }
 
-async fn load_organization_prompt_template(
-    db: &DatabaseConnection,
-    user_id: &str,
-) -> Result<String, String> {
-    let _ = PromptTemplateService::sync_managed_templates_for_user(db, user_id).await;
-
-    if let Some(template) =
-        PromptTemplateService::find_user_template(db, user_id, "SINGLE_ORGANIZATION_GENERATION")
-            .await?
-    {
-        if template.is_active {
-            let content = template.template_content.trim();
-            if !content.is_empty() {
-                return Ok(content.to_string());
-            }
-        }
-    }
-
-    PromptTemplateService::system_template_info("SINGLE_ORGANIZATION_GENERATION")
-        .map(|template| template.content.clone())
-        .ok_or_else(|| "缺少组织生成提示词模板".to_string())
-}
-
-async fn load_generate_project(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-) -> Result<Option<project::Model>, String> {
-    project::Entity::find()
-        .filter(project::Column::Id.eq(project_id))
-        .filter(project::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn build_organization_generation_context(
-    db: &DatabaseConnection,
-    project_model: &project::Model,
-) -> Result<String, String> {
-    let existing_characters = character::Entity::find()
-        .filter(character::Column::ProjectId.eq(&project_model.id))
-        .order_by_desc(character::Column::CreatedAt)
-        .all(db)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut existing_info = String::new();
-    let mut character_list = Vec::new();
-    let mut organization_list = Vec::new();
-
-    for item in existing_characters.iter().take(10) {
-        if item.is_organization {
-            organization_list.push(format!(
-                "- {} [{}]",
-                item.name,
-                item.organization_type
-                    .clone()
-                    .unwrap_or_else(|| "组织".to_string())
-            ));
-        } else {
-            character_list.push(format!(
-                "- {}（{}）",
-                item.name,
-                item.role_type.clone().unwrap_or_else(|| "未知".to_string())
-            ));
-        }
-    }
-
-    if !character_list.is_empty() {
-        existing_info.push_str("\n已有角色：\n");
-        existing_info.push_str(&character_list.join("\n"));
-    }
-    if !organization_list.is_empty() {
-        existing_info.push_str("\n\n已有组织：\n");
-        existing_info.push_str(&organization_list.join("\n"));
-    }
-
-    Ok(format!(
-        "项目信息：\n- 书名：{}\n- 主题：{}\n- 类型：{}\n- 时间背景：{}\n- 地理位置：{}\n- 氛围基调：{}\n- 世界规则：{}\n{}",
-        project_model.title,
-        project_model.theme.as_deref().unwrap_or("未设定"),
-        project_model.genre.as_deref().unwrap_or("未设定"),
-        project_model.world_time_period.as_deref().unwrap_or("未设定"),
-        project_model.world_location.as_deref().unwrap_or("未设定"),
-        project_model.world_atmosphere.as_deref().unwrap_or("未设定"),
-        project_model.world_rules.as_deref().unwrap_or("未设定"),
-        existing_info
-    ))
-}
-
 fn build_organization_generation_user_input(body: &GenerateOrganizationRequest) -> String {
     format!(
         "用户要求：\n- 组织名称：{}\n- 组织类型：{}\n- 背景设定：{}\n- 其他要求：{}",
@@ -573,26 +483,29 @@ pub(crate) async fn generate_organization_task(
     user_id: &str,
     body: GenerateOrganizationRequest,
 ) -> Result<Value, GenerateOrganizationTaskError> {
-    let project_model = load_generate_project(db, &body.project_id, user_id)
+    let project_model = ProjectService::get(db, &body.project_id, user_id)
         .await
         .map_err(GenerateOrganizationTaskError::Internal)?
         .ok_or(GenerateOrganizationTaskError::ProjectNotFoundOrAccessDenied)?;
 
-    let prompt_template = load_organization_prompt_template(db, user_id)
+    let prompt_template = load_interactive_template(
+        db,
+        user_id,
+        "SINGLE_ORGANIZATION_GENERATION",
+        "缺少组织生成提示词模板",
+    )
+    .await
+    .map_err(GenerateOrganizationTaskError::Internal)?;
+    let project_context = CastContext::load(db, &project_model)
         .await
-        .map_err(GenerateOrganizationTaskError::Internal)?;
-    let project_context = build_organization_generation_context(db, &project_model)
-        .await
+        .map(CastContext::organization)
         .map_err(GenerateOrganizationTaskError::Internal)?;
     let user_input = build_organization_generation_user_input(&body);
 
-    let mut params = HashMap::new();
-    params.insert("project_context".to_string(), project_context);
-    params.insert("user_input".to_string(), user_input);
-    let prompt = PromptTemplateService::format_prompt(&prompt_template, &params)
+    let prompt = render_prompt(&prompt_template, project_context, user_input)
         .map_err(GenerateOrganizationTaskError::Internal)?;
 
-    let ai_config = SettingsService::build_ai_config(
+    let client = GenerationClient::load(
         db,
         user_id,
         body.provider.as_deref(),
@@ -601,17 +514,10 @@ pub(crate) async fn generate_organization_task(
     )
     .await
     .map_err(GenerateOrganizationTaskError::BadRequest)?;
-    let used_model = ai_config.model.clone();
-    let ai_service = AIService::new(ai_config);
-    let response = ai_service
-        .generate_text(&prompt, None, None)
+    let (ai_payload, raw) = client
+        .generate_json(&prompt, "组织生成结果不是有效 JSON")
         .await
         .map_err(GenerateOrganizationTaskError::BadGateway)?;
-
-    let cleaned = clean_json_response(&response.content);
-    let ai_payload = serde_json::from_str::<Value>(&cleaned).map_err(|error| {
-        GenerateOrganizationTaskError::BadGateway(format!("组织生成结果不是有效 JSON: {}", error))
-    })?;
 
     let name = value_text(ai_payload.get("name"))
         .or_else(|| normalized_string(body.name.as_deref()))
@@ -695,8 +601,8 @@ pub(crate) async fn generate_organization_task(
         project_id: Set(project_model.id),
         chapter_id: Set(None),
         prompt: Set(Some(prompt)),
-        generated_content: Set(Some(response.content)),
-        model: Set(Some(used_model)),
+        generated_content: Set(Some(raw)),
+        model: Set(Some(client.model)),
         tokens_used: Set(None),
         generation_time: Set(None),
         created_at: Set(Some(now)),

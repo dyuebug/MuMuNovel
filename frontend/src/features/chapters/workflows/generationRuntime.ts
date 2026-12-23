@@ -4,6 +4,7 @@ import type {
   ChapterSingleGenerateResponse,
 } from '../../../services/modules/chapterTaskTypes';
 import type {
+  Chapter,
   ChapterCandidateDraft,
   CreativeMode,
   PlotStage,
@@ -39,7 +40,10 @@ export interface GenerateChapterContentStreamOptions {
   storyPreserveStrengths?: string[];
 }
 
+export type GeneratedChapterSnapshot = Pick<Chapter, 'id' | 'project_id' | 'title' | 'revision' | 'content'>;
+
 export interface GenerateChapterContentCompletionResult {
+  savedChapter?: GeneratedChapterSnapshot;
   content: string;
   content_source: 'chapter' | 'candidate_draft';
   analysis_task_id?: string;
@@ -63,7 +67,7 @@ export interface ChapterGenerationRuntimePort {
     projectId?: string,
     guard?: () => boolean,
   ) => Promise<ChapterBatchGenerateStatusResponse>;
-  getChapterContent: (chapterId: string) => Promise<string>;
+  getChapter: (chapterId: string) => Promise<GeneratedChapterSnapshot>;
   getCandidateDraftContent: (
     chapterId: string,
   ) => Promise<Pick<ChapterCandidateDraft, 'content' | 'content_preview'> | null>;
@@ -89,13 +93,15 @@ const resolveCandidateDraftContent = async (
   chapterId: string,
   latestCandidateDraftSummary: Record<string, unknown> | null,
   port: ChapterGenerationRuntimePort,
-): Promise<{ content: string; source: 'chapter' | 'candidate_draft' }> => {
-  const latestContent = await port.getChapterContent(chapterId);
+): Promise<Pick<GenerateChapterContentCompletionResult, 'content' | 'content_source' | 'savedChapter'>> => {
+  const savedChapter = await port.getChapter(chapterId);
+  if (savedChapter.id !== chapterId) throw new Error('Unexpected chapter in generation result');
+  const latestContent = savedChapter.content ?? '';
 
   if (latestContent.trim()) {
     return {
       content: latestContent,
-      source: 'chapter',
+      content_source: 'chapter', savedChapter,
     };
   }
 
@@ -112,7 +118,7 @@ const resolveCandidateDraftContent = async (
   if (sseFallbackContent) {
     return {
       content: sseFallbackContent,
-      source: 'candidate_draft',
+      content_source: 'candidate_draft',
     };
   }
 
@@ -129,7 +135,7 @@ const resolveCandidateDraftContent = async (
     if (fallbackContent) {
       return {
         content: fallbackContent,
-        source: 'candidate_draft',
+        content_source: 'candidate_draft',
       };
     }
   } catch (candidateDraftError) {
@@ -138,7 +144,7 @@ const resolveCandidateDraftContent = async (
 
   return {
     content: latestContent,
-    source: 'chapter',
+    content_source: 'chapter', savedChapter,
   };
 };
 
@@ -393,13 +399,14 @@ port: ChapterGenerationRuntimePort,
               console.error('Failed to refresh project data after single chapter generation.', refreshError);
             });
           });
-          const { content: finalContent, source: contentSource } = await resolveCandidateDraftContent(
+          const result = await resolveCandidateDraftContent(
             chapterId,
             latestCandidateDraftSummary,
             port,
           );
 
           await assertTaskActive();
+          const { content: finalContent, content_source: contentSource } = result;
           if (onProgress && finalContent !== fullContent) {
             onProgress(finalContent);
           }
@@ -412,8 +419,7 @@ port: ChapterGenerationRuntimePort,
           );
 
           return {
-            content: finalContent,
-            content_source: contentSource,
+            ...result,
             analysis_task_id: latestAnalysisTaskId,
             generation_task_id: taskId,
           };

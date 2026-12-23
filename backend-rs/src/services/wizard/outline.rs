@@ -5,10 +5,10 @@ use std::{
     future::Future,
 };
 
+use crate::services::generation::stream::{collect_text, CollectedText, StreamError};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::Serialize;
 use serde_json::Value;
-use tokio_stream::StreamExt;
 use tracing::warn;
 
 use crate::{
@@ -80,12 +80,7 @@ pub(crate) struct GeneratedPendingChapter {
     pub outline_index: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OutlineGenerationProgress {
-    pub message: String,
-    pub progress: u32,
-    pub status: &'static str,
-}
+pub(crate) use crate::services::generation::stream::ProgressUpdate as OutlineGenerationProgress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WizardOutlineGenerationError {
@@ -245,65 +240,30 @@ where
             None,
             allow_model_fallback,
         );
-        let mut stream = tracked_stream.stream;
         let completion = tracked_stream.completion;
-        let mut accumulated = String::new();
-        let mut chunk_count = 0u64;
-        let mut provider_failed = false;
-
-        loop {
-            let next_chunk = if let Some(token) = cancellation_token {
-                tokio::select! {
-                    _ = token.cancelled() => return Err(WizardOutlineGenerationError::Cancelled),
-                    chunk = stream.next() => chunk,
-                }
-            } else {
-                stream.next().await
-            };
-            let Some(chunk_result) = next_chunk else {
-                break;
-            };
-            ensure_not_cancelled(cancellation_token)?;
-
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Some(reasoning) =
-                        chunk.reasoning_content.filter(|value| !value.is_empty())
-                    {
-                        on_reasoning(reasoning)
-                            .await
-                            .map_err(|_| WizardOutlineGenerationError::Observer)?;
-                    }
-                    if let Some(content) = chunk.content.filter(|value| !value.is_empty()) {
-                        accumulated.push_str(&content);
-                        on_content(content)
-                            .await
-                            .map_err(|_| WizardOutlineGenerationError::Observer)?;
-                        chunk_count += 1;
-                        if chunk_count.is_multiple_of(10) {
-                            let estimated_total = chapter_count
-                                .saturating_mul(ESTIMATED_OUTLINE_OUTPUT_CHARS_PER_CHAPTER)
-                                .max(1);
-                            let char_bonus = (accumulated.chars().count() as f64
-                                / estimated_total as f64
-                                * 55.0) as u32;
-                            emit_progress(
-                                &mut on_progress,
-                                &format!("生成大纲中... ({}字符)", accumulated.chars().count()),
-                                (15 + char_bonus).clamp(15, 70),
-                                "processing",
-                            )
-                            .await?;
-                        }
-                    }
-                    if chunk.done {
-                        break;
-                    }
-                }
-                Err(_) => provider_failed = true,
-            }
-        }
-
+        let CollectedText {
+            text: accumulated,
+            provider_failed,
+        } = collect_text(
+            tracked_stream.stream,
+            cancellation_token,
+            &mut on_content,
+            &mut on_reasoning,
+            |chars| {
+                on_progress(OutlineGenerationProgress::writing(
+                    "生成大纲中...",
+                    chars,
+                    chapter_count.saturating_mul(ESTIMATED_OUTLINE_OUTPUT_CHARS_PER_CHAPTER),
+                    15,
+                    55,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            StreamError::Cancelled => WizardOutlineGenerationError::Cancelled,
+            StreamError::Observer => WizardOutlineGenerationError::Observer,
+        })?;
         ensure_not_cancelled(cancellation_token)?;
         let execution = if let Some(token) = cancellation_token {
             tokio::select! {

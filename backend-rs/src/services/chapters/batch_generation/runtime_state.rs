@@ -101,8 +101,9 @@ pub(crate) use self::runtime_persistence_owner::{
 };
 pub(crate) use self::runtime_snapshot_owner::{
     build_batch_generation_runtime_snapshot_owner_contract, merge_batch_generation_runtime_state,
-    persist_batch_generation_runtime_plan, persist_batch_generation_runtime_snapshot_replace,
-    project_merged_batch_generation_runtime_state, upsert_batch_generation_runtime_snapshot,
+    persist_batch_generation_runtime_plan, project_merged_batch_generation_runtime_state,
+    upsert_batch_generation_runtime_snapshot, BatchGenerationTaskPersistenceSeed,
+    GenerationTaskWrite,
 };
 pub(crate) use self::selected_candidate_event_owner::{
     build_batch_generation_selected_candidate_event_owner_contract,
@@ -113,9 +114,9 @@ pub(crate) use self::startup_and_command_projection_owner::PrepareBatchGeneratio
 pub(crate) use self::startup_and_command_projection_owner::{
     build_batch_generation_startup_and_command_projection_owner_contract,
     build_batch_generation_startup_snapshot_and_runtime_launch_input_from_runtime_state_seed,
-    cancel_owned_batch_generation_runtime_command, reset_batch_generation_task_for_resume,
-    BatchGenerationQueuedCreateResponseChapter, BatchGenerationQueuedSnapshotPlan,
-    BatchGenerationResumeResetPersistencePlan, CancelBatchGenerationTaskCommandError,
+    cancel_owned_batch_generation_runtime_command, BatchGenerationQueuedCreateResponseChapter,
+    BatchGenerationQueuedSnapshotPlan, BatchGenerationResumeResetPersistencePlan,
+    CancelBatchGenerationTaskCommandError,
 };
 #[cfg(test)]
 pub(crate) use self::startup_and_command_projection_owner::{

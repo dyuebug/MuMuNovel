@@ -23,6 +23,9 @@ type CapturedRequests = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
 enum FixtureMode {
     Json,
     FragmentedSse,
+    Anthropic,
+    Gemini,
+    LateError,
     RateLimit,
 }
 
@@ -78,8 +81,19 @@ async fn fixture(mode: FixtureMode) -> Fixture {
                 Json(json!({"error": {"message": "local rate limit"}})),
             )
                 .into_response(),
-            FixtureMode::FragmentedSse => {
-                let payload = sse_payload().into_bytes();
+            FixtureMode::LateError => (
+                [("content-type","text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"部分正文\"}}]}\n\ndata: {\"error\":{\"message\":\"quota exhausted\"}}\n\ndata: [DONE]\n\n"
+            ).into_response(),
+            FixtureMode::FragmentedSse | FixtureMode::Anthropic | FixtureMode::Gemini => {
+                let payload = match mode {
+                    FixtureMode::Anthropic => format!("data: {}\n\ndata: {}\n\n",
+                        json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"中文🌊"}}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}})),
+                    FixtureMode::Gemini => format!("data: {}\n\n",
+                        json!({"candidates":[{"content":{"parts":[{"text":"中文🌊"}]}}]})),
+                    _ => sse_payload(),
+                }.into_bytes();
                 // 在一个中文字的第一个、第二个字节处断开，同时切开 data 前缀和结束行。
                 let split = payload
                     .windows("中".len())
@@ -105,8 +119,13 @@ async fn fixture(mode: FixtureMode) -> Fixture {
     }
 
     let requests: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = match mode {
+        FixtureMode::Anthropic => "/v1/messages",
+        FixtureMode::Gemini => "/v1/models/fixture-model:streamGenerateContent",
+        _ => "/v1/chat/completions",
+    };
     let app = Router::new()
-        .route("/v1/chat/completions", post(handle))
+        .route(endpoint, post(handle))
         .with_state((mode, requests.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -196,6 +215,12 @@ async fn provider_transport_sse_preserves_split_utf8_tool_fragments_and_done() {
     assert_eq!(done.finish_reason.as_deref(), Some("stop"));
     let calls = done.tool_calls.as_ref().expect("assembled tools");
     assert_eq!(calls.len(), 1);
+    let buffered = OpenAIClient::parse_stream_text(&sse_payload()).unwrap();
+    assert_eq!(
+        serde_json::to_value(buffered.tool_calls.unwrap()).unwrap(),
+        json!(calls)
+    );
+    assert_eq!(buffered.content, "中文正文");
     assert_eq!(calls[0].id, "call-fixture");
     assert_eq!(calls[0].function.name, "lookup");
     assert_eq!(
@@ -357,4 +382,59 @@ async fn reqwest_transport_custom_ca_trusts_only_explicit_fixture_root() {
         .await
         .expect("TLS payload");
     assert_eq!(response, json!({"tls": true}));
+}
+
+#[tokio::test]
+async fn provider_transport_unicode_survives_other_provider_boundaries() {
+    use crate::ai::clients::{anthropic::AnthropicClient, gemini::GeminiClient};
+    for mode in [FixtureMode::Anthropic, FixtureMode::Gemini] {
+        let fixture = fixture(mode).await;
+        let mut stream = match mode {
+            FixtureMode::Anthropic => AnthropicClient::new("fixture", &fixture.base_url)
+                .chat_completion_stream_request(request()),
+            _ => GeminiClient::new("fixture", &fixture.base_url)
+                .chat_completion_stream_request(request()),
+        };
+        let text = stream.next().await.unwrap().unwrap();
+        assert_eq!(text.content.as_deref(), Some("中文🌊"));
+        assert!(stream.next().await.unwrap().unwrap().done);
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn provider_transport_late_error_fails_stream_and_audit() {
+    use crate::ai::{config::AIConfig, execution_trace::AIExecutionOutcome, service::AIService};
+    let fixture = fixture(FixtureMode::LateError).await;
+    let service = AIService::new(AIConfig {
+        provider: "openai".into(),
+        api_key: "fixture".into(),
+        base_url: fixture.base_url.clone(),
+        model: "fixture-model".into(),
+        ..Default::default()
+    });
+    let mut tracked = service.generate_text_stream_tracked("test".into(), None, None, true);
+    assert_eq!(
+        tracked
+            .stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("部分正文")
+    );
+    assert_eq!(
+        tracked.stream.next().await.unwrap().unwrap_err().message,
+        "quota exhausted"
+    );
+    assert!(tracked.stream.next().await.is_none());
+    assert_eq!(
+        tracked.completion.await.unwrap().outcome,
+        AIExecutionOutcome::Failed
+    );
+    assert_eq!(fixture.requests.lock().await.len(), 1);
+    let text = "data: {\"choices\":[{\"delta\":{\"content\":\"片段\"}}]}\ndata:{\"error\":\"late\"}\ndata: [DONE]\n";
+    assert_eq!(OpenAIClient::parse_stream_text(text).unwrap_err(), "late");
 }

@@ -1,18 +1,15 @@
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{
-    ai::service::AIService,
-    models::character,
-    services::{
-        generation::controlled_generation_guidance::append_controlled_generation_guidance,
-        projects::manage::ProjectService, prompts::prompt_template::PromptTemplateService,
-        system::settings::SettingsService, wizard::setup::clean_json_response,
-        workflows::cooperative_cancellation::CooperativeCancellationToken,
-    },
+use crate::services::{
+    generation::client::GenerationClient,
+    generation::controlled_generation_guidance::append_controlled_generation_guidance,
+    projects::manage::ProjectService, prompts::prompt_template::PromptTemplateService,
+    wizard::setup::clean_json_response,
+    workflows::cooperative_cancellation::CooperativeCancellationToken,
 };
 
 const ORGANIZATION_TEMPLATE_KEY: &str = "SINGLE_ORGANIZATION_GENERATION";
@@ -126,17 +123,21 @@ pub(crate) async fn generate_organization_plan_for_project_with_guidance(
 
     ensure_not_cancelled(cancellation_token)?;
     let prompt_template = load_organization_prompt_template(db, request.user_id).await?;
-    let project_context = build_organization_generation_context(db, &project).await?;
+    let project_context = crate::services::cast::cast_generation::CastContext::load(db, &project)
+        .await
+        .map_err(|_| OrganizationGenerationError::ContextRead)?
+        .organization();
     let user_input = build_organization_generation_user_input(&request);
-    let mut parameters = HashMap::new();
-    parameters.insert("project_context".to_string(), project_context);
-    parameters.insert("user_input".to_string(), user_input);
-    let prompt = PromptTemplateService::format_prompt(&prompt_template, &parameters)
-        .map_err(|_| OrganizationGenerationError::PromptFormat)?;
+    let prompt = crate::services::cast::cast_generation::render_prompt(
+        &prompt_template,
+        project_context,
+        user_input,
+    )
+    .map_err(|_| OrganizationGenerationError::PromptFormat)?;
     let prompt = append_controlled_generation_guidance(prompt, additional_guidance);
 
     ensure_not_cancelled(cancellation_token)?;
-    let ai_config = SettingsService::build_ai_config(
+    let client = GenerationClient::load(
         db,
         request.user_id,
         request.provider_override,
@@ -145,19 +146,16 @@ pub(crate) async fn generate_organization_plan_for_project_with_guidance(
     )
     .await
     .map_err(|_| OrganizationGenerationError::AiConfig)?;
-    let provider = ai_config.provider.clone();
-    let model = ai_config.model.clone();
-    let ai_service = AIService::new(ai_config);
-    let response = ai_service
-        .generate_text(&prompt, None, None)
+    let content = client
+        .generate(&prompt)
         .await
         .map_err(|_| OrganizationGenerationError::Provider)?;
 
     ensure_not_cancelled(cancellation_token)?;
     parse_generated_organization_plan(
-        &response.content,
-        &provider,
-        &model,
+        &content,
+        &client.provider,
+        &client.model,
         request.name,
         request.organization_type,
         request.background,
@@ -184,58 +182,6 @@ async fn load_organization_prompt_template(
     PromptTemplateService::system_template_info(ORGANIZATION_TEMPLATE_KEY)
         .map(|template| template.content.clone())
         .ok_or(OrganizationGenerationError::TemplateMissing)
-}
-
-async fn build_organization_generation_context(
-    db: &DatabaseConnection,
-    project: &crate::models::project::Model,
-) -> Result<String, OrganizationGenerationError> {
-    let existing_characters = character::Entity::find()
-        .filter(character::Column::ProjectId.eq(&project.id))
-        .order_by_desc(character::Column::CreatedAt)
-        .all(db)
-        .await
-        .map_err(|_| OrganizationGenerationError::ContextRead)?;
-
-    let mut character_list = Vec::new();
-    let mut organization_list = Vec::new();
-    for item in existing_characters.iter().take(10) {
-        if item.is_organization {
-            organization_list.push(format!(
-                "- {} [{}]",
-                item.name,
-                item.organization_type.as_deref().unwrap_or("组织")
-            ));
-        } else {
-            character_list.push(format!(
-                "- {}（{}）",
-                item.name,
-                item.role_type.as_deref().unwrap_or("未知")
-            ));
-        }
-    }
-
-    let mut existing_info = String::new();
-    if !character_list.is_empty() {
-        existing_info.push_str("\n已有角色：\n");
-        existing_info.push_str(&character_list.join("\n"));
-    }
-    if !organization_list.is_empty() {
-        existing_info.push_str("\n\n已有组织：\n");
-        existing_info.push_str(&organization_list.join("\n"));
-    }
-
-    Ok(format!(
-        "项目信息：\n- 书名：{}\n- 主题：{}\n- 类型：{}\n- 时间背景：{}\n- 地理位置：{}\n- 氛围基调：{}\n- 世界规则：{}\n{}",
-        project.title,
-        project.theme.as_deref().unwrap_or("未设定"),
-        project.genre.as_deref().unwrap_or("未设定"),
-        project.world_time_period.as_deref().unwrap_or("未设定"),
-        project.world_location.as_deref().unwrap_or("未设定"),
-        project.world_atmosphere.as_deref().unwrap_or("未设定"),
-        project.world_rules.as_deref().unwrap_or("未设定"),
-        existing_info
-    ))
 }
 
 fn build_organization_generation_user_input(

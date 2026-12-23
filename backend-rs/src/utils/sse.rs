@@ -6,40 +6,64 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// Structured SSE event builder — replicates Python SSEResponse + WizardProgressTracker
-pub struct SseProgress {
-    current_progress: u32,
-    task_name: String,
+use super::generation::GenerationEvent;
+#[cfg(test)]
+use super::generation::GenerationProgress;
+
+pub(crate) const HEARTBEAT_COMMENT: &str = "heartbeat";
+
+pub(crate) fn generation_sse(
+    stream: impl futures::Stream<Item = GenerationEvent>,
+) -> impl futures::Stream<Item = Result<Event, std::convert::Infallible>> {
+    use futures::StreamExt;
+    stream.map(|event| Ok(encode_generation_event(event)))
+}
+
+pub(crate) fn encode_generation_event(event: GenerationEvent) -> Event {
+    match event {
+        GenerationEvent::Progress {
+            message,
+            progress,
+            status,
+        } => sse_progress(&message, progress, &status),
+        GenerationEvent::Content(text) => sse_chunk(&text),
+        GenerationEvent::Reasoning(text) => sse_reasoning_chunk(&text),
+        GenerationEvent::Result(data) => sse_result(&data),
+        GenerationEvent::Payload(data) => sse_json(&data),
+        GenerationEvent::Error { message, code } => sse_error(&message, code),
+        GenerationEvent::Done => sse_done(),
+        GenerationEvent::Heartbeat => Event::default().comment(HEARTBEAT_COMMENT),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ProgressPayload {
+struct ProgressPayload<'a> {
     #[serde(rename = "type")]
     event_type: String,
-    message: String,
+    message: &'a str,
     progress: u32,
-    status: String,
+    status: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ResultPayload {
+struct ResultPayload<'a> {
     #[serde(rename = "type")]
     event_type: String,
-    data: Value,
+    data: &'a Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ChunkPayload {
+struct ChunkPayload<'a> {
     #[serde(rename = "type")]
     event_type: String,
-    content: String,
+    content: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ErrorPayload {
+struct ErrorPayload<'a> {
     #[serde(rename = "type")]
     event_type: String,
-    error: String,
+    error: &'a str,
     code: u16,
 }
 
@@ -53,9 +77,9 @@ struct DonePayload {
 pub fn sse_progress(message: &str, progress: u32, status: &str) -> Event {
     let payload = ProgressPayload {
         event_type: "progress".into(),
-        message: message.to_string(),
+        message,
         progress: progress.clamp(0, 100),
-        status: status.to_string(),
+        status,
     };
     Event::default().data(serde_json::to_string(&payload).unwrap_or_default())
 }
@@ -64,7 +88,7 @@ pub fn sse_progress(message: &str, progress: u32, status: &str) -> Event {
 pub fn sse_chunk(content: &str) -> Event {
     let payload = ChunkPayload {
         event_type: "chunk".into(),
-        content: content.to_string(),
+        content,
     };
     Event::default().data(serde_json::to_string(&payload).unwrap_or_default())
 }
@@ -73,7 +97,7 @@ pub fn sse_chunk(content: &str) -> Event {
 pub fn sse_reasoning_chunk(content: &str) -> Event {
     let payload = ChunkPayload {
         event_type: "reasoning_chunk".into(),
-        content: content.to_string(),
+        content,
     };
     Event::default().data(serde_json::to_string(&payload).unwrap_or_default())
 }
@@ -82,7 +106,7 @@ pub fn sse_reasoning_chunk(content: &str) -> Event {
 pub fn sse_result(data: &Value) -> Event {
     let payload = ResultPayload {
         event_type: "result".into(),
-        data: data.clone(),
+        data,
     };
     Event::default().data(serde_json::to_string(&payload).unwrap_or_default())
 }
@@ -96,7 +120,7 @@ pub fn sse_json(data: &Value) -> Event {
 pub fn sse_error(error: &str, code: u16) -> Event {
     let payload = ErrorPayload {
         event_type: "error".into(),
-        error: error.to_string(),
+        error,
         code,
     };
     Event::default().data(serde_json::to_string(&payload).unwrap_or_default())
@@ -116,67 +140,6 @@ pub fn default_sse_keep_alive() -> KeepAlive {
 
 pub fn named_sse_keep_alive(text: &'static str) -> KeepAlive {
     default_sse_keep_alive().text(text)
-}
-
-impl SseProgress {
-    pub fn new(task_name: &str) -> Self {
-        Self {
-            current_progress: 0,
-            task_name: task_name.to_string(),
-        }
-    }
-
-    pub fn start(&mut self) -> Event {
-        self.current_progress = 0;
-        sse_progress(&format!("开始生成{}...", self.task_name), 0, "processing")
-    }
-
-    pub fn preparing(&mut self, message: Option<&str>) -> Event {
-        let progress = self.current_progress.clamp(15, 20);
-        self.current_progress = progress;
-        let msg = message.unwrap_or("准备中...");
-        sse_progress(msg, progress, "processing")
-    }
-
-    pub fn generating(
-        &mut self,
-        message: Option<&str>,
-        progress_range: (u32, u32),
-        char_count: usize,
-        retry_count: Option<u32>,
-    ) -> Event {
-        let base = progress_range.0;
-        let range = progress_range.1.saturating_sub(base);
-        let char_bonus = (char_count as f64 / 2000.0 * range as f64) as u32;
-        let progress = (base + char_bonus).clamp(base, progress_range.1);
-        self.current_progress = progress;
-
-        let mut msg = message
-            .unwrap_or(&format!("生成{}中...", self.task_name))
-            .to_string();
-        if char_count > 0 {
-            msg = format!("生成{}中... ({}字符)", self.task_name, char_count);
-        }
-        if let Some(n) = retry_count {
-            msg.push_str(&format!(" (重试 {}/{})", n, 3));
-        }
-
-        sse_progress(&msg, progress, "processing")
-    }
-
-    pub fn complete(&mut self, message: Option<&str>) -> Event {
-        self.current_progress = 100;
-        sse_progress(
-            message.unwrap_or(&format!("{}生成完成!", self.task_name)),
-            100,
-            "success",
-        )
-    }
-
-    #[cfg(test)]
-    pub fn current_progress(&self) -> u32 {
-        self.current_progress
-    }
 }
 
 type EventSender = tokio::sync::mpsc::Sender<Result<Event, std::convert::Infallible>>;
@@ -269,7 +232,7 @@ impl SseTaskCapture {
         self.pending_output_bytes = self.pending_output_bytes.saturating_add(content.len());
         self.pending_output_events.push_back(SseTaskOutputEvent {
             kind,
-            content: content.to_string(),
+            content: content.to_owned(),
         });
     }
 
@@ -442,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_progress_tracker_state() {
-        let mut tracker = SseProgress::new("世界观");
+        let mut tracker = GenerationProgress::new("世界观");
         let _start = tracker.start();
         assert_eq!(tracker.current_progress(), 0);
 
@@ -465,5 +428,60 @@ mod tests {
         let _ = sse_result(&serde_json::json!({"key": "value"}));
         let _ = sse_error("error", 500);
         let _ = sse_done();
+    }
+}
+
+#[cfg(test)]
+mod generation_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn generation_events_preserve_wire_payloads_and_comments() {
+        use axum::response::{IntoResponse, Sse};
+        let cases = [
+            (
+                GenerationEvent::progress("生成", 101, "processing"),
+                json!({"type":"progress","message":"生成","progress":100,"status":"processing"}),
+            ),
+            (
+                GenerationEvent::Content("文".into()),
+                json!({"type":"chunk","content":"文"}),
+            ),
+            (
+                GenerationEvent::Reasoning("思".into()),
+                json!({"type":"reasoning_chunk","content":"思"}),
+            ),
+            (
+                GenerationEvent::Result(json!({"id":1})),
+                json!({"type":"result","data":{"id":1}}),
+            ),
+            (
+                GenerationEvent::Payload(json!({"type":"custom"})),
+                json!({"type":"custom"}),
+            ),
+            (
+                GenerationEvent::error("failed", 500),
+                json!({"type":"error","error":"failed","code":500}),
+            ),
+            (GenerationEvent::Done, json!({"type":"done"})),
+        ];
+        for (event, expected) in cases {
+            let response = Sse::new(generation_sse(futures::stream::iter([event]))).into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let wire = std::str::from_utf8(&bytes)
+                .unwrap()
+                .trim()
+                .strip_prefix("data:")
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(wire).unwrap(), expected);
+        }
+        let heartbeat = encode_generation_event(GenerationEvent::Heartbeat);
+        assert_eq!(
+            format!("{heartbeat:?}"),
+            format!("{:?}", Event::default().comment("heartbeat"))
+        );
     }
 }

@@ -1,33 +1,16 @@
-import type {
-  CreativeMode,
-  PlotStage,
-  QualityPreset,
-  StoryFocus,
-} from '../../types';
-import { api, silentRequestConfig, type RequestConfigWithToastControl } from '../core/httpClient';
-import type {
-  ChapterBatchCancelResponse,
-  ChapterBatchGenerateStatusResponse,
-  ChapterBatchResumeResponse,
-  ChapterSingleGenerateResponse,
-} from './chapterTaskTypes';
+import {
+  cancelChapterTask,
+  getChapterTaskStatus,
+  resumeChapterTask,
+  type ChapterGenerationOptions,
+} from './chapterTaskOperations';
+import { api } from '../core/httpClient';
+import type { ChapterSingleGenerateResponse } from './chapterTaskTypes';
 
-export type ChapterSingleGeneratePayload = {
+export type ChapterSingleGeneratePayload = ChapterGenerationOptions & {
   style_id?: number;
   target_word_count?: number;
-  model?: string;
   narrative_perspective?: string;
-  creative_mode?: CreativeMode;
-  story_focus?: StoryFocus;
-  plot_stage?: PlotStage;
-  story_creation_brief?: string;
-  quality_preset?: QualityPreset;
-  quality_notes?: string;
-  enable_web_research?: boolean;
-  web_research_query?: string;
-  story_repair_summary?: string;
-  story_repair_targets?: string[];
-  story_preserve_strengths?: string[];
 };
 
 export const chapterSingleTaskApi = {
@@ -42,25 +25,8 @@ export const chapterSingleTaskApi = {
     return created;
   },
 
-  getSingleGenerateTaskStatus: async (taskId: string) => {
-    const status = await api.get<unknown, ChapterBatchGenerateStatusResponse>(
-      `/chapters/batch-generate/${taskId}/status`,
-      { ...silentRequestConfig(), suppressAuthRedirect: true } as RequestConfigWithToastControl,
-    );
-    return status;
-  },
+  getSingleGenerateTaskStatus: getChapterTaskStatus,
 
-  cancelSingleGenerateTask: async (taskId: string) => {
-    const cancelled = await api.post<unknown, ChapterBatchCancelResponse>(
-      `/chapters/batch-generate/${taskId}/cancel`,
-    );
-    return cancelled;
-  },
-
-  resumeSingleGenerateTask: async (taskId: string) => {
-    const resumed = await api.post<unknown, ChapterBatchResumeResponse>(
-      `/chapters/batch-generate/${taskId}/resume`,
-    );
-    return resumed;
-  },
+  cancelSingleGenerateTask: cancelChapterTask,
+  resumeSingleGenerateTask: resumeChapterTask,
 };

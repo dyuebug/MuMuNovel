@@ -601,6 +601,7 @@ async fn apply_partial_regenerate(
         expected_revision,
     }): Json<crate::api::chapters::crud::Versioned<ApplyPartialRegenerateRouteRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let legacy = crate::api::chapters::crud::legacy_write(true, expected_revision.as_deref())?;
     let request = build_apply_partial_regenerate_request_from_route_payload(body);
     let payload = apply_owned_partial_regenerate_payload(
         &db,
@@ -611,7 +612,7 @@ async fn apply_partial_regenerate(
     )
     .await
     .map_err(map_apply_partial_regenerate_error)?;
-    Ok(Json(payload))
+    Ok(crate::api::chapters::crud::write_response(payload, legacy))
 }
 
 async fn regenerate_chapter_stream(
@@ -629,7 +630,7 @@ async fn regenerate_chapter_stream(
             .await
             .map_err(map_create_chapter_regeneration_stream_workflow_error)?;
 
-    Ok(Sse::new(stream).keep_alive(default_sse_keep_alive()))
+    Ok(Sse::new(crate::utils::sse::generation_sse(stream)).keep_alive(default_sse_keep_alive()))
 }
 
 async fn partial_regenerate_stream(
@@ -647,7 +648,7 @@ async fn partial_regenerate_stream(
             .await
             .map_err(map_create_partial_regeneration_stream_workflow_error)?;
 
-    Ok(Sse::new(stream).keep_alive(default_sse_keep_alive()))
+    Ok(Sse::new(crate::utils::sse::generation_sse(stream)).keep_alive(default_sse_keep_alive()))
 }
 
 async fn get_regeneration_tasks(

@@ -57,7 +57,7 @@ def validate_stage(row, users, steps):
         require(row["latency_ms"][name]["count"] == expected, "journey count mismatch")
 
 
-def stage(lab, writers, steps):
+def stage(lab, writers, steps, step_offset=0):
     metrics = Metrics()
     users = len(writers)
     barrier = threading.Barrier(users + 1, timeout=20)
@@ -67,7 +67,7 @@ def stage(lab, writers, steps):
         barrier.wait()
         for index in range(steps):
             with metrics.measure("edit"):
-                text = writer.edit(metrics, users, index)
+                text = writer.edit(metrics, users, step_offset + index)
             if (index + 1) % 3 == 0:
                 with metrics.measure("polish"):
                     writer.polish(metrics, text)

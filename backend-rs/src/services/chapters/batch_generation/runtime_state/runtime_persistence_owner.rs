@@ -1,3 +1,4 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
@@ -359,17 +360,17 @@ pub(crate) enum BatchGenerationTaskStage {
 impl BatchGenerationTaskStage {
     pub(crate) fn status(self, completed_chapters: i32, total_chapters: i32) -> &'static str {
         match self {
-            Self::ResumeReset => "pending",
-            Self::Preparing | Self::ChapterStarted => "running",
+            Self::ResumeReset => ChapterTaskStatus::PENDING,
+            Self::Preparing | Self::ChapterStarted => ChapterTaskStatus::RUNNING,
             Self::ChapterSucceeded => {
                 if completed_chapters >= total_chapters {
-                    "completed"
+                    ChapterTaskStatus::COMPLETED
                 } else {
-                    "running"
+                    ChapterTaskStatus::RUNNING
                 }
             }
-            Self::Cancelled => "cancelled",
-            Self::Failed => "failed",
+            Self::Cancelled => ChapterTaskStatus::CANCELLED,
+            Self::Failed => ChapterTaskStatus::FAILED,
         }
     }
 
@@ -790,11 +791,7 @@ impl BatchGenerationRuntimePersistencePlan {
         let update_result = batch_generation_task::Entity::update_many()
             .set(active)
             .filter(batch_generation_task::Column::Id.eq(task_id))
-            .filter(batch_generation_task::Column::Status.is_not_in([
-                "completed",
-                "failed",
-                "cancelled",
-            ]))
+            .filter(batch_generation_task::Column::Status.is_in(ChapterTaskStatus::ACTIVE))
             .exec(&transaction)
             .await
             .map_err(|error| error.to_string())?;

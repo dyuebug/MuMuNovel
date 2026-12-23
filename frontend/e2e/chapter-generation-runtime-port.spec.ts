@@ -27,7 +27,7 @@ test.describe('chapter generation runtime port factory', () => {
       },
       getChapter: async (chapterId) => {
         calls.push(`chapter:${chapterId}`);
-        return { content: chapterId === 'chapter-empty' ? null : '正式正文' };
+        return { id: chapterId, project_id: 'project-1', title: '标题', revision: 'v2', content: chapterId === 'chapter-empty' ? null : '正式正文' };
       },
       getCandidateDraft: async (chapterId) => {
         calls.push(`candidate:${chapterId}`);
@@ -42,8 +42,8 @@ test.describe('chapter generation runtime port factory', () => {
     await port.createTask('chapter-1', { target_word_count: 2200 }, 'project-1');
     await port.getTaskStatus('task-1', 'project-1');
 
-    expect(await port.getChapterContent('chapter-1')).toBe('正式正文');
-    expect(await port.getChapterContent('chapter-empty')).toBe('');
+    expect(await port.getChapter('chapter-1')).toMatchObject({ content: '正式正文', revision: 'v2' });
+    expect((await port.getChapter('chapter-empty')).content).toBeNull();
     expect(await port.getCandidateDraftContent('chapter-1')).toBe(candidate);
     expect(await port.getTrackedCancellationMessage('task-1')).toBe('cancel:task-1');
     expect(calls).toEqual([

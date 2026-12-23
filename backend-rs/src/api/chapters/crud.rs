@@ -1241,6 +1241,36 @@ pub(crate) struct Versioned<T> {
     pub body: T,
 }
 
+pub(crate) fn legacy_write(
+    content: bool,
+    expected: Option<&str>,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    if !content || expected.is_some() {
+        return Ok(false);
+    }
+    crate::services::chapters::crud::record_unversioned_attempt();
+    if crate::tasks::capacity::limits().require_revision {
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(serde_json::json!({
+                "success": false, "code": "chapter_revision_required",
+                "message": "请先读取章节版本，保留草稿并核对最新正文后再保存。"
+            })),
+        ));
+    }
+    Ok(true)
+}
+
+pub(crate) fn write_response(mut payload: Value, legacy: bool) -> Json<Value> {
+    if legacy {
+        payload["revision_warning"] = serde_json::json!({
+            "code": "unversioned_chapter_write",
+            "message": "兼容写入未校验版本。请升级客户端，在保存时提交读取到的 expected_revision。"
+        });
+    }
+    Json(payload)
+}
+
 pub(crate) fn conflict() -> (StatusCode, Json<Value>) {
     (
         StatusCode::CONFLICT,
@@ -1259,6 +1289,7 @@ async fn update_chapter(
         expected_revision,
     }): Json<Versioned<UpdateChapterRouteRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let legacy = legacy_write(body.content.is_some(), expected_revision.as_deref())?;
     let request = build_update_chapter_request_from_route_payload(body);
     let payload = update_chapter_payload(
         &db,
@@ -1274,7 +1305,7 @@ async fn update_chapter(
         }
         crud_workflow::UpdateChapterPayloadError::Conflict => conflict(),
     })?;
-    Ok(Json(payload))
+    Ok(write_response(payload, legacy))
 }
 
 async fn delete_chapter(

@@ -7,7 +7,9 @@ use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGa
 use crate::services::chapters::generation::contract_prepare::build_chapter_story_packet_contract;
 use crate::services::chapters::generation::execution_contract::PreparedRoleModelPolicyContext;
 use crate::services::chapters::generation::history_payload::payload_owner::generated_history_runtime_snapshot_from_payload;
-use crate::services::chapters::generation::history_persistence::persist_single_generation_generated_result_with_contract_and_audit;
+use crate::services::chapters::generation::history_persistence::persistence_owner::{
+    persist_generation_attempt, GenerationWrite,
+};
 use crate::services::chapters::generation::prompt::{
     build_previous_chapter_prompt_context, resolve_prompt_preference,
     ChapterGenerationPromptOverrides, PreviousChapterPromptContext, PromptContextProviderPayload,
@@ -26,6 +28,7 @@ use crate::services::chapters::generation::runtime::{
     execute_single_generation_candidate_runtime_with_guidance, ChapterCandidateRuntimeError,
     GeneratedChapterResult, SingleGenerationCandidateRuntimeRequest,
 };
+use crate::services::chapters::single_generation::runtime_state::SingleGenerationRun;
 use crate::services::generation::contract::{
     apply_generation_intent_overrides, build_generation_contract_snapshot, fill_missing_continuity,
     merge_generation_contract_runtime_snapshot, merge_story_packet_layers,
@@ -38,7 +41,6 @@ use crate::services::generation::execution_audit::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
 };
 use crate::services::projects::story_goal::build_project_long_term_goal;
-use chrono::Utc;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -88,25 +90,6 @@ pub(crate) struct ChapterGenerationRuntimeContext {
 }
 
 impl ChapterGenerationRuntimeContext {
-    async fn persist_generated_result(
-        self,
-        db: &DatabaseConnection,
-        prompt: String,
-        result: GeneratedChapterResult,
-        generation_contract_snapshot: Option<&GenerationContractSnapshotV1>,
-        generation_execution_audit: Option<&GenerationExecutionAuditV1>,
-    ) -> Result<GeneratedChapterResult, String> {
-        persist_single_generation_generated_result_with_contract_and_audit(
-            db,
-            &self.chapter_model,
-            prompt,
-            result,
-            generation_contract_snapshot,
-            generation_execution_audit,
-        )
-        .await
-    }
-
     #[cfg(test)]
     pub(crate) fn build_generated_result_from_content(
         &self,
@@ -129,27 +112,21 @@ impl ChapterGenerationRuntimeContext {
     pub(crate) async fn generate_and_persist_single_with_candidate_route_gateway(
         self,
         db: &DatabaseConnection,
-        task_id: Option<&str>,
+        run: Option<&SingleGenerationRun>,
         request: ChapterGenerationRuntimeRequest<'_>,
     ) -> Result<GeneratedChapterResult, String> {
         let snapshot = self.build_single_generation_contract_snapshot(
             request.target_word_count,
             request.overrides,
         )?;
-        if let Some(task_id) = task_id {
+        if let Some(run) = run {
             let mut runtime_state = Value::Null;
             merge_generation_contract_runtime_snapshot(&mut runtime_state, &snapshot)
                 .map_err(|error| error.to_string())?;
-            crate::services::chapters::generation::runtime::snapshot_persistence_owner::upsert_chapter_generation_runtime_snapshot(
-                db,
-                task_id,
-                runtime_state,
-                Utc::now().naive_utc(),
-            )
-            .await?;
+            run.save_contract(db, runtime_state).await?;
         }
-
-        self.generate_and_persist_with_optional_contract(db, request, Some(snapshot))
+        let write = run.map_or(GenerationWrite::Direct, GenerationWrite::Single);
+        self.generate_and_persist(db, request, Some(snapshot), write)
             .await
     }
 
@@ -342,21 +319,24 @@ impl ChapterGenerationRuntimeContext {
         ))
     }
 
-    async fn generate_and_persist_with_optional_contract(
+    async fn generate_and_persist(
         self,
         db: &DatabaseConnection,
         request: ChapterGenerationRuntimeRequest<'_>,
         generation_contract_snapshot: Option<GenerationContractSnapshotV1>,
+        write: GenerationWrite<'_>,
     ) -> Result<GeneratedChapterResult, String> {
         let (prompt, result, generation_contract_snapshot, generation_execution_audit) = self
             .generate_candidate_with_optional_contract(request, generation_contract_snapshot)
             .await?;
-        self.persist_generated_result(
+        persist_generation_attempt(
             db,
+            &self.chapter_model,
             prompt,
             result,
             generation_contract_snapshot.as_ref(),
             generation_execution_audit.as_ref(),
+            write,
         )
         .await
     }
@@ -774,17 +754,19 @@ pub(crate) async fn generate_and_persist_batch_chapter_content_with_candidate_ro
         None => None,
     };
 
-    let (prompt, result, contract, audit) = context
-        .generate_candidate_with_optional_contract(request, attempt_contract_snapshot)
-        .await?;
-    crate::services::chapters::generation::history_persistence::persistence_owner::persist_generation_attempt(
-        db, &context.chapter_model, prompt, result, contract.as_ref(), audit.as_ref(), Some(attempt)
-    ).await
+    context
+        .generate_and_persist(
+            db,
+            request,
+            attempt_contract_snapshot,
+            GenerationWrite::Batch(attempt),
+        )
+        .await
 }
 
 pub(crate) async fn generate_and_persist_single_chapter_content_with_candidate_route_gateway(
     db: &DatabaseConnection,
-    task_id: Option<&str>,
+    run: Option<&SingleGenerationRun>,
     user_id: &str,
     chapter_id: &str,
     request: ChapterGenerationRuntimeRequest<'_>,
@@ -792,7 +774,7 @@ pub(crate) async fn generate_and_persist_single_chapter_content_with_candidate_r
     load_generation_context(db, user_id, chapter_id)
         .await
         .map_err(LoadGenerationContextError::into_runtime_message)?
-        .generate_and_persist_single_with_candidate_route_gateway(db, task_id, request)
+        .generate_and_persist_single_with_candidate_route_gateway(db, run, request)
         .await
 }
 

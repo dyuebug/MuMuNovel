@@ -70,6 +70,7 @@ class ModelHandler(BaseHTTPRequestHandler):
         start = time.perf_counter()
         with self.server.lock:
             self.server.calls += 1
+            self.server.starts.append(start)
         time.sleep(self.server.delay_ms / 1000)
         if body.get("stream"):
             self.send_response(200)
@@ -96,6 +97,7 @@ def model(delay_ms):
         server.lock = threading.Lock()
         server.delay_ms = delay_ms
         server.calls = 0
+        server.starts = []
         server.times = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -112,10 +114,10 @@ def stop(process):
         process.wait(timeout=10)
 
 
-def container(stack, image, internal, *args, env=None):
+def container(stack, image, internal, *args, env=None, command=()):
     ident = docker("run", "-d", "--pull=never", "--rm", "--label", "mumu.release-workload=1",
                    "-p", f"{HOST}::{internal}",
-                   *args, image, env=env)
+                   *args, image, *command, env=env)
     require(len(ident) == 64 and ident.isalnum(), "unexpected container id")
     stack.callback(docker, "stop", "--timeout", "5", ident)
     address = docker("port", ident, f"{internal}/tcp")
@@ -135,13 +137,15 @@ def gateway(stack, cwd, upstream):
 
 
 class Lab:
-    def __init__(self, stack, cwd, delay_ms):
+    def __init__(self, stack, cwd, delay_ms, profile):
         self.stack = stack
         self.cwd = cwd
         self.model = stack.enter_context(model(delay_ms))
         password = uuid.uuid4().hex
         self.pg, addr = container(stack, "postgres:16", 5432, "-e", "POSTGRES_PASSWORD",
-                                  "-e", "POSTGRES_DB=workload", env={**os.environ, "POSTGRES_PASSWORD": password})
+                                  "-e", "POSTGRES_DB=workload",
+                                  command=("postgres", "-c", "shared_preload_libraries=pg_stat_statements")
+                                  if profile else (), env={**os.environ, "POSTGRES_PASSWORD": password})
         wait_until(lambda: docker("inspect", "--format", "{{.State.Running}}", self.pg) == "true"
                    and self.db_online(), "postgres")
         self.primary_port = port()
@@ -149,7 +153,7 @@ class Lab:
         # 不继承业务配置、代理、模型地址或数据库连接。
         self.env = {k: v for k, v in os.environ.items()
                     if k.upper() in {"PATH", "SYSTEMROOT", "TEMP", "TMP", "WINDIR", "HOME", "USERPROFILE"}}
-        self.env.update(APP_HOST=HOST, DEBUG="false", DATABASE_POOL_SIZE="50",
+        self.env.update(APP_HOST=HOST, DEBUG="false", DATABASE_POOL_SIZE="20", DATABASE_INSTANCE_COUNT="2",
                         DATABASE_URL=f"postgres://postgres:{password}@{addr}/workload",
                         LOCAL_AUTH_ENABLED="true", JWT_SECRET=uuid.uuid4().hex,
                         LOCAL_AUTH_USERNAME="suiteadmin", LOCAL_AUTH_PASSWORD=uuid.uuid4().hex,
@@ -207,6 +211,7 @@ class Lab:
         stop(self.peer)
         stop(self.primary)
         self.env.pop("BACKGROUND_TASK_STORE")
+        self.env["DATABASE_INSTANCE_COUNT"] = "1"
         self.primary = self.start(self.primary_port)
 
     def restore(self):
@@ -228,7 +233,7 @@ class Lab:
 
 
 @contextmanager
-def isolated_lab(delay_ms=200):
+def isolated_lab(delay_ms=200, *, profile=False):
     require(EXE.is_file() and (WEB / "index.html").is_file(), "build release and isolated frontend first")
     require(docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}").startswith(
         ("npipe://", "unix://")) and not os.getenv("DOCKER_HOST"), "local Docker context required")
@@ -236,4 +241,4 @@ def isolated_lab(delay_ms=200):
         cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mumu-load-")))
         require(not any((parent / ".env").exists() for parent in (cwd, *cwd.parents))
                 and not (cwd.parent / "backend/.env").exists(), "temp path would load .env")
-        yield Lab(stack, cwd, delay_ms)
+        yield Lab(stack, cwd, delay_ms, profile)

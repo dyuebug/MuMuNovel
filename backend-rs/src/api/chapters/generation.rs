@@ -146,7 +146,9 @@ async fn generate_chapter_content_background(
         &db,
         &chapter_id,
         &claims.sub,
-        body.map(|Json(payload)| payload).unwrap_or_default(),
+        body.map(|Json(payload)| payload)
+            .unwrap_or_default()
+            .into_generation_request(),
         gateway_config,
         Utc::now().naive_utc(),
     )
@@ -170,13 +172,15 @@ async fn generate_chapter_content_stream(
         db.clone(),
         claims.sub.clone(),
         chapter_id,
-        body.map(|Json(payload)| payload).unwrap_or_default(),
+        body.map(|Json(payload)| payload)
+            .unwrap_or_default()
+            .into_generation_request(),
         build_single_generation_route_gateway_config(&config),
     )
     .await
     .map_err(map_single_chapter_generation_request_error)?;
 
-    Ok(Sse::new(stream).keep_alive(default_sse_keep_alive()))
+    Ok(Sse::new(crate::utils::sse::generation_sse(stream)).keep_alive(default_sse_keep_alive()))
 }
 
 pub(crate) fn routes() -> Router {

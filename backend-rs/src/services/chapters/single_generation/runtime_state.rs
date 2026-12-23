@@ -23,8 +23,8 @@ pub(crate) use self::runtime_checkpoint_owner::{
 pub(crate) use self::runtime_checkpoint_owner::{
     build_single_generation_runtime_checkpoint_for_stage,
     build_single_generation_runtime_checkpoint_owner_contract,
-    build_single_generation_runtime_terminal_checkpoint_projection, SingleGenerationSnapshotStage,
-    SingleGenerationTaskStage,
+    build_single_generation_runtime_terminal_checkpoint_projection, SingleGenerationRun,
+    SingleGenerationSnapshotStage, SingleGenerationTaskStage,
 };
 pub(crate) use self::terminal_state_owner::{
     build_single_generation_error_terminal_state,
@@ -380,6 +380,130 @@ mod tests {
             completed_at: None,
             error_message: None,
         }
+    }
+
+    #[tokio::test]
+    async fn single_generation_run_rejects_superseded_writes() {
+        assert_single_run(crate::services::chapters::test_support::task_db().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL database"]
+    async fn postgres_single_generation_run_rejects_superseded_writes() {
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        assert_single_run(db).await;
+    }
+
+    async fn assert_single_run(db: sea_orm::DatabaseConnection) {
+        use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
+        use SingleGenerationTaskStage as Stage;
+        let task = || batch_generation_task::Entity::find_by_id("task-1").one(&db);
+        let snapshot = || load_chapter_generation_snapshot(&db, "task-1");
+        let start = || Stage::persist_runtime_preparation(&db, "task-1", "chapter-1", "user-1");
+        build_task("pending")
+            .into_active_model()
+            .insert(&db)
+            .await
+            .unwrap();
+        assert!(
+            Stage::persist_runtime_preparation(&db, "task-1", "chapter-1", "other")
+                .await
+                .is_err()
+        );
+        let (a, b) = tokio::join!(start(), start());
+        assert_ne!(a.is_ok(), b.is_ok());
+        let run = a.or(b).unwrap();
+        run.save_contract(&db, json!({"contract":"original"}))
+            .await
+            .unwrap();
+        let initial = snapshot().await.unwrap().unwrap();
+        let mut row = task().await.unwrap().unwrap().into_active_model();
+        row.status = Set("cancelled".into());
+        let mut cancelled = row.update(&db).await.unwrap().into_active_model();
+        let finish = || {
+            Stage::Completed.persist_with_checkpoint_payload(
+                &db,
+                &run,
+                Some(1),
+                None,
+                [json!({"phase":"completed"})],
+            )
+        };
+        assert!(run
+            .save_contract(&db, json!({"contract":"late"}))
+            .await
+            .is_err());
+        assert!(finish().await.is_err());
+        assert_eq!(task().await.unwrap().unwrap().status, "cancelled");
+        assert_eq!(snapshot().await.unwrap().unwrap(), initial);
+
+        // 设置确定的新轮次，避免依赖系统时钟的分辨率。
+        cancelled.status = Set("running".into());
+        cancelled.started_at = Set(Some(run.started_at + chrono::Duration::seconds(1)));
+        let resumed = cancelled.update(&db).await.unwrap();
+        assert!(finish().await.is_err());
+        assert_eq!(snapshot().await.unwrap().unwrap(), initial);
+        let current = super::SingleGenerationRun {
+            started_at: resumed.started_at.unwrap(),
+            ..run.clone()
+        };
+        let succeed = || {
+            Stage::Completed.persist_with_checkpoint_payload(
+                &db,
+                &current,
+                Some(1),
+                None,
+                [json!({"phase":"finalizing"}), json!({"phase":"completed"})],
+            )
+        };
+        if db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
+            db.execute_unprepared("CREATE TRIGGER reject_snapshot BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_snapshot'); END").await.unwrap();
+            assert!(succeed().await.unwrap_err().contains("reject_snapshot"));
+            assert_eq!(task().await.unwrap().unwrap().status, "running");
+            assert_eq!(snapshot().await.unwrap().unwrap(), initial);
+            db.execute_unprepared("DROP TRIGGER reject_snapshot")
+                .await
+                .unwrap();
+        }
+        let fail = || {
+            Stage::Failed.persist_with_checkpoint_payload(
+                &db,
+                &current,
+                None,
+                Some(("error".into(), json!({"chapter_id":"chapter-1"}))),
+                [json!({"phase":"failed"})],
+            )
+        };
+        let (ok, err) = tokio::join!(succeed(), fail());
+        assert_ne!(ok.is_ok(), err.is_ok(), "{ok:?} {err:?}");
+        assert!(fail().await.is_err());
+        assert!(succeed().await.is_err());
+        let saved = task().await.unwrap().unwrap();
+        let expected = if ok.is_ok() { "completed" } else { "failed" };
+        assert_eq!(saved.status, expected);
+        assert!(saved.completed_at.is_some());
+        assert_eq!(saved.completed_chapters, i32::from(ok.is_ok()));
+        assert_eq!(
+            saved.failed_chapters,
+            if ok.is_ok() {
+                json!([])
+            } else {
+                json!([{"chapter_id":"chapter-1"}])
+            }
+        );
+        assert_eq!(
+            snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .workflow_runtime_state
+                .unwrap()["phase"],
+            expected
+        );
     }
 
     fn build_terminal_task() -> batch_generation_task::Model {
@@ -1095,15 +1219,18 @@ mod tests {
                     },
             },
         };
-        let outcome = SingleGenerationRuntimeOutcome::new(
-            "task-1".to_string(),
-            runtime_input.chapter_id.clone(),
-            runtime_input.user_id.clone(),
-            runtime_input
+        let outcome = SingleGenerationRuntimeOutcome {
+            run: super::SingleGenerationRun {
+                task_id: "task-1".to_string(),
+                chapter_id: runtime_input.chapter_id.clone(),
+                user_id: runtime_input.user_id.clone(),
+                started_at: chrono::Utc::now().naive_utc(),
+            },
+            enable_analysis: runtime_input
                 .execution_input
                 .compat_options
                 .enable_analysis(),
-        );
+        };
         let result = outcome
             .run_follow_up_analysis(
                 &sea_orm::DatabaseConnection::Disconnected,

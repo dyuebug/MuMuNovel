@@ -174,7 +174,12 @@ pub(crate) async fn resume_owned_batch_generation_task_command(
         .map_err(ResumeBatchGenerationTaskCommandError::from)?
         .persist_and_dispatch(db)
         .await
-        .map_err(ResumeBatchGenerationTaskCommandError::Config)
+        .map_err(|err| {
+            err.map(
+                ResumeBatchGenerationTaskCommandError::Capacity,
+                ResumeBatchGenerationTaskCommandError::Config,
+            )
+        })
 }
 
 fn map_prepare_owned_batch_generation_resume_sources_error(

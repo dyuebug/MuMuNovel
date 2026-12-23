@@ -1,5 +1,5 @@
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use super::SingleGenerationRun;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde_json::Value;
 
 use crate::models::batch_generation_task;
@@ -8,7 +8,6 @@ use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGa
 use crate::services::chapters::generation::execution_contract::{
     build_prompt_overrides_from_compat_options, SingleChapterGenerationExecutionInput,
 };
-use crate::services::chapters::generation::runtime::snapshot_persistence_owner::upsert_chapter_generation_runtime_snapshot;
 use crate::services::chapters::generation::runtime::{
     generate_and_persist_single_chapter_content_with_candidate_route_gateway,
     ChapterGenerationRuntimeRequest, GeneratedChapterResult,
@@ -44,7 +43,7 @@ impl SingleGenerationRuntimeLaunchInput {
     pub(crate) async fn execute_generation_with_gateway_config(
         self,
         db: &DatabaseConnection,
-        task_id: Option<&str>,
+        run: Option<&SingleGenerationRun>,
         candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) -> Result<GeneratedChapterResult, String> {
         let Self {
@@ -66,7 +65,7 @@ impl SingleGenerationRuntimeLaunchInput {
         let prompt_overrides = build_prompt_overrides_from_compat_options(&compat_options);
         generate_and_persist_single_chapter_content_with_candidate_route_gateway(
             db,
-            task_id,
+            run,
             &user_id,
             &chapter_id,
             ChapterGenerationRuntimeRequest {
@@ -141,82 +140,52 @@ impl SingleGenerationRuntimeLifecyclePlan {
 
     pub(crate) fn spawn(self, db: DatabaseConnection) {
         tokio::spawn(async move {
-            self.execute(&db).await;
+            if self.execute(&db).await.is_err() {
+                tracing::warn!("单章生成已停止，任务状态已变化或保存失败");
+            }
         });
     }
 
-    async fn execute(self, db: &DatabaseConnection) {
-        let _ = SingleGenerationTaskStage::persist_runtime_preparation(
+    async fn execute(self, db: &DatabaseConnection) -> Result<(), String> {
+        let run = SingleGenerationTaskStage::persist_runtime_preparation(
             db,
             &self.task_id,
             &self.chapter_id,
+            &self.runtime_user_id,
         )
-        .await;
-        let outcome = self.outcome();
-
-        let _ = match self.execute_generation(db).await {
-            Ok(generated_result) => {
-                outcome
-                    .persist_generated_result(db, &generated_result)
-                    .await
-            }
-            Err(error) => outcome.persist_failed_generation(db, error).await,
+        .await?;
+        let outcome = SingleGenerationRuntimeOutcome {
+            run,
+            enable_analysis: self.enable_analysis,
         };
-    }
-
-    async fn execute_generation(
-        &self,
-        db: &DatabaseConnection,
-    ) -> Result<GeneratedChapterResult, String> {
-        self.runtime_input
-            .clone()
+        match self
+            .runtime_input
             .execute_generation_with_gateway_config(
                 db,
-                Some(&self.task_id),
-                self.candidate_gateway_config.clone(),
+                Some(&outcome.run),
+                self.candidate_gateway_config,
             )
             .await
-    }
-
-    fn outcome(&self) -> SingleGenerationRuntimeOutcome {
-        SingleGenerationRuntimeOutcome::new(
-            self.task_id.clone(),
-            self.chapter_id.clone(),
-            self.runtime_user_id.clone(),
-            self.enable_analysis,
-        )
+        {
+            Ok(result) => outcome.persist_generated_result(db, &result).await,
+            Err(error) => outcome.persist_failed_generation(db, error).await,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SingleGenerationRuntimeOutcome {
-    task_id: String,
-    chapter_id: String,
-    runtime_user_id: String,
-    enable_analysis: bool,
+    pub(super) run: SingleGenerationRun,
+    pub(super) enable_analysis: bool,
 }
 
 impl SingleGenerationRuntimeOutcome {
-    pub(crate) fn new(
-        task_id: String,
-        chapter_id: String,
-        runtime_user_id: String,
-        enable_analysis: bool,
-    ) -> Self {
-        Self {
-            task_id,
-            chapter_id,
-            runtime_user_id,
-            enable_analysis,
-        }
-    }
-
     async fn persist_generated_result(
         &self,
         db: &DatabaseConnection,
         generated_result: &GeneratedChapterResult,
     ) -> Result<(), String> {
-        let persisted_task = self.load_task(db).await?;
+        let persisted_task = Some(self.load_task(db).await?);
         if let Some(terminal_state) = resolve_single_generation_quality_gate_terminal_state(
             &persisted_task,
             generated_result,
@@ -248,10 +217,10 @@ impl SingleGenerationRuntimeOutcome {
         db: &DatabaseConnection,
         error: String,
     ) -> Result<(), String> {
-        let persisted_task = self.load_task(db).await?;
+        let persisted_task = Some(self.load_task(db).await?);
         let terminal_state = build_single_generation_error_terminal_state(
             &persisted_task,
-            &self.chapter_id,
+            &self.run.chapter_id,
             None,
             None,
             &error,
@@ -270,7 +239,7 @@ impl SingleGenerationRuntimeOutcome {
             return None;
         }
 
-        analyze_generated_chapter_follow_up(db, &self.runtime_user_id, generated_result)
+        analyze_generated_chapter_follow_up(db, &self.run.user_id, generated_result)
             .await
             .ok()
             .and_then(|payload| {
@@ -309,7 +278,7 @@ impl SingleGenerationRuntimeOutcome {
     ) -> Result<(), String> {
         self.persist_quality_gate_terminal_generation_inner(
             db,
-            &self.chapter_id,
+            &self.run.chapter_id,
             None,
             None,
             None,
@@ -341,33 +310,15 @@ impl SingleGenerationRuntimeOutcome {
                 Some(checkpoint_payload),
                 generated_result,
             );
-        upsert_chapter_generation_runtime_snapshot(
-            db,
-            &self.task_id,
-            merged_checkpoint_payload,
-            Utc::now().naive_utc(),
-        )
-        .await?;
-
-        let Some(task_model) = self.load_task(db).await? else {
-            return Ok(());
-        };
-
-        let mut active: batch_generation_task::ActiveModel = task_model.clone().into();
-        let now = Utc::now().naive_utc();
-        SingleGenerationTaskStage::Failed.apply_to_active_model(
-            &mut active,
-            chapter_id,
-            chapter_number,
-            Some(error_message),
-            now,
-        );
-        active.failed_chapters = Set(append_single_generation_failed_chapter_entry(
-            &task_model.failed_chapters,
-            Some(&failed_entry),
-        ));
-        active.update(db).await.map_err(|error| error.to_string())?;
-        Ok(())
+        SingleGenerationTaskStage::Failed
+            .persist_with_checkpoint_payload(
+                db,
+                &self.run,
+                chapter_number,
+                Some((error_message, failed_entry)),
+                [merged_checkpoint_payload],
+            )
+            .await
     }
 
     async fn persist_completed_generation(
@@ -401,22 +352,10 @@ impl SingleGenerationRuntimeOutcome {
         SingleGenerationTaskStage::Completed
             .persist_with_checkpoint_payload(
                 db,
-                &self.task_id,
-                chapter_id,
+                &self.run,
                 Some(*chapter_number),
                 None,
-                finalizing_checkpoint,
-            )
-            .await?;
-
-        SingleGenerationTaskStage::Completed
-            .persist_with_checkpoint_payload(
-                db,
-                &self.task_id,
-                chapter_id,
-                Some(*chapter_number),
-                None,
-                completed_checkpoint,
+                [finalizing_checkpoint, completed_checkpoint],
             )
             .await
     }
@@ -424,10 +363,10 @@ impl SingleGenerationRuntimeOutcome {
     async fn load_task(
         &self,
         db: &DatabaseConnection,
-    ) -> Result<Option<batch_generation_task::Model>, String> {
-        batch_generation_task::Entity::find_by_id(&self.task_id)
-            .one(db)
-            .await
-            .map_err(|error| error.to_string())
+    ) -> Result<batch_generation_task::Model, String> {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        let task = self.run.lock(&txn).await?;
+        txn.commit().await.map_err(|e| e.to_string())?;
+        Ok(task)
     }
 }

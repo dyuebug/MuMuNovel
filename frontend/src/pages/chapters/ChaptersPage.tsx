@@ -395,7 +395,7 @@ export default function Chapters() {
   ), []);
 
   const {
-    editingId, editorForm, handleOpenEditor, handleCloseEditor, handleEditorSubmit, saving: editorSaving,
+    editingId, editorForm, captureGenerationTarget, handleOpenEditor, handleCloseEditor, handleEditorSubmit, saving: editorSaving,
   } = useChapterEditor({
     projectId: currentProjectId,
     isPageActiveRef,
@@ -1281,7 +1281,7 @@ export default function Chapters() {
       generateChapterContentStream,
       currentProjectId: currentProjectId ?? undefined,
       isPageActiveRef,
-      editorForm,
+      applyGenerationResult: captureGenerationTarget(editingId),
       isEditorOpenRef,
       editingChapterIdRef,
       updateAnalysisTasksMap,

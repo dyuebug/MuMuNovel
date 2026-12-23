@@ -1,6 +1,3 @@
-use std::convert::Infallible;
-
-use axum::response::sse::Event;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -36,15 +33,13 @@ use crate::services::generation::contract::{
 use crate::services::generation::execution_audit::{
     build_generation_execution_audit, merge_generation_execution_audit, GenerationExecutionAuditV1,
 };
-use crate::utils::sse::{
-    sse_chunk, sse_done, sse_error, sse_json, sse_reasoning_chunk, sse_result, SseProgress,
-};
+use crate::utils::generation::{GenerationEvent, GenerationProgress};
 
 const CHAPTER_REGENERATION_STREAM_WORKFLOW_ROUTE_GROUP: &str = "chapter_regeneration";
 const CHAPTER_REGENERATION_STREAM_WORKFLOW_ROLLBACK_BOUNDARY: &str =
     "chapter_regeneration_python_source_map";
 
-pub type OwnedRegenerationStream = ReceiverStream<Result<Event, Infallible>>;
+pub type OwnedRegenerationStream = ReceiverStream<GenerationEvent>;
 
 pub enum FinalizePartialRegenerationError {
     EmptyContent,
@@ -95,7 +90,6 @@ struct OwnedRegenerationStreamLaunchInput {
     generation_contract: GenerationContractSnapshotV1,
     initial_events: Vec<OwnedRegenerationInitialEvent>,
     completion_message: String,
-    task_created_event: Option<Value>,
 }
 
 fn normalize_partial_regeneration_output(text: &str) -> String {
@@ -193,26 +187,26 @@ fn describe_regeneration_finalize_error(error: &FinalizePartialRegenerationError
 }
 
 async fn emit_regeneration_finalize_error(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    tx: &mpsc::Sender<GenerationEvent>,
     error: FinalizePartialRegenerationError,
 ) {
     let _ = tx
-        .send(Ok(sse_error(
+        .send(GenerationEvent::error(
             describe_regeneration_finalize_error(&error),
             500,
-        )))
+        ))
         .await;
 }
 
 async fn execute_regeneration_text_stream<F>(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    tx: &mpsc::Sender<GenerationEvent>,
     ai_service: AIService,
     role_policy_context: PreparedRoleModelPolicyContext,
     prompt: String,
     mut build_progress_event: F,
 ) -> Result<TrackedRegenerationTextOutput, ()>
 where
-    F: FnMut(RegenerationChunkProgress) -> Option<Event>,
+    F: FnMut(RegenerationChunkProgress) -> Option<GenerationEvent>,
 {
     match collect_generation_candidate_output_tracked_with_reasoning(
         ChapterCandidateOutputRequest {
@@ -229,9 +223,9 @@ where
             let event = build_progress_event(progress.into());
             let tx = tx.clone();
             async move {
-                let _ = tx.send(Ok(sse_chunk(&chunk_content))).await;
+                let _ = tx.send(GenerationEvent::Content(chunk_content)).await;
                 if let Some(event) = event {
-                    let _ = tx.send(Ok(event)).await;
+                    let _ = tx.send(event).await;
                 }
                 Ok(())
             }
@@ -239,7 +233,7 @@ where
         |reasoning_content| {
             let tx = tx.clone();
             async move {
-                let _ = tx.send(Ok(sse_reasoning_chunk(&reasoning_content))).await;
+                let _ = tx.send(GenerationEvent::Reasoning(reasoning_content)).await;
                 Ok(())
             }
         },
@@ -255,12 +249,16 @@ where
                 audit,
             }),
             Err(error) => {
-                let _ = tx.send(Ok(sse_error(&error.to_string(), 500))).await;
+                let _ = tx
+                    .send(GenerationEvent::error(&error.to_string(), 500))
+                    .await;
                 Err(())
             }
         },
         Err(error) => {
-            let _ = tx.send(Ok(sse_error(&error.to_string(), 500))).await;
+            let _ = tx
+                .send(GenerationEvent::error(&error.to_string(), 500))
+                .await;
             Err(())
         }
     }
@@ -281,9 +279,9 @@ fn merge_regeneration_contract(
 }
 
 fn apply_owned_regeneration_initial_event(
-    tracker: &mut SseProgress,
+    tracker: &mut GenerationProgress,
     step: &OwnedRegenerationInitialEvent,
-) -> Event {
+) -> GenerationEvent {
     match step {
         OwnedRegenerationInitialEvent::Preparing { message } => {
             tracker.preparing(message.as_deref())
@@ -302,19 +300,70 @@ fn apply_owned_regeneration_initial_event(
     }
 }
 
+struct PersistedRewrite {
+    db: DatabaseConnection,
+    task_id: String,
+}
+
+impl PersistedRewrite {
+    async fn fail(&self, tx: &mpsc::Sender<GenerationEvent>, detail: &str) {
+        let failed = build_full_regeneration_task_failed_event(&self.task_id);
+        let _ = tx.send(GenerationEvent::Payload(failed)).await;
+        if let Err(error) = mark_regeneration_task_failed(&self.db, &self.task_id, detail).await {
+            let _ = tx
+                .send(GenerationEvent::error(
+                    &format!("Failed to persist regeneration task failure: {error}"),
+                    500,
+                ))
+                .await;
+        }
+    }
+
+    async fn complete(&self, tx: &mpsc::Sender<GenerationEvent>, content: &str) -> bool {
+        if let Err(error) = mark_regeneration_task_completed(&self.db, &self.task_id, content).await
+        {
+            let failed = build_full_regeneration_task_failed_event(&self.task_id);
+            let _ = tx.send(GenerationEvent::Payload(failed)).await;
+            let _ = tx
+                .send(GenerationEvent::error(
+                    &format!("Failed to persist regeneration task completion: {error}"),
+                    500,
+                ))
+                .await;
+            return false;
+        }
+        let event = build_full_regeneration_task_completed_event(&self.task_id);
+        let _ = tx.send(GenerationEvent::Payload(event)).await;
+        true
+    }
+}
+
+/// 只有无持久化记录的局部预览随订阅结束。整章任务需要完成终态写入。
+async fn await_rewrite<T>(
+    tx: &mpsc::Sender<GenerationEvent>,
+    persisted: bool,
+    generation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = tx.closed(), if !persisted => None,
+        output = generation => Some(output),
+    }
+}
+
 fn build_owned_regeneration_stream<BuildProgress, Finalize>(
     input: OwnedRegenerationStreamLaunchInput,
     mut build_progress_event: BuildProgress,
-    on_failed: Option<Value>,
-    on_succeeded: Option<Value>,
+    persisted: Option<PersistedRewrite>,
     finalize_payload: Finalize,
 ) -> OwnedRegenerationStream
 where
-    BuildProgress:
-        FnMut(&mut SseProgress, RegenerationChunkProgress) -> Option<Event> + Send + 'static,
+    BuildProgress: FnMut(&mut GenerationProgress, RegenerationChunkProgress) -> Option<GenerationEvent>
+        + Send
+        + 'static,
     Finalize: FnOnce(&str) -> Result<Value, FinalizePartialRegenerationError> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let (tx, rx) = mpsc::channel::<GenerationEvent>(64);
 
     tokio::spawn(async move {
         let OwnedRegenerationStreamLaunchInput {
@@ -325,74 +374,69 @@ where
             generation_contract,
             initial_events,
             completion_message,
-            task_created_event,
         } = input;
 
-        let mut tracker = SseProgress::new(&task_label);
-        let _ = tx.send(Ok(tracker.start())).await;
+        let mut tracker = GenerationProgress::new(&task_label);
+        let _ = tx.send(tracker.start()).await;
         for step in &initial_events {
             let event = apply_owned_regeneration_initial_event(&mut tracker, step);
-            let _ = tx.send(Ok(event)).await;
+            let _ = tx.send(event).await;
         }
-        if let Some(task_created_event) = task_created_event {
-            let _ = tx.send(Ok(sse_json(&task_created_event))).await;
+        if let Some(task) = &persisted {
+            let event = json!({"type": "task_created", "task_id": task.task_id});
+            let _ = tx.send(GenerationEvent::Payload(event)).await;
         }
 
-        let output = match execute_regeneration_text_stream(
+        let generation = execute_regeneration_text_stream(
             &tx,
             ai_service,
             role_policy_context,
             prompt,
             |progress| build_progress_event(&mut tracker, progress),
-        )
-        .await
-        {
-            Ok(output) => output,
-            Err(()) => {
-                if let Some(failed) = on_failed {
-                    let _ = tx.send(Ok(sse_json(&failed))).await;
+        );
+        let output = match await_rewrite(&tx, persisted.is_some(), generation).await {
+            Some(Ok(output)) => output,
+            Some(Err(())) => {
+                if let Some(task) = &persisted {
+                    task.fail(&tx, "generation stream execution failed").await;
                 }
                 return;
             }
+            None => return,
         };
 
         let mut payload = match finalize_payload(&output.full_content) {
             Ok(payload) => payload,
             Err(error) => {
-                if let Some(failed) = on_failed {
-                    let _ = tx.send(Ok(sse_json(&failed))).await;
+                if let Some(task) = &persisted {
+                    task.fail(&tx, describe_regeneration_finalize_error(&error))
+                        .await;
                 }
                 emit_regeneration_finalize_error(&tx, error).await;
                 return;
             }
         };
-        if merge_regeneration_contract(&mut payload, &generation_contract).is_err() {
-            let _ = tx
-                .send(Ok(sse_error(
-                    "Failed to attach regeneration generation contract",
-                    500,
-                )))
-                .await;
+        let attached = merge_regeneration_contract(&mut payload, &generation_contract)
+            .map_err(|_| "Failed to attach regeneration generation contract")
+            .and_then(|_| {
+                merge_regeneration_audit(&mut payload, &output.audit)
+                    .map_err(|_| "Failed to attach regeneration execution audit")
+            });
+        if let Err(detail) = attached {
+            if let Some(task) = &persisted {
+                task.fail(&tx, detail).await;
+            }
+            let _ = tx.send(GenerationEvent::error(detail, 500)).await;
             return;
         }
-        if merge_regeneration_audit(&mut payload, &output.audit).is_err() {
-            let _ = tx
-                .send(Ok(sse_error(
-                    "Failed to attach regeneration execution audit",
-                    500,
-                )))
-                .await;
-            return;
+        if let Some(task) = &persisted {
+            if !task.complete(&tx, &output.full_content).await {
+                return;
+            }
         }
-        if let Some(succeeded) = on_succeeded {
-            let _ = tx.send(Ok(sse_json(&succeeded))).await;
-        }
-
-        let _ = tx
-            .send(Ok(tracker.complete(Some(&completion_message))))
-            .await;
-        let _ = tx.send(Ok(sse_result(&payload))).await;
-        let _ = tx.send(Ok(sse_done())).await;
+        let _ = tx.send(tracker.complete(Some(&completion_message))).await;
+        let _ = tx.send(GenerationEvent::Result(payload)).await;
+        let _ = tx.send(GenerationEvent::Done).await;
     });
 
     ReceiverStream::new(rx)
@@ -623,7 +667,6 @@ fn build_full_chapter_regeneration_stream_launch_input(
             },
         ],
         completion_message: "Rewrite complete".to_string(),
-        task_created_event: None,
     }
 }
 
@@ -632,136 +675,17 @@ fn build_full_chapter_regeneration_stream(
     input: FullChapterRegenerationStreamInput,
     task_id: String,
 ) -> OwnedRegenerationStream {
-    let mut launch_input = build_full_chapter_regeneration_stream_launch_input(input);
-    launch_input.task_created_event = Some(json!({
-        "type": "task_created",
-        "task_id": task_id.clone(),
-    }));
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-
-    tokio::spawn(async move {
-        let OwnedRegenerationStreamLaunchInput {
-            task_label,
-            prompt,
-            ai_service,
-            role_policy_context,
-            generation_contract,
-            initial_events,
-            completion_message,
-            task_created_event,
-        } = launch_input;
-
-        let mut tracker = SseProgress::new(&task_label);
-        let _ = tx.send(Ok(tracker.start())).await;
-        for step in &initial_events {
-            let event = apply_owned_regeneration_initial_event(&mut tracker, step);
-            let _ = tx.send(Ok(event)).await;
-        }
-        if let Some(task_created_event) = task_created_event {
-            let _ = tx.send(Ok(sse_json(&task_created_event))).await;
-        }
-
-        let output = match execute_regeneration_text_stream(
-            &tx,
-            ai_service,
-            role_policy_context,
-            prompt,
-            |_| None,
-        )
-        .await
-        {
-            Ok(output) => output,
-            Err(()) => {
-                let failed = build_full_regeneration_task_failed_event(&task_id);
-                let _ = tx.send(Ok(sse_json(&failed))).await;
-                if let Err(error) = mark_regeneration_task_failed(
-                    &db,
-                    &task_id,
-                    "generation stream execution failed",
-                )
-                .await
-                {
-                    let _ = tx
-                        .send(Ok(sse_error(
-                            &format!("Failed to persist regeneration task failure: {error}"),
-                            500,
-                        )))
-                        .await;
-                }
-                return;
-            }
-        };
-
-        let mut payload = match finalize_chapter_regeneration_result(&output.full_content, &task_id)
-        {
-            Ok(payload) => payload,
-            Err(error) => {
-                let detail = describe_regeneration_finalize_error(&error);
-                let failed = build_full_regeneration_task_failed_event(&task_id);
-                let _ = tx.send(Ok(sse_json(&failed))).await;
-                if let Err(persist_error) =
-                    mark_regeneration_task_failed(&db, &task_id, detail).await
-                {
-                    let _ = tx
-                        .send(Ok(sse_error(
-                            &format!(
-                                "Failed to persist regeneration task failure: {persist_error}"
-                            ),
-                            500,
-                        )))
-                        .await;
-                }
-                emit_regeneration_finalize_error(&tx, error).await;
-                return;
-            }
-        };
-
-        if merge_regeneration_contract(&mut payload, &generation_contract).is_err() {
-            let failed = build_full_regeneration_task_failed_event(&task_id);
-            let _ = tx.send(Ok(sse_json(&failed))).await;
-            let _ = tx
-                .send(Ok(sse_error(
-                    "Failed to attach regeneration generation contract",
-                    500,
-                )))
-                .await;
-            return;
-        }
-        if merge_regeneration_audit(&mut payload, &output.audit).is_err() {
-            let failed = build_full_regeneration_task_failed_event(&task_id);
-            let _ = tx.send(Ok(sse_json(&failed))).await;
-            let _ = tx
-                .send(Ok(sse_error(
-                    "Failed to attach regeneration execution audit",
-                    500,
-                )))
-                .await;
-            return;
-        }
-        if let Err(error) =
-            mark_regeneration_task_completed(&db, &task_id, &output.full_content).await
-        {
-            let failed = build_full_regeneration_task_failed_event(&task_id);
-            let _ = tx.send(Ok(sse_json(&failed))).await;
-            let _ = tx
-                .send(Ok(sse_error(
-                    &format!("Failed to persist regeneration task completion: {error}"),
-                    500,
-                )))
-                .await;
-            return;
-        }
-
-        let succeeded = build_full_regeneration_task_completed_event(&task_id);
-        let _ = tx.send(Ok(sse_json(&succeeded))).await;
-        let _ = tx
-            .send(Ok(tracker.complete(Some(&completion_message))))
-            .await;
-        let _ = tx.send(Ok(sse_result(&payload))).await;
-        let _ = tx.send(Ok(sse_done())).await;
-    });
-
-    ReceiverStream::new(rx)
+    let launch = build_full_chapter_regeneration_stream_launch_input(input);
+    let persisted = PersistedRewrite {
+        db,
+        task_id: task_id.clone(),
+    };
+    build_owned_regeneration_stream(
+        launch,
+        |_, _| None,
+        Some(persisted),
+        move |text| finalize_chapter_regeneration_result(text, &task_id),
+    )
 }
 
 fn build_partial_chapter_regeneration_stream_launch_input(
@@ -800,7 +724,6 @@ fn build_partial_chapter_regeneration_stream_launch_input(
                 },
             ],
             completion_message: "Rewrite complete".to_string(),
-            task_created_event: None,
         },
         target_words,
         original_word_count,
@@ -832,7 +755,6 @@ fn build_partial_chapter_regeneration_stream(
                 None
             }
         },
-        None,
         None,
         move |full_content| {
             finalize_partial_regeneration_result(
@@ -1131,6 +1053,20 @@ pub async fn create_partial_regeneration_stream_workflow(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn disconnect_stops_only_unpersisted_previews() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let preview = super::await_rewrite(&tx, false, std::future::pending::<()>());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), preview)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(super::await_rewrite(&tx, true, async { 7 }).await, Some(7));
+    }
+
     use super::{
         apply_owned_regeneration_initial_event,
         build_chapter_regeneration_stream_workflow_owner_contract,
@@ -1166,7 +1102,7 @@ mod tests {
         GenerationRole, ModelSelectionSource, ResolvedRoleModelPolicyV1,
         ROLE_MODEL_POLICY_SCHEMA_VERSION,
     };
-    use crate::utils::sse::SseProgress;
+    use crate::utils::generation::GenerationProgress;
 
     fn build_test_role_policy_context() -> PreparedRoleModelPolicyContext {
         PreparedRoleModelPolicyContext {
@@ -1803,7 +1739,7 @@ mod tests {
 
     #[test]
     fn should_advance_tracker_for_preparing_initial_event() {
-        let mut tracker = SseProgress::new("Rewrite");
+        let mut tracker = GenerationProgress::new("Rewrite");
 
         let _ = apply_owned_regeneration_initial_event(
             &mut tracker,
@@ -1817,7 +1753,7 @@ mod tests {
 
     #[test]
     fn should_advance_tracker_for_generating_initial_event() {
-        let mut tracker = SseProgress::new("Rewrite");
+        let mut tracker = GenerationProgress::new("Rewrite");
 
         let _ = apply_owned_regeneration_initial_event(
             &mut tracker,

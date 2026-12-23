@@ -643,31 +643,32 @@ mod tests {
             .expect("connect sqlite memory db");
 
         let result =
-            PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_runtime_launch_input_from_route_request(
-            &db,
-            "missing-chapter",
+            PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_runtime_launch_input(
+                &db,
+                "missing-chapter",
                 "user-route",
-            SingleChapterGenerationRouteRequest {
-                target_word_count: Some(1800),
-                model: Some("gpt-test".to_string()),
-                enable_analysis: Some(true),
-                enable_mcp: Some(true),
-                enable_web_research: Some(false),
-                web_research_query: None,
-                style_id: None,
-                narrative_perspective: None,
-                creative_mode: None,
-                story_focus: None,
-                plot_stage: None,
-                story_creation_brief: None,
-                quality_preset: None,
-                quality_notes: None,
-                story_repair_summary: None,
-                story_repair_targets: Some(vec!["target-a".to_string()]),
-                story_preserve_strengths: Some(vec!["strength-a".to_string()]),
-            },
-        )
-        .await;
+                &SingleChapterGenerationRouteRequest {
+                    target_word_count: Some(1800),
+                    model: Some("gpt-test".to_string()),
+                    enable_analysis: Some(true),
+                    enable_mcp: Some(true),
+                    enable_web_research: Some(false),
+                    web_research_query: None,
+                    style_id: None,
+                    narrative_perspective: None,
+                    creative_mode: None,
+                    story_focus: None,
+                    plot_stage: None,
+                    story_creation_brief: None,
+                    quality_preset: None,
+                    quality_notes: None,
+                    story_repair_summary: None,
+                    story_repair_targets: Some(vec!["target-a".to_string()]),
+                    story_preserve_strengths: Some(vec!["strength-a".to_string()]),
+                }
+                .into_generation_request(),
+            )
+            .await;
 
         assert!(result.is_err());
     }

@@ -12,8 +12,8 @@ use crate::services::projects::manage::{ProjectAccessQueryError, ProjectService}
 use super::{
     build_batch_generation_create_launch_owner_contract,
     build_batch_generation_request_prepare_owner_contract,
-    start_owned_batch_generation_create_launch_from_route_payload,
-    BatchGenerationCreateRouteRequest, PrepareBatchGenerationCreateRequestError,
+    create_launch_owner::BatchGenerationCreateLaunchPersistencePlan,
+    BatchGenerationCreateWorkflowRequest, PrepareBatchGenerationCreateRequestError,
 };
 
 pub(crate) fn build_batch_generation_write_workflow_owner_contract() -> Value {
@@ -33,7 +33,7 @@ pub(crate) fn build_batch_generation_write_workflow_owner_contract() -> Value {
         "behavior_contract": {
             "create_entrypoints": [
                 "build_batch_generation_create_workflow_request_from_route_payload",
-                "prepare_owned_batch_generation_create_workflow",
+                "BatchGenerationCreateLaunchPersistencePlan::prepare",
                 "start_owned_batch_generation_write_workflow"
             ],
             "persistence_contract": [
@@ -122,6 +122,7 @@ pub(crate) fn build_batch_generation_write_workflow_owner_contract() -> Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CreateBatchGenerationWriteWorkflowError {
+    Capacity(&'static str),
     ProjectAccess(ProjectAccessQueryError),
     Prepare(PrepareBatchGenerationCreateRequestError),
     Config(String),
@@ -132,19 +133,20 @@ pub(crate) async fn start_owned_batch_generation_write_workflow(
     db: &DatabaseConnection,
     project_id: &str,
     user_id: &str,
-    route_request: BatchGenerationCreateRouteRequest,
+    request: BatchGenerationCreateWorkflowRequest,
     candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
 ) -> Result<Value, CreateBatchGenerationWriteWorkflowError> {
     ProjectService::ensure_owned_access(db, project_id, user_id)
         .await
         .map_err(CreateBatchGenerationWriteWorkflowError::ProjectAccess)?;
-    start_owned_batch_generation_create_launch_from_route_payload(
+    BatchGenerationCreateLaunchPersistencePlan::prepare(
         db,
         project_id,
         user_id,
-        route_request,
+        request,
         candidate_gateway_config,
-        Utc::now().naive_utc(),
     )
+    .await?
+    .persist_and_dispatch(db, Utc::now().naive_utc())
     .await
 }

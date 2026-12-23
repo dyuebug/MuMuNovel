@@ -1,9 +1,9 @@
 use std::{collections::HashMap, fmt, future::Future};
 
+use crate::services::generation::stream::{collect_text, CollectedText, StreamError};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio_stream::StreamExt;
 
 use crate::{
     ai::service::AIService,
@@ -158,44 +158,22 @@ where
         None,
         role_aware_config.allow_model_fallback,
     );
-    let mut stream = tracked_stream.stream;
     let completion = tracked_stream.completion;
-    let mut accumulated = String::new();
-    let mut provider_failed = false;
-
-    loop {
-        let next_chunk = if let Some(token) = cancellation_token {
-            tokio::select! {
-                _ = token.cancelled() => return Err(OutlineExpansionGenerationError::Cancelled),
-                chunk = stream.next() => chunk,
-            }
-        } else {
-            stream.next().await
-        };
-        let Some(chunk_result) = next_chunk else {
-            break;
-        };
-        ensure_not_cancelled(cancellation_token)?;
-        match chunk_result {
-            Ok(chunk) => {
-                if let Some(reasoning) = chunk.reasoning_content.filter(|value| !value.is_empty()) {
-                    on_reasoning(reasoning)
-                        .await
-                        .map_err(|_| OutlineExpansionGenerationError::Observer)?;
-                }
-                if let Some(content) = chunk.content.filter(|value| !value.is_empty()) {
-                    accumulated.push_str(&content);
-                    on_content(content)
-                        .await
-                        .map_err(|_| OutlineExpansionGenerationError::Observer)?;
-                }
-                if chunk.done {
-                    break;
-                }
-            }
-            Err(_) => provider_failed = true,
-        }
-    }
+    let CollectedText {
+        text: accumulated,
+        provider_failed,
+    } = collect_text(
+        tracked_stream.stream,
+        cancellation_token,
+        &mut on_content,
+        &mut on_reasoning,
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+    .map_err(|error| match error {
+        StreamError::Cancelled => OutlineExpansionGenerationError::Cancelled,
+        StreamError::Observer => OutlineExpansionGenerationError::Observer,
+    })?;
     completion
         .await
         .map_err(|_| OutlineExpansionGenerationError::Provider)?;

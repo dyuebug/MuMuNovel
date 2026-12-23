@@ -8,7 +8,7 @@ use std::sync::{
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 
-use crate::tasks::types::{TaskRecord, TaskStatus};
+use crate::tasks::types::{TaskRecord, TaskStatus, UserChange, WorkerChange};
 
 const MAX_TASKS: usize = 2000;
 const TERMINAL_TTL_SECS: i64 = 7200;
@@ -139,12 +139,34 @@ impl TaskRegistry {
         Some(record.clone())
     }
 
-    pub async fn control_update(
+    pub(crate) async fn worker_update(
         &self,
         id: &str,
-        predicate: impl FnOnce(&TaskRecord) -> bool,
-        apply: impl FnOnce(&mut TaskRecord),
+        change: WorkerChange<'_>,
+    ) -> Option<TaskRecord> {
+        let start = matches!(change, WorkerChange::Start(_));
+        self.update_if(
+            id,
+            |task| {
+                if start {
+                    task.status == TaskStatus::Pending
+                } else {
+                    task.status.is_active()
+                }
+            },
+            |task| change.apply(task),
+        )
+        .await
+    }
+
+    pub(crate) async fn control_update(
+        &self,
+        id: &str,
+        user: &str,
+        change: UserChange,
     ) -> Result<Option<TaskRecord>, sea_orm::DbErr> {
+        let predicate = |task: &TaskRecord| task.user_id == user && task.status.is_active();
+        let apply = |task: &mut TaskRecord| change.apply(task);
         if let Some(store) = &self.shared {
             return store.update(id, false, predicate, apply).await;
         }

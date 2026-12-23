@@ -309,9 +309,6 @@ impl ChapterService {
         } = edit;
         // 在所有权和行锁校验后比较快照。冲突时整笔事务不写入。
         super::check_revision(&model, expected_revision)?;
-        if content.is_some() && expected_revision.is_none() {
-            super::LEGACY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         let old_word_count = model.word_count;
         let project_id = model.project_id.clone();
         let mut next_word_count = old_word_count;

@@ -7,11 +7,10 @@ use crate::services::chapters::access::{
 };
 use crate::services::chapters::batch_generation::runtime_state::{
     dispatch_batch_generation_runtime, prepare_batch_generation_resume_restored_runtime_state,
-    reset_batch_generation_task_for_resume, BatchGenerationExecutionInput,
-    BatchGenerationPersistedRuntimeContext, BatchGenerationResumeResetPersistencePlan,
-    PreparedBatchGenerationResumeRuntimeLaunch, PreparedSingleChapterResumeRuntimeLaunch,
-    RestoredResumeRuntimeStateProjection, ResumeBatchGenerationCommandState,
-    ResumeExecutionSelection,
+    BatchGenerationExecutionInput, BatchGenerationPersistedRuntimeContext,
+    BatchGenerationResumeResetPersistencePlan, PreparedBatchGenerationResumeRuntimeLaunch,
+    PreparedSingleChapterResumeRuntimeLaunch, RestoredResumeRuntimeStateProjection,
+    ResumeBatchGenerationCommandState, ResumeExecutionSelection,
 };
 use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig;
 use crate::services::chapters::generation::execution_contract::normalize_chapter_generation_target_word_count;
@@ -150,14 +149,10 @@ pub(super) fn map_single_chapter_resume_validation_error(
         PrepareSingleChapterGenerationRequestError::PrerequisitesBlocked(detail) => {
             ResumeBatchGenerationDomainError::PrerequisitesBlocked(detail)
         }
-        error => {
-            let _detail = error
-                .request_validation_detail_message()
-                .expect("request validation errors should share canonical detail messages");
-            ResumeBatchGenerationDomainError::Internal(
-                "Unexpected single chapter resume validation request error".to_string(),
-            )
-        }
+        // 此阶段只做请求校验，容量由恢复事务检查并单独映射为 429。
+        _ => ResumeBatchGenerationDomainError::Internal(
+            "Unexpected single chapter resume validation request error".to_string(),
+        ),
     }
 }
 
@@ -433,14 +428,14 @@ impl BatchGenerationResumeLaunchPersistencePlan {
     pub(crate) async fn persist_and_dispatch(
         self,
         db: &DatabaseConnection,
-    ) -> Result<Value, String> {
-        let response_payload = self.response_payload.clone();
-        let batch_id = self.command_state.batch_id.clone();
-
-        reset_batch_generation_task_for_resume(db, self.reset_persistence_plan).await?;
-        self.dispatch_plan
-            .dispatch(db.clone(), batch_id, self.single_generation_gateway_config);
-        Ok(response_payload)
+    ) -> Result<Value, crate::tasks::batch_capacity::AdmissionError> {
+        self.reset_persistence_plan.persist(db).await?;
+        self.dispatch_plan.dispatch(
+            db.clone(),
+            self.command_state.batch_id,
+            self.single_generation_gateway_config,
+        );
+        Ok(self.response_payload)
     }
 }
 

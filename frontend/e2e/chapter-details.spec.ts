@@ -23,6 +23,11 @@ async function openChapters(
   await page.addInitScript(() => localStorage.setItem('announcement_hide_forever', 'true'));
   await installCompletedTaskProjectShellMocks(page, projectId);
   const requests: string[] = [];
+  await page.route('**/api/writing-styles/project/' + projectId, (route) => fulfillJson(route, {
+    total: 1, styles: [{ id: 1, name: '测试文风', is_default: true }],
+  }));
+  await page.route('**/api/projects/' + projectId + '/novel-autopilot-runs*', (route) =>
+    fulfillJson(route, { total: 0, items: [] }));
   await page.route((url) => url.pathname === '/api/chapters/project/' + projectId, async (route) => {
     expect(new URL(route.request().url()).searchParams.get('include_content')).toBe('false');
     await fulfillJson(route, {
@@ -185,4 +190,39 @@ test('an older response cannot replace the chapter selected later', async ({ pag
   await finished;
   await expect(page.getByText('Complete text 1')).toHaveCount(0);
   await expect(page.getByText('Complete text 2')).toBeVisible();
+});
+
+test('saves with the revision returned alongside generated chapter content', async ({ page }) => {
+  let generated = false;
+  const writes: unknown[] = [];
+  await openChapters(page, async (route, index) => {
+    if (route.request().method() === 'PUT') {
+      writes.push(route.request().postDataJSON());
+      await fulfillJson(route, { ...items[index], revision: 'v3', content: '生成后编辑' });
+    } else if (generated) {
+      await fulfillJson(route, { ...items[index], revision: 'v2', content: '生成正文' });
+    } else {
+      await fullDetail(route, index);
+    }
+  });
+  await page.route('**/api/chapters/chapter-1/generate-background', (route) => fulfillJson(route, {
+    task_id: 'generation-1', chapter_id: 'chapter-1', status: 'pending', message: '已创建',
+  }));
+  await page.route('**/api/chapters/batch-generate/generation-1/stream', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"done"}\n\n' }));
+  await page.route('**/api/chapters/batch-generate/generation-1/status', async (route) => {
+    generated = true;
+    await fulfillJson(route, { batch_id: 'generation-1', status: 'completed', total: 1, completed: 1 });
+  });
+  await page.getByRole('button', { name: /编\s*辑/ }).first().click();
+  const body = page.locator('textarea[id$="content"]:visible');
+  await expect(body).toHaveValue('Complete text 1');
+  await expect(page.getByText('测试文风（默认）').first()).toBeVisible();
+  await page.getByTitle('继续生成章节内容').click();
+  await page.getByRole('dialog').filter({ hasText: '确认继续生成' })
+    .getByRole('button', { name: '继续生成' }).click();
+  await expect(body).toHaveValue('生成正文', { timeout: 12000 });
+  await body.fill('生成后编辑');
+  await page.getByRole('button', { name: '保存更改' }).click();
+  await expect.poll(() => writes).toMatchObject([{ expected_revision: 'v2', content: '生成后编辑' }]);
 });

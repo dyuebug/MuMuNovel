@@ -1,4 +1,4 @@
-import { message, type FormInstance } from 'antd';
+import { message } from 'antd';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import { trackPendingChapterAnalysisTask } from '../../../features/chapters/analysisTaskTracking';
 import type {
@@ -14,6 +14,7 @@ import type {
   StorySceneOutlineDraft,
 } from '../../../utils/storyCreationDraft';
 import type {
+  GenerateChapterContentCompletionResult,
   GenerateChapterContentStreamResult,
 } from '../../../features/chapters/workflows/generationRuntime';
 import { useChapterGenerationUiStore } from '../../../store/chapterGenerationUi';
@@ -140,7 +141,7 @@ export function trackSingleChapterGenerationResult({
   result,
   currentProjectId,
   isPageActiveRef,
-  editorForm,
+  applyGenerationResult,
   isEditorOpenRef,
   editingChapterIdRef,
   updateAnalysisTasksMap,
@@ -154,7 +155,7 @@ export function trackSingleChapterGenerationResult({
   result: GenerateChapterContentStreamResult;
   currentProjectId?: string;
   isPageActiveRef: MutableRefObject<boolean>;
-  editorForm: FormInstance<{ content?: string }>;
+  applyGenerationResult: (result: GenerateChapterContentCompletionResult) => void;
   isEditorOpenRef: MutableRefObject<boolean>;
   editingChapterIdRef: MutableRefObject<string | null>;
   updateAnalysisTasksMap: (
@@ -187,13 +188,7 @@ export function trackSingleChapterGenerationResult({
       }
 
       if (isEditorOpenRef.current && editingChapterIdRef.current === chapterId) {
-        const hasContentTouched = editorForm.isFieldsTouched(['content']);
-
-        if (!hasContentTouched && finalResult?.content) {
-          editorForm.setFieldsValue({ content: finalResult.content });
-        } else if (hasContentTouched) {
-          message.info('Generated content is ready, but the editor content was changed locally.');
-        }
+        applyGenerationResult(finalResult);
       }
 
       message.open({
@@ -278,7 +273,7 @@ export async function startSingleChapterGenerationWorkflow({
   generateChapterContentStream,
   currentProjectId,
   isPageActiveRef,
-  editorForm,
+  applyGenerationResult,
   isEditorOpenRef,
   editingChapterIdRef,
   updateAnalysisTasksMap,
@@ -320,7 +315,7 @@ export async function startSingleChapterGenerationWorkflow({
   generateChapterContentStream: GenerateChapterContentStream;
   currentProjectId?: string;
   isPageActiveRef: MutableRefObject<boolean>;
-  editorForm: FormInstance<{ content?: string }>;
+  applyGenerationResult: (result: GenerateChapterContentCompletionResult) => void;
   isEditorOpenRef: MutableRefObject<boolean>;
   editingChapterIdRef: MutableRefObject<string | null>;
   updateAnalysisTasksMap: (
@@ -416,7 +411,7 @@ export async function startSingleChapterGenerationWorkflow({
       result,
       currentProjectId,
       isPageActiveRef,
-      editorForm,
+      applyGenerationResult,
       isEditorOpenRef,
       editingChapterIdRef,
       updateAnalysisTasksMap,

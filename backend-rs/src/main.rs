@@ -70,20 +70,22 @@ async fn main() {
     let db = db::init_pool(&cfg).await;
 
     if let Err(name) = tasks::capacity::configure() {
-        tracing::error!(name, "Invalid capacity limit, expected 1..=10000");
+        tracing::error!(name, "Invalid capacity or chapter revision configuration");
         exit(1);
     }
     // Initialize background task system
     let task_registry = match std::env::var("BACKGROUND_TASK_STORE").as_deref() {
         Ok("postgres") => {
-            let Some(pool) = db.clone() else {
+            let Some(pool) = db.as_ref() else {
                 tracing::error!("Shared background tasks require PostgreSQL");
                 exit(1)
             };
-            let Ok(store) = tasks::shared::SharedTasks::connect(pool).await else {
+            let Ok(store) = tasks::shared::SharedTasks::connect(pool.clone()).await else {
                 tracing::error!("Shared task schema unavailable. Check PostgreSQL and migrations");
                 exit(1)
             };
+            #[cfg(feature = "postgres")]
+            ai::capacity::shared::configure(pool);
             tasks::registry::TaskRegistry::from_shared(store)
         }
         Ok("local") | Err(std::env::VarError::NotPresent) => {
@@ -104,6 +106,7 @@ async fn main() {
         }
     };
 
+    let sampler = (db.clone(), task_registry.clone());
     let app = match api::router::build(db, &cfg, task_registry) {
         Ok(app) => app,
         Err(err) => {
@@ -120,6 +123,7 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
 
+    api::system::runtime_metrics::start(sampler.0, sampler.1, addr.port());
     axum::serve(listener, app.into_make_service())
         .await
         .unwrap();

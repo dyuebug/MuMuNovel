@@ -8,6 +8,11 @@ use std::sync::{
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Limits {
+    pub instances: usize,
+    pub require_revision: bool,
+    pub batch_global: usize,
+    pub batch_user: usize,
+    pub batch_project: usize,
     pub global: usize,
     pub user: usize,
     pub project: usize,
@@ -23,6 +28,11 @@ static REJECTIONS: AtomicU64 = AtomicU64::new(0);
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            instances: 1,
+            require_revision: false,
+            batch_global: 12,
+            batch_user: 4,
+            batch_project: 2,
             global: 32,
             user: 8,
             project: 6,
@@ -49,6 +59,15 @@ fn limit(name: &'static str, default: usize) -> Result<usize, &'static str> {
 pub fn configure() -> Result<(), &'static str> {
     let d = Limits::default();
     let values = Limits {
+        instances: limit("DATABASE_INSTANCE_COUNT", d.instances)?,
+        require_revision: match std::env::var("CHAPTER_REQUIRE_REVISION").as_deref() {
+            Ok("true") => true,
+            Ok("false") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("CHAPTER_REQUIRE_REVISION"),
+        },
+        batch_global: limit("BATCH_MAX_ACTIVE", d.batch_global)?,
+        batch_user: limit("BATCH_MAX_PER_USER", d.batch_user)?,
+        batch_project: limit("BATCH_MAX_PER_PROJECT", d.batch_project)?,
         global: limit("TASK_MAX_ACTIVE", d.global)?,
         user: limit("TASK_MAX_PER_USER", d.user)?,
         project: limit("TASK_MAX_PER_PROJECT", d.project)?,

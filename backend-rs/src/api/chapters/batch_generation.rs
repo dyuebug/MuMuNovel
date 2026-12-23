@@ -34,6 +34,7 @@ use crate::services::chapters::batch_generation::runtime_state::{
 };
 use crate::services::chapters::batch_generation::task_payload_base::build_chapter_batch_generation_task_payload_base_owner_contract;
 use crate::services::chapters::batch_generation::write_workflow::{
+    build_batch_generation_create_workflow_request_from_route_payload,
     build_batch_generation_write_workflow_owner_contract,
     start_owned_batch_generation_write_workflow, BatchGenerationCreateRouteRequest,
 };
@@ -196,7 +197,7 @@ async fn create_batch_generate(
         &db,
         &project_id,
         &claims.sub,
-        body,
+        build_batch_generation_create_workflow_request_from_route_payload(body),
         build_chapter_candidate_route_gateway_config_from_app_config(&config),
     )
     .await
@@ -230,7 +231,8 @@ async fn stream_batch_generation_status(
             .await
             .map_err(map_owned_batch_generation_task_route_error)?;
 
-    Ok(Sse::new(stream).keep_alive(named_sse_keep_alive("keep-alive")))
+    Ok(Sse::new(crate::utils::sse::generation_sse(stream))
+        .keep_alive(named_sse_keep_alive("keep-alive")))
 }
 
 async fn get_active_batch_generation(
@@ -316,7 +318,8 @@ mod error_mapper {
     use serde_json::Value;
 
     use crate::api::chapters::errors::{
-        detail_error, internal_detail_error, project_not_found_or_access_denied_error,
+        chapter_capacity_error, detail_error, internal_detail_error,
+        project_not_found_or_access_denied_error,
     };
 
     use crate::services::chapters::batch_generation::read_context::{
@@ -371,6 +374,7 @@ mod error_mapper {
         error: ResumeBatchGenerationTaskCommandError,
     ) -> (StatusCode, Json<Value>) {
         match error {
+            ResumeBatchGenerationTaskCommandError::Capacity(scope) => chapter_capacity_error(scope),
             ResumeBatchGenerationTaskCommandError::Task(error) => {
                 map_owned_batch_generation_task_route_error(error)
             }
@@ -421,6 +425,9 @@ mod error_mapper {
         error: CreateBatchGenerationWriteWorkflowError,
     ) -> (StatusCode, Json<Value>) {
         match error {
+            CreateBatchGenerationWriteWorkflowError::Capacity(scope) => {
+                chapter_capacity_error(scope)
+            }
             CreateBatchGenerationWriteWorkflowError::ProjectAccess(error) => {
                 map_project_access_query_route_error(error)
             }

@@ -1,6 +1,54 @@
 use super::{decode, sql, DbErr, SharedTasks, Value};
 use crate::tasks::types::{TaskEvent, TaskRecord};
-use sea_orm::ConnectionTrait;
+use sea_orm::{ConnectionTrait, DatabaseConnection};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+pub(super) fn listen(db: &DatabaseConnection) -> Arc<broadcast::Sender<String>> {
+    let sender = Arc::new(broadcast::channel(1024).0);
+    #[cfg(feature = "postgres")]
+    {
+        use sea_orm::sqlx::postgres::{PgListener, PgPoolOptions};
+        let options = db.get_postgres_connection_pool().connect_options();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*options).clone());
+        let weak = Arc::downgrade(&sender);
+        tokio::spawn(async move {
+            while weak.strong_count() > 0 {
+                let result = async {
+                    let mut listener = PgListener::connect_with(&pool).await?;
+                    listener.listen("mumu_task_changed").await?;
+                    loop {
+                        let Ok(event) = tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            listener.recv(),
+                        )
+                        .await
+                        else {
+                            if weak.strong_count() == 0 {
+                                break;
+                            }
+                            continue;
+                        };
+                        let event = event?;
+                        let Some(sender) = weak.upgrade() else { break };
+                        let _ = sender.send(event.payload().to_owned());
+                    }
+                    Ok::<_, sea_orm::sqlx::Error>(())
+                }
+                .await;
+                if result.is_err() {
+                    tracing::warn!("Task notifications unavailable, using snapshot polling");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        });
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = db;
+    sender
+}
 
 pub struct LiveSnapshot {
     pub task: TaskRecord,
@@ -10,6 +58,10 @@ pub struct LiveSnapshot {
 }
 
 impl SharedTasks {
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<String> {
+        self.wakeups.subscribe()
+    }
+
     pub async fn publish(&self, id: &str, event: &TaskEvent) -> Result<(), DbErr> {
         const PUBLISH: &str = "WITH next_event AS (
                 UPDATE background_tasks SET cursor_id=cursor_id+1
@@ -18,13 +70,15 @@ impl SharedTasks {
                 DELETE FROM background_task_events e USING next_event n
                 WHERE e.task_id=$1
                 AND e.cursor_id<=n.cursor_id-200
-                ) INSERT INTO background_task_events(task_id,cursor_id,event)
-                SELECT $1,cursor_id,$3 FROM next_event";
+                ), inserted AS (
+                INSERT INTO background_task_events(task_id,cursor_id,event)
+                SELECT $1,cursor_id,$3 FROM next_event RETURNING task_id
+                ) SELECT pg_notify('mumu_task_changed', task_id) FROM inserted";
         let event =
             serde_json::to_value(event).map_err(|_| DbErr::Custom("invalid live output".into()))?;
         // 同一行分配游标，按提交顺序消费。只保留最近 200 个实时分片。
         self.db
-            .execute(sql(
+            .query_one(sql(
                 PUBLISH,
                 [id.into(), self.owner.clone().into(), event.into()],
             ))

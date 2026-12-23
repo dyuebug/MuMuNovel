@@ -1,7 +1,41 @@
 import type { User } from '../../types';
 import { api, silentRequestConfig } from '../core/httpClient';
 
+interface RuntimePoint {
+  at: string;
+  tasks: number | null;
+  batches: number | null;
+  model: number;
+  waiting: number;
+  pool_active: number | null;
+  pool_total: number | null;
+  lock_waiters?: number | null;
+  oldest_wait_ms?: number | null;
+  errors: number;
+  rejected: number;
+  conflicts: number;
+  alerts: string[];
+}
+
+interface DatabaseRuntime {
+  budget: {
+    instances: number;
+    business: number;
+    model: number;
+    listener: number;
+    planned: number;
+    available: number;
+    headroom: number;
+  };
+  sessions: number;
+  lock_waiters: number;
+  oldest_wait_ms: number;
+}
+
 export interface RuntimeMetrics {
+  database?: DatabaseRuntime | { unavailable: true } | null;
+  batches?: { active: number | null; rejected: number };
+  history?: { points: RuntimePoint[]; latest_alert: RuntimePoint | null; storage_error: boolean };
   database_pool: { active: number; idle: number; total: number } | null;
   http: { requests: number; errors_4xx: number; errors_5xx: number };
   tasks: {
@@ -9,9 +43,9 @@ export interface RuntimeMetrics {
     rejected: number;
     sse_subscriptions: number;
     store: 'postgres' | 'local';
-    limits: { global: number; model: number };
+    limits: { global: number; model: number; batch_global?: number; require_revision?: boolean };
   };
-  model: { in_flight: number; waiting: number; rejected: number; errors: number };
+  model: { shared_quota?: boolean; unavailable?: number; in_flight: number; waiting: number; rejected: number; errors: number };
   chapter_writes: { conflicts: number; unversioned_content_attempts: number };
 }
 

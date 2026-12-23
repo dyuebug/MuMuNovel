@@ -448,7 +448,8 @@ fn background_task_startup_persists_orphan_recovery_before_periodic_workers_and_
         &RUST_MAIN_SOURCE.split_whitespace().collect::<Vec<_>>().join(" "),
         "background task startup recovery durability",
         &[
-            "tasks::shared::SharedTasks::connect(pool).await",
+            "tasks::shared::SharedTasks::connect(pool.clone()).await",
+            "ai::capacity::shared::configure(pool);",
             "tasks::registry::TaskRegistry::from_shared(store)",
             "let task_registry = tasks::registry::TaskRegistry::new();",
             "let mut saved_revision = tasks::persistence::load_from_disk(&task_registry).await;",

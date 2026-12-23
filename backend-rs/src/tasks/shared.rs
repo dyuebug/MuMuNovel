@@ -14,6 +14,7 @@ pub use events::LiveSnapshot;
 pub struct SharedTasks {
     db: DatabaseConnection,
     owner: String,
+    wakeups: std::sync::Arc<tokio::sync::broadcast::Sender<String>>,
 }
 
 fn sql<const N: usize>(query: &str, values: [sea_orm::Value; N]) -> Statement {
@@ -23,6 +24,15 @@ fn sql<const N: usize>(query: &str, values: [sea_orm::Value; N]) -> Statement {
 fn decode(row: &QueryResult) -> Result<TaskRecord, DbErr> {
     serde_json::from_value(row.try_get::<Value>("", "record")?)
         .map_err(|_| DbErr::Custom("invalid task record".into()))
+}
+
+async fn notify(tx: &DatabaseTransaction, id: &str) -> Result<(), DbErr> {
+    tx.query_one(sql(
+        "SELECT pg_notify('mumu_task_changed', $1)",
+        [id.into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 fn encode(record: &TaskRecord) -> Result<Value, DbErr> {
@@ -92,6 +102,11 @@ fn unreadable_task(row: &QueryResult) -> Result<TaskRecord, DbErr> {
     Ok(task)
 }
 
+pub enum AdmissionResult {
+    Existing(Box<TaskRecord>),
+    Inserted(super::capacity::Usage),
+}
+
 pub enum Claim {
     Execute(SharedTasks, Box<TaskRecord>, Value),
     Interrupted,
@@ -112,6 +127,7 @@ impl SharedTasks {
         // EXPLAIN 只检查规划结果，部分唯一索引缺失时拒绝启动。
         db.query_all(sql(CHECK_ADMISSION_INDEX, [])).await?;
         Ok(Self {
+            wakeups: events::listen(&db),
             db,
             owner: Uuid::new_v4().to_string(),
         })
@@ -119,38 +135,6 @@ impl SharedTasks {
 
     pub async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
         self.db.begin().await
-    }
-
-    // 跨实例串行化准入。锁随事务提交或回滚释放。
-    pub async fn lock_admission(tx: &DatabaseTransaction) -> Result<(), DbErr> {
-        tx.query_one(sql("SELECT pg_advisory_xact_lock(1297435989, 1)", []))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn other_active(
-        tx: &DatabaseTransaction,
-        record: &TaskRecord,
-    ) -> Result<super::capacity::Usage, DbErr> {
-        let row = tx
-            .query_one(sql(
-                "SELECT count(*) AS total,
-            count(*) FILTER (WHERE user_id=$1) AS personal,
-            count(*) FILTER (WHERE user_id=$1 AND project_id=$2) AS project
-            FROM background_tasks WHERE lease_until IS NOT NULL AND task_id<>$3",
-                [
-                    record.user_id.clone().into(),
-                    record.project_id.clone().into(),
-                    record.task_id.clone().into(),
-                ],
-            ))
-            .await?
-            .ok_or_else(|| DbErr::Custom("task usage unavailable".into()))?;
-        Ok(super::capacity::Usage {
-            global: row.try_get::<i64>("", "total")? as usize,
-            user: row.try_get::<i64>("", "personal")? as usize,
-            project: row.try_get::<i64>("", "project")? as usize,
-        })
     }
 
     pub async fn active_count(&self) -> Result<i64, DbErr> {
@@ -169,20 +153,30 @@ impl SharedTasks {
         txn: &DatabaseTransaction,
         record: &TaskRecord,
         payload: &Value,
-    ) -> Result<Option<TaskRecord>, DbErr> {
+    ) -> Result<AdmissionResult, DbErr> {
+        // 先拿锁再竞争唯一键，与旧实例保持顺序一致，等待准入也不会消耗租约。
+        crate::db::runtime::Admission::Task.lock(txn).await?;
+        // READ COMMITTED 下用新语句读取前一事务的提交。主查询与 CTE 共用快照，
+        // 因此统计不含本次插入。唯一键冲突时跳过统计，按最新状态读取原任务。
         const INSERT_TASK: &str =
-            "INSERT INTO background_tasks(task_id,user_id,project_id,task_type,fingerprint,
+            "WITH inserted AS (INSERT INTO background_tasks(task_id,user_id,project_id,task_type,fingerprint,
                 status,record,replay_payload,owner,lease_until)
                 VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,clock_timestamp()+interval '30 seconds')
                 ON CONFLICT (user_id,project_id,task_type,fingerprint)
-                WHERE lease_until IS NOT NULL AND fingerprint IS NOT NULL DO NOTHING";
+                WHERE lease_until IS NOT NULL AND fingerprint IS NOT NULL DO NOTHING
+                RETURNING 1)
+             SELECT count(*) AS total,
+                    count(*) FILTER (WHERE user_id=$2) AS personal,
+                    count(*) FILTER (WHERE user_id=$2 AND project_id=$3) AS project
+             FROM background_tasks WHERE lease_until IS NOT NULL
+             HAVING EXISTS (SELECT 1 FROM inserted)";
         const FIND_ACTIVE: &str = "SELECT record FROM background_tasks
             WHERE user_id=$1 AND project_id=$2 AND task_type=$3
             AND fingerprint=$4 AND lease_until IS NOT NULL FOR UPDATE";
         let replay = may_replay(record, payload).then(|| payload.clone());
         loop {
             let inserted = txn
-                .execute(sql(
+                .query_one(sql(
                     INSERT_TASK,
                     [
                         record.task_id.clone().into(),
@@ -196,8 +190,12 @@ impl SharedTasks {
                     ],
                 ))
                 .await?;
-            if inserted.rows_affected() == 1 {
-                return Ok(None);
+            if let Some(row) = inserted {
+                return Ok(AdmissionResult::Inserted(super::capacity::Usage {
+                    global: row.try_get::<i64>("", "total")? as usize,
+                    user: row.try_get::<i64>("", "personal")? as usize,
+                    project: row.try_get::<i64>("", "project")? as usize,
+                }));
             }
             if let Some(row) = txn
                 .query_one(sql(
@@ -211,7 +209,7 @@ impl SharedTasks {
                 ))
                 .await?
             {
-                return decode(&row).map(Some);
+                return decode(&row).map(Box::new).map(AdmissionResult::Existing);
             }
             // 冲突行在两条语句之间进入终态，重新竞争唯一索引。
         }
@@ -296,11 +294,14 @@ impl SharedTasks {
         predicate: impl FnOnce(&TaskRecord) -> bool,
         apply: impl FnOnce(&mut TaskRecord),
     ) -> Result<Option<TaskRecord>, DbErr> {
-        const UPDATE_TASK: &str = "UPDATE background_tasks SET record=$2,status=$3,
+        const UPDATE_TASK: &str = "WITH changed AS (
+            UPDATE background_tasks SET record=$2,status=$3,
                 version=version+1,updated_at=clock_timestamp(),
                 lease_until=CASE WHEN $4 THEN NULL ELSE lease_until END,
                 replay_payload=CASE WHEN $4 THEN NULL ELSE replay_payload END
-                WHERE task_id=$1 AND (NOT $5 OR (owner=$6 AND lease_until>clock_timestamp()))";
+                WHERE task_id=$1 AND (NOT $5 OR (owner=$6 AND lease_until>clock_timestamp()))
+                RETURNING task_id)
+            SELECT pg_notify('mumu_task_changed', task_id) FROM changed";
         let tx = self.begin().await?;
         let Some(row) = tx
             .query_one(sql(
@@ -317,7 +318,7 @@ impl SharedTasks {
         }
         apply(&mut record);
         let changed = tx
-            .execute(sql(
+            .query_one(sql(
                 UPDATE_TASK,
                 [
                     id.into(),
@@ -330,14 +331,14 @@ impl SharedTasks {
             ))
             .await?;
         tx.commit().await?;
-        Ok((changed.rows_affected() == 1).then_some(record))
+        Ok(changed.map(|_| record))
     }
 
     pub async fn claim(&self) -> Result<Option<Claim>, DbErr> {
         const LOCK_EXPIRED: &str =
             "SELECT task_id,task_type,user_id,project_id,record,replay_payload
                 FROM background_tasks
-                WHERE lease_until<=clock_timestamp()
+                WHERE lease_until<=statement_timestamp()
                 ORDER BY lease_until LIMIT 1
                 FOR UPDATE SKIP LOCKED";
         const REQUEUE: &str = "UPDATE background_tasks SET record=$2,status='pending',version=version+1,
@@ -356,11 +357,13 @@ impl SharedTasks {
             Err(_) => unreadable_task(&row)?,
         };
         let payload: Option<Value> = row.try_get("", "replay_payload")?;
+        let task_id = record.task_id.clone();
         let claim = if let Some(payload) =
             payload.filter(|p| record.status.is_active() && may_replay(&record, p))
         {
             // 同一进程也可能再次领取，每轮必须更换令牌，禁止旧 future 提交。
             let next = Self {
+                wakeups: self.wakeups.clone(),
                 db: self.db.clone(),
                 owner: Uuid::new_v4().to_string(),
             };
@@ -395,6 +398,7 @@ impl SharedTasks {
             .await?;
             Claim::Interrupted
         };
+        notify(&tx, &task_id).await?;
         tx.commit().await?;
         Ok(Some(claim))
     }

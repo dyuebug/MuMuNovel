@@ -1,3 +1,4 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 
@@ -172,7 +173,7 @@ pub(crate) fn prepare_batch_generation_resume_restored_runtime_state(
     (RestoredResumeRuntimeStateProjection, Option<Value>),
     PrepareBatchGenerationResumeRuntimeStateError,
 > {
-    if !matches!(command_state.status.as_str(), "failed" | "cancelled") {
+    if !ChapterTaskStatus::can_resume(&command_state.status) {
         return Err(PrepareBatchGenerationResumeRuntimeStateError::InvalidStatus);
     }
 

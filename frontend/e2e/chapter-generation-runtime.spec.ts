@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { generatedEditorPatch } from '../src/features/chapters/editorGeneration';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -35,7 +36,7 @@ const buildRuntimePort = (options: {
         completed: 1,
       };
     },
-    getChapterContent: async () => options.chapterContent,
+    getChapter: async (id) => ({ id, project_id: 'project-1', title: '标题', revision: 'v2', content: options.chapterContent }),
     getCandidateDraftContent: async () => {
       candidateDraftRequestCount += 1;
       return options.candidateDraft ?? null;
@@ -140,6 +141,7 @@ test.describe('chapter generation runtime', () => {
     await expect(started.completion).resolves.toEqual({
       content: '正式章节正文',
       content_source: 'chapter',
+      savedChapter: { id: 'chapter-1', project_id: 'project-1', title: '标题', revision: 'v2', content: '正式章节正文' },
       analysis_task_id: 'analysis-1',
       generation_task_id: 'task-1',
     });
@@ -199,4 +201,22 @@ test.describe('chapter generation runtime', () => {
     expect(runtime.getTaskStatusRequestCount()).toBe(0);
     expect(runtime.getRefreshCount()).toBe(0);
   });
+});
+
+test('only an unchanged editor advances to the persisted generation revision', async () => {
+  const { port } = buildRuntimePort({ chapterContent: '新正文', streamEvents: [] });
+  const { completion } = await startChapterGenerationWorkflow({
+    chapterId: 'chapter-1', projectId: 'project-1', refreshGenerationData: async () => undefined,
+  }, port);
+  const result = await completion;
+  const base = { id: 'chapter-1', project_id: 'project-1', title: '标题', content: '旧正文', revision: 'v1' };
+  const draft = { title: base.title, content: base.content, expected_revision: base.revision };
+  expect(generatedEditorPatch(base, draft, result)).toEqual({ title: '标题', content: '新正文', expected_revision: 'v2' });
+  for (const edit of [{ content: '本地草稿' }, { title: '本地标题' }, { expected_revision: 'old' }]) {
+    expect(generatedEditorPatch(base, { ...draft, ...edit }, result)).toBeUndefined();
+  }
+  expect(generatedEditorPatch({ ...base, project_id: 'other' }, draft, result)).toBeUndefined();
+  expect(generatedEditorPatch({ ...base, id: 'other' }, draft, result)).toBeUndefined();
+  expect(generatedEditorPatch(base, draft, { ...result, savedChapter: undefined })).toBeUndefined();
+  expect(generatedEditorPatch(base, draft, { ...result, content_source: 'candidate_draft' })).toEqual({ content: '新正文' });
 });

@@ -142,6 +142,20 @@ try {
   expect([latest.tasks.active, latest.tasks.sse_subscriptions, latest.model.in_flight, latest.model.waiting])
     .toEqual([0, 0, 0, 0]);
   checks.auto_refresh = true;
+  expect(latest.database.budget).toMatchObject({instances:2, business:20, model:2, listener:1, planned:46});
+  await expect(panel.getByText(/连接预算 46/)).toBeVisible();
+  await expect(panel.getByText(/当前库锁等待/)).toBeVisible();
+  checks.database_budget = true;
+  await expect(panel.getByText('章节生成任务')).toBeVisible();
+  await expect(panel.getByText('正文兼容模式')).toBeVisible();
+  await expect(panel.getByText(/共享模型配额/)).toBeVisible();
+  await expect(panel.getByText(/最近告警/)).toBeVisible({timeout:12000});
+  const history = panel.getByText(/采样历史/);
+  await history.click();
+  await expect(panel.locator('tbody tr').filter({hasText:'容量拒绝'}).first()).toBeVisible({timeout:12000});
+  await panel.screenshot({path:join(out,'05-history.png'),animations:'disabled'});
+  await history.click();
+  checks.history = true;
   await b.setViewportSize({width:390,height:844});
   await panel.scrollIntoViewIfNeeded();
   await panel.screenshot({path:join(out,'04-mobile.png'),animations:'disabled'});

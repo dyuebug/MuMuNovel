@@ -1,23 +1,20 @@
-use std::convert::Infallible;
-
-use axum::response::sse::Event;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::services::chapters::generation::execution_contract::SingleChapterGenerationCompatOptions;
-use crate::utils::sse::{sse_error, SseProgress};
+use crate::utils::generation::{GenerationEvent, GenerationProgress};
 
 use super::success_owner::SingleGenerationStreamSuccessArtifacts;
 use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig;
 use crate::services::chapters::single_generation::prepare::{
-    PrepareSingleChapterGenerationRequestError, SingleChapterGenerationRouteRequest,
+    PrepareSingleChapterGenerationRequestError, SingleChapterGenerationRequest,
 };
 use crate::services::chapters::single_generation::runtime_restore_workflow::PreparedSingleChapterGenerationRestoredRuntimeLaunch;
 use crate::services::chapters::single_generation::runtime_state::SingleGenerationRuntimeLaunchInput;
 
-pub(crate) type SingleChapterGenerationStream = ReceiverStream<Result<Event, Infallible>>;
+pub(crate) type SingleChapterGenerationStream = ReceiverStream<GenerationEvent>;
 
 pub(crate) fn build_single_generation_stream_lifecycle_owner_contract() -> Value {
     json!({
@@ -65,15 +62,15 @@ pub(crate) async fn create_owned_single_generation_stream(
     db: DatabaseConnection,
     user_id: String,
     chapter_id: String,
-    route_request: SingleChapterGenerationRouteRequest,
+    request: SingleChapterGenerationRequest,
     candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
 ) -> Result<SingleChapterGenerationStream, PrepareSingleChapterGenerationRequestError> {
     let runtime_input =
-        PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_runtime_launch_input_from_route_request(
+        PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_runtime_launch_input(
             &db,
             &chapter_id,
             &user_id,
-            route_request,
+            &request,
         )
         .await?;
 
@@ -117,7 +114,7 @@ impl SingleGenerationStreamLifecyclePlan {
     }
 
     pub(crate) fn spawn(self, db: DatabaseConnection) -> SingleChapterGenerationStream {
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+        let (tx, rx) = mpsc::channel::<GenerationEvent>(32);
 
         tokio::spawn(async move {
             self.run(db, tx).await;
@@ -126,21 +123,19 @@ impl SingleGenerationStreamLifecyclePlan {
         ReceiverStream::new(rx)
     }
 
-    async fn run(self, db: DatabaseConnection, tx: mpsc::Sender<Result<Event, Infallible>>) {
-        let mut tracker = SseProgress::new("Chapter Generation");
-        let _ = tx.send(Ok(tracker.start())).await;
+    async fn run(self, db: DatabaseConnection, tx: mpsc::Sender<GenerationEvent>) {
+        let mut tracker = GenerationProgress::new("Chapter Generation");
+        let _ = tx.send(tracker.start()).await;
         let _ = tx
-            .send(Ok(
-                tracker.preparing(Some("Preparing chapter generation..."))
-            ))
+            .send(tracker.preparing(Some("Preparing chapter generation...")))
             .await;
         let _ = tx
-            .send(Ok(tracker.generating(
+            .send(tracker.generating(
                 Some("Generating chapter content..."),
                 (15, 95),
                 self.target_word_count as usize,
                 None,
-            )))
+            ))
             .await;
 
         match self
@@ -161,7 +156,7 @@ impl SingleGenerationStreamLifecyclePlan {
                 analysis.emit_success(&result, &tx, &mut tracker).await;
             }
             Err(error_message) => {
-                let _ = tx.send(Ok(sse_error(&error_message, 500))).await;
+                let _ = tx.send(GenerationEvent::error(&error_message, 500)).await;
             }
         }
     }

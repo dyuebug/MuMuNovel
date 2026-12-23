@@ -65,10 +65,18 @@ pub fn map_single_chapter_generation_error(
     }
 }
 
+pub(crate) fn chapter_capacity_error(scope: &'static str) -> ChapterRouteError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(crate::tasks::batch_capacity::rejected(scope)),
+    )
+}
+
 pub fn map_single_chapter_generation_request_error(
     error: PrepareSingleChapterGenerationRequestError,
 ) -> ChapterRouteError {
     match error {
+        PrepareSingleChapterGenerationRequestError::Capacity(scope) => chapter_capacity_error(scope),
         PrepareSingleChapterGenerationRequestError::Chapter(error) => {
             map_single_chapter_generation_error(error)
         }

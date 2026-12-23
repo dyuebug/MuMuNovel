@@ -8,7 +8,6 @@ pub(crate) use persistence_owner::{
     build_chapter_generation_history_persistence_owner_contract,
     build_single_generation_candidate_draft_attempt_active_model, chapter_snapshot_condition,
     persist_applied_chapter_content, persist_single_generation_candidate_draft_attempt,
-    persist_single_generation_generated_result_with_contract_and_audit,
     AppliedChapterGenerationHistoryContext, AppliedChapterPersistenceContext,
     AppliedChapterPersistenceError, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR,
 };
@@ -18,7 +17,7 @@ mod tests {
     use super::{
         build_chapter_generation_history_persistence_owner_contract,
         persist_single_generation_generated_result,
-        persist_single_generation_generated_result_with_contract_and_audit,
+        persistence_owner::persist_single_generation_generated_result_with_contract_and_audit,
         SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR,
     };
     use crate::ai::execution_trace::{
@@ -130,7 +129,7 @@ mod tests {
     }
 
     async fn assert_batch_commit(db: sea_orm::DatabaseConnection) {
-        use super::persistence_owner::persist_generation_attempt;
+        use super::persistence_owner::{persist_generation_attempt, GenerationWrite};
         use crate::models::batch_generation_task as task;
         use crate::services::chapters::batch_generation::runtime_state::chapter_commit::{
             restore, ChapterAttempt, STALE,
@@ -193,12 +192,45 @@ mod tests {
                 result.clone(),
                 None,
                 None,
-                Some(&attempt),
+                GenerationWrite::Batch(&attempt),
             )
         };
+        let single = |started_at| {
+            let run =
+                crate::services::chapters::single_generation::runtime_state::SingleGenerationRun {
+                    task_id: "batch".into(),
+                    user_id: "history-owner".into(),
+                    chapter_id: chapter.id.clone(),
+                    started_at,
+                };
+            let (db, chapter, result) = (&db, &chapter, result.clone());
+            async move {
+                persist_generation_attempt(
+                    db,
+                    chapter,
+                    "late".into(),
+                    result,
+                    None,
+                    None,
+                    GenerationWrite::Single(&run),
+                )
+                .await
+                .unwrap_err()
+            }
+        };
+        assert_eq!(single(started).await, "single_chapter_attempt_superseded");
         assert_eq!(save().await.unwrap_err(), STALE);
         row.status = Set("running".into());
         row.update(&db).await.unwrap();
+        assert_eq!(
+            single(started - chrono::Duration::seconds(1)).await,
+            "single_chapter_attempt_superseded"
+        );
+        assert!(generation_history::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
         let old = ChapterAttempt {
             started_at: None,
             ..attempt
@@ -211,7 +243,7 @@ mod tests {
                 result.clone(),
                 None,
                 None,
-                Some(&old)
+                GenerationWrite::Batch(&old)
             )
             .await
             .unwrap_err(),

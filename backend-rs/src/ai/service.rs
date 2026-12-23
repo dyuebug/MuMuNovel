@@ -43,15 +43,6 @@ impl AIService {
         Self::model_fallback_reason(error).is_some()
     }
 
-    fn complete_stream_trace(
-        completion: &mut Option<oneshot::Sender<AIExecutionTraceV1>>,
-        trace: AIExecutionTraceV1,
-    ) {
-        if let Some(sender) = completion.take() {
-            let _ = sender.send(trace);
-        }
-    }
-
     fn static_fallback_model(provider: &str, current_model: &str) -> Option<String> {
         let fallback = default_model_for_provider(provider);
         (fallback.trim() != current_model.trim()).then_some(fallback)
@@ -406,22 +397,53 @@ impl AIService {
         messages: Vec<ChatMessage>,
         tools: Option<Vec<ToolDef>>,
     ) -> ReceiverStream<Result<AIStreamChunk, String>> {
-        let mut typed_stream = self
+        let mut stream = self
             .call_client_stream_tracked(messages, tools, true)
             .stream;
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AIStreamChunk, String>>(32);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
         tokio::spawn(async move {
-            while let Some(item) = typed_stream.next().await {
-                if tx
-                    .send(item.map_err(|error| error.to_string()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+            tokio::select! {
+                biased;
+                _ = tx.closed() => (),
+                _ = async {
+                    while let Some(item) = stream.next().await {
+                        if tx.send(item.map_err(|error| error.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                } => (),
             }
         });
         ReceiverStream::new(rx)
+    }
+
+    fn open_stream(
+        config: &AIConfig,
+        request: OwnedCompletionRequest,
+        fallback: bool,
+    ) -> ReceiverStream<Result<AIStreamChunk, AIRequestError>> {
+        match config.provider.as_str() {
+            "anthropic" => AnthropicClient::new(&config.api_key, &config.base_url)
+                .chat_completion_stream_request(request),
+            "gemini" => GeminiClient::new(&config.api_key, &config.base_url)
+                .chat_completion_stream_request(request),
+            _ => OpenAIClient::new(
+                &config.api_key,
+                &config.base_url,
+                if fallback {
+                    Vec::new()
+                } else {
+                    config.backup_urls.clone()
+                },
+                if fallback {
+                    None
+                } else {
+                    config.read_timeout_secs
+                },
+                Some(&config.provider),
+            )
+            .chat_completion_stream_request(request),
+        }
     }
 
     fn call_client_stream_tracked(
@@ -431,195 +453,101 @@ impl AIService {
         allow_model_fallback: bool,
     ) -> TrackedAIStream {
         let request = self.owned_completion_request(messages, tools, None);
-        let primary_stream = match self.config.provider.as_str() {
-            "anthropic" => {
-                let client = AnthropicClient::new(&self.config.api_key, &self.config.base_url);
-                client.chat_completion_stream_request(request.clone())
-            }
-            "gemini" => {
-                let client = GeminiClient::new(&self.config.api_key, &self.config.base_url);
-                client.chat_completion_stream_request(request.clone())
-            }
-            _ => {
-                let client = OpenAIClient::new(
-                    &self.config.api_key,
-                    &self.config.base_url,
-                    self.config.backup_urls.clone(),
-                    self.config.read_timeout_secs,
-                    Some(&self.config.provider),
-                );
-                client.chat_completion_stream_request(request.clone())
-            }
-        };
-
-        let provider = self.config.provider.clone();
-        let api_key = self.config.api_key.clone();
-        let base_url = self.config.base_url.clone();
-        let requested_model = self.config.model.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AIStreamChunk, AIRequestError>>(32);
+        let config = self.config.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
         let (completion_tx, completion_rx) = oneshot::channel::<AIExecutionTraceV1>();
 
         tokio::spawn(async move {
-            let mut completion = Some(completion_tx);
-            let mut primary_stream = primary_stream;
-            let Some(first_item) = primary_stream.next().await else {
-                Self::complete_stream_trace(
-                    &mut completion,
-                    build_ai_execution_trace(
-                        &provider,
-                        &requested_model,
-                        &requested_model,
-                        AIExecutionOutcome::Succeeded,
-                        None,
-                        None,
-                    ),
-                );
-                return;
-            };
-
-            match first_item {
-                Ok(chunk) => {
-                    let mut outcome = AIExecutionOutcome::Succeeded;
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        outcome = AIExecutionOutcome::Failed;
-                    } else {
-                        while let Some(item) = primary_stream.next().await {
-                            if item.is_err() {
-                                outcome = AIExecutionOutcome::Failed;
+            let mut actual_model = config.model.clone();
+            let mut fallback_reason = None;
+            let transfer = async {
+                let mut stream = Self::open_stream(&config, request.clone(), false);
+                let mut first = true;
+                let mut primary_error: Option<AIRequestError> = None;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => {
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                return AIExecutionOutcome::Failed;
                             }
-                            if tx.send(item).await.is_err() {
-                                outcome = AIExecutionOutcome::Failed;
-                                break;
-                            }
+                            first = false;
                         }
-                    }
-                    Self::complete_stream_trace(
-                        &mut completion,
-                        build_ai_execution_trace(
-                            &provider,
-                            &requested_model,
-                            &requested_model,
-                            outcome,
-                            None,
-                            None,
-                        ),
-                    );
-                }
-                Err(error) => {
-                    let fallback_reason = Self::model_fallback_reason(&error.message);
-                    if !allow_model_fallback || fallback_reason.is_none() {
-                        let _ = tx.send(Err(error)).await;
-                        Self::complete_stream_trace(
-                            &mut completion,
-                            build_ai_execution_trace(
-                                &provider,
-                                &requested_model,
-                                &requested_model,
-                                AIExecutionOutcome::Failed,
-                                None,
-                                None,
-                            ),
-                        );
-                        return;
-                    }
-
-                    let Some(fallback_model) = Self::resolve_fallback_model(
-                        &provider,
-                        &api_key,
-                        &base_url,
-                        &requested_model,
-                    )
-                    .await
-                    else {
-                        let _ = tx.send(Err(error)).await;
-                        Self::complete_stream_trace(
-                            &mut completion,
-                            build_ai_execution_trace(
-                                &provider,
-                                &requested_model,
-                                &requested_model,
-                                AIExecutionOutcome::Failed,
-                                None,
-                                None,
-                            ),
-                        );
-                        return;
-                    };
-
-                    let fallback_request = request.with_model(fallback_model.clone());
-                    let fallback_stream = match provider.as_str() {
-                        "anthropic" => {
-                            let client = AnthropicClient::new(&api_key, &base_url);
-                            client.chat_completion_stream_request(fallback_request)
-                        }
-                        "gemini" => {
-                            let client = GeminiClient::new(&api_key, &base_url);
-                            client.chat_completion_stream_request(fallback_request)
-                        }
-                        _ => {
-                            let client = OpenAIClient::new(
-                                &api_key,
-                                &base_url,
-                                Vec::new(),
-                                None,
-                                Some(&provider),
-                            );
-                            client.chat_completion_stream_request(fallback_request)
-                        }
-                    };
-
-                    let mut outcome = AIExecutionOutcome::Succeeded;
-                    tokio::pin!(fallback_stream);
-                    while let Some(fallback_item) = fallback_stream.next().await {
-                        match fallback_item {
-                            Ok(chunk) => {
-                                if tx.send(Ok(chunk)).await.is_err() {
-                                    outcome = AIExecutionOutcome::Failed;
-                                    break;
+                        Err(mut error) => {
+                            // 仅主模型首包失败允许切换，防止把两次生成拼成同一份正文。
+                            if first && allow_model_fallback && primary_error.is_none() {
+                                if let Some((model, reason)) =
+                                    Self::stream_fallback(&config, &error).await
+                                {
+                                    actual_model = model;
+                                    fallback_reason = Some(reason);
+                                    primary_error = Some(error);
+                                    stream = Self::open_stream(
+                                        &config,
+                                        request.with_model(&actual_model),
+                                        true,
+                                    );
+                                    continue;
                                 }
                             }
-                            Err(fallback_error) => {
-                                outcome = AIExecutionOutcome::Failed;
-                                let _ = tx
-                                    .send(Err(AIRequestError {
-                                        message: format!(
-                                            "{}; fallback model {} also failed: {}",
-                                            error, fallback_model, fallback_error
-                                        ),
-                                        transport_diagnostics: fallback_error
-                                            .transport_diagnostics
-                                            .or(error.transport_diagnostics),
-                                        status_code: fallback_error
-                                            .status_code
-                                            .or(error.status_code),
-                                        retry_after_seconds: fallback_error
-                                            .retry_after_seconds
-                                            .or(error.retry_after_seconds),
-                                    }))
-                                    .await;
-                                break;
+                            if let Some(primary) = primary_error {
+                                error.message = format!(
+                                    "{}; fallback model {} also failed: {}",
+                                    primary.message, actual_model, error.message
+                                );
+                                error.transport_diagnostics = error
+                                    .transport_diagnostics
+                                    .or(primary.transport_diagnostics);
+                                error.status_code = error.status_code.or(primary.status_code);
+                                error.retry_after_seconds =
+                                    error.retry_after_seconds.or(primary.retry_after_seconds);
                             }
+                            let _ = tx.send(Err(error)).await;
+                            return AIExecutionOutcome::Failed;
                         }
                     }
-                    Self::complete_stream_trace(
-                        &mut completion,
-                        build_ai_execution_trace(
-                            &provider,
-                            &requested_model,
-                            &fallback_model,
-                            outcome,
-                            fallback_reason,
-                            None,
-                        ),
-                    );
                 }
-            }
+                if first {
+                    let _ = tx
+                        .send(Err(AIRequestError::new("empty model stream")))
+                        .await;
+                    return AIExecutionOutcome::Failed;
+                }
+                AIExecutionOutcome::Succeeded
+            };
+            // 覆盖首包、后续分片及备用模型查询。下游关闭即释放上游 Receiver 和请求名额。
+            let outcome = tokio::select! {
+                biased;
+                _ = tx.closed() => AIExecutionOutcome::Failed,
+                outcome = transfer => outcome,
+            };
+            let _ = completion_tx.send(build_ai_execution_trace(
+                &config.provider,
+                &config.model,
+                &actual_model,
+                outcome,
+                fallback_reason,
+                None,
+            ));
         });
-
         TrackedAIStream {
             stream: ReceiverStream::new(rx),
             completion: completion_rx,
         }
+    }
+
+    async fn stream_fallback(
+        config: &AIConfig,
+        error: &AIRequestError,
+    ) -> Option<(String, &'static str)> {
+        let reason = Self::model_fallback_reason(&error.message)?;
+        let model = Self::resolve_fallback_model(
+            &config.provider,
+            &config.api_key,
+            &config.base_url,
+            &config.model,
+        )
+        .await?;
+        Some((model, reason))
     }
 
     fn build_messages(system_prompt: Option<&str>, prompt: &str) -> Vec<ChatMessage> {
@@ -675,6 +603,9 @@ mod tests {
     #[derive(Clone, Copy)]
     enum TestMode {
         PrimarySuccess,
+        Silent,
+        StallAfterFirst,
+        SilentFallback,
         FallbackSuccess,
         FallbackFailure,
         FallbackFailureWithBothRetryHints,
@@ -716,6 +647,30 @@ mod tests {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if matches!(state.mode, TestMode::Silent | TestMode::StallAfterFirst)
+            || (model == "fallback-model" && matches!(state.mode, TestMode::SilentFallback))
+        {
+            struct BodyProbe(Arc<Mutex<Vec<Value>>>);
+            impl Drop for BodyProbe {
+                fn drop(&mut self) {
+                    self.0.lock().unwrap().push(json!("closed"));
+                }
+            }
+            let probe = BodyProbe(state.request_bodies);
+            let first = if matches!(state.mode, TestMode::StallAfterFirst) {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"首包\"}}]}\n\n"
+            } else {
+                ": waiting\n\n"
+            };
+            let stream =
+                futures::stream::once(async move { Ok::<_, std::convert::Infallible>(first) });
+            let pending = futures::stream::once(async move {
+                let _probe = probe;
+                std::future::pending::<Result<&'static str, std::convert::Infallible>>().await
+            });
+            let body = axum::body::Body::from_stream(futures::StreamExt::chain(stream, pending));
+            return ([("content-type", "text/event-stream")], body).into_response();
+        }
         if model == "primary-model" && matches!(state.mode, TestMode::PrimarySuccess) {
             return successful_chat_response("primary response");
         }
@@ -956,6 +911,75 @@ mod tests {
 
         assert_eq!(tracked_error.error.status_code, Some(503));
         assert_eq!(tracked_error.error.retry_after_seconds, Some(120));
+    }
+
+    #[tokio::test]
+    async fn dropping_silent_stream_releases_upstream_for_both_apis() {
+        use std::time::Duration;
+        async fn wait_until(ready: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("upstream must be released before the request timeout");
+        }
+
+        for mode in [
+            TestMode::Silent,
+            TestMode::StallAfterFirst,
+            TestMode::SilentFallback,
+        ] {
+            for tracked in [true, false] {
+                let (base, _, events, _server) = spawn_openai_server(mode).await;
+                let service = AIService::new(test_ai_config(base));
+                let requests = if matches!(mode, TestMode::SilentFallback) {
+                    2
+                } else {
+                    1
+                };
+                let started = || events.lock().unwrap().len() >= requests;
+                if tracked {
+                    let mut active =
+                        service.generate_text_stream_tracked("test".into(), None, None, true);
+                    wait_until(started).await;
+                    if matches!(mode, TestMode::StallAfterFirst) {
+                        assert_eq!(
+                            active
+                                .stream
+                                .next()
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .content
+                                .as_deref(),
+                            Some("首包")
+                        );
+                    }
+                    drop(active.stream);
+                    let trace = tokio::time::timeout(Duration::from_secs(4), active.completion)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(trace.outcome, AIExecutionOutcome::Failed);
+                    if requests == 2 {
+                        assert_eq!(trace.actual_model, "fallback-model");
+                    }
+                } else {
+                    let mut active = service.generate_text_stream("test".into(), None, None);
+                    wait_until(started).await;
+                    if matches!(mode, TestMode::StallAfterFirst) {
+                        assert_eq!(
+                            active.next().await.unwrap().unwrap().content.as_deref(),
+                            Some("首包")
+                        );
+                    }
+                    drop(active);
+                }
+                wait_until(|| events.lock().unwrap().last() == Some(&json!("closed"))).await;
+            }
+        }
     }
 
     #[tokio::test]

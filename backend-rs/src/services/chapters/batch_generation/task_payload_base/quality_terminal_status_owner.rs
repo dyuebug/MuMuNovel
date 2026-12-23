@@ -1,3 +1,4 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use serde_json::{json, Map, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
@@ -101,27 +102,16 @@ impl BatchGenerationQualityStatusContext {
 pub(crate) fn insert_batch_generation_terminal_status_payload(
     payload: &mut Map<String, Value>,
     task: &batch_generation_task::Model,
-    failed_chapters: Option<&Value>,
-    quality_status_context: Option<&BatchGenerationQualityStatusContext>,
 ) {
-    let (terminal_reason, terminal_label, review_required, can_resume) = if task.status == "failed"
-    {
-        resolve_failed_terminal_semantics(task, failed_chapters, quality_status_context)
-            .map(|semantics| match semantics.kind {
-                BatchGenerationFailedTerminalKind::ManualReview
-                | BatchGenerationFailedTerminalKind::Retry
-                | BatchGenerationFailedTerminalKind::Error => {
-                    (Some("error"), Some("执行失败".to_string()), false, true)
-                }
-            })
-            .unwrap_or((Some("error"), Some("执行失败".to_string()), false, true))
-    } else {
-        match task.status.as_str() {
-            "completed" => (Some("completed"), Some("已完成".to_string()), false, false),
-            "cancelled" => (Some("cancelled"), Some("已取消".to_string()), false, true),
-            _ => (None, None, false, false),
-        }
+    // 质量信息用于诊断，恢复资格由持久化状态决定。
+    let (terminal_reason, terminal_label) = match ChapterTaskStatus::from_status(&task.status) {
+        ChapterTaskStatus::Completed => (Some("completed"), Some("已完成")),
+        ChapterTaskStatus::Cancelled => (Some("cancelled"), Some("已取消")),
+        ChapterTaskStatus::Failed => (Some("error"), Some("执行失败")),
+        _ => (None, None),
     };
+    let review_required = false;
+    let can_resume = ChapterTaskStatus::can_resume(&task.status);
 
     payload.insert(
         "terminal_reason".to_string(),

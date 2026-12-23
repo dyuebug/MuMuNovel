@@ -5,10 +5,7 @@ pub(crate) mod create_launch_owner;
 pub(crate) mod request_prepare_owner;
 pub(crate) mod write_workflow_owner;
 
-pub(crate) use self::create_launch_owner::{
-    build_batch_generation_create_launch_owner_contract,
-    start_owned_batch_generation_create_launch_from_route_payload,
-};
+pub(crate) use self::create_launch_owner::build_batch_generation_create_launch_owner_contract;
 pub(crate) use self::request_prepare_owner::{
     build_batch_generation_create_workflow_request_from_route_payload,
     build_batch_generation_request_prepare_owner_contract, BatchGenerationCreateChapterTarget,
@@ -1261,7 +1258,9 @@ mod tests {
             &db,
             "project-create-db-smoke",
             "user-create-db-smoke",
-            create_smoke_request(),
+            build_batch_generation_create_workflow_request_from_route_payload(
+                create_smoke_request(),
+            ),
             test_single_generation_gateway_config(),
         )
         .await;
@@ -1284,7 +1283,9 @@ mod tests {
             &db,
             "project-create-db-smoke",
             "user-create-db-smoke",
-            create_smoke_request(),
+            build_batch_generation_create_workflow_request_from_route_payload(
+                create_smoke_request(),
+            ),
             test_single_generation_gateway_config(),
         )
         .await

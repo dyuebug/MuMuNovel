@@ -69,3 +69,40 @@ independent DB/MCP configuration tests, provider transport regressions, and a re
 Linux Rust 1.88 build. Docker image compilation still requires a working daemon.
 Compile checks do not replace runtime checks. CI also runs password_hash_service::tests
 for each reduced configuration so OS RNG ownership cannot depend on another driver.
+
+## Windows deployment builds
+
+The root `deploy-strangler.ps1` builds `rust-backend` once. The `db-migrator`
+service uses the same Dockerfile, context, and `mumunovel-rust:latest` tag, so it
+reuses that image. Migration execution and runtime health checks remain separate.
+`-NoCache` and `-UseCnMirror` continue to be forwarded as Docker build options.
+
+`redeploy-fast.bat` checks frontend source and static output contents against
+`logs/ops/frontend-build-state.json`. This ignored local file contains hashes
+from a successful frontend build. Inputs include frontend files, lockfiles,
+configuration, frontend and repository-root production environment files,
+`VITE_*`, `NODE_ENV`, and `BUNDLE_REPORT`.
+Generated dependency, build, test-output and TypeScript cache files are excluded.
+Git availability and committed/uncommitted status do not affect the decision.
+The cache does not inspect installed `node_modules` contents or Node/package-manager
+versions. Force a build with `-BuildFrontend` after manually changing installed
+dependencies or upgrading the build toolchain.
+
+The first run, a missing or corrupt state file, changed inputs, and changed or
+missing static files require a frontend build. An interactive console asks for
+confirmation. Unchanged inputs and complete matching output skip the build.
+Build failures invalidate the previous state. Input changes during compilation
+and a missing or empty output `index.html` prevent recording success.
+
+Use `redeploy-fast.bat -BuildFrontend` to force a frontend build, or
+`redeploy-fast.bat -SkipFrontendBuild` to explicitly reuse existing assets.
+Deployment serves `backend/static`, so clear an isolated `VITE_OUT_DIR` override
+before building deployment assets. These commands perform deployment and database
+migration as well as compilation. The regression suite performs neither.
+
+Run build-script tests from the repository root without extra Python packages.
+When available, both Windows PowerShell 5.1 and PowerShell 7 are exercised.
+
+```powershell
+python -m unittest discover -s backend/tests/test_tools -p test_build_scripts.py -v
+```

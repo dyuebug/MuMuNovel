@@ -1,6 +1,11 @@
 use crate::models::batch_generation_task;
-use chrono::Utc;
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
+use crate::services::chapters::task_status::ChapterTaskStatus;
+use crate::tasks::batch_capacity::{self, AdmissionError};
+use chrono::{NaiveDateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect, Set, TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
@@ -139,17 +144,110 @@ pub(crate) async fn persist_batch_generation_runtime_plan(
     }
 }
 
-pub(crate) async fn persist_batch_generation_runtime_snapshot_replace(
-    db: &impl ConnectionTrait,
-    task_id: &str,
-    workflow_runtime_state: Value,
-) -> Result<(), String> {
-    persist_chapter_generation_runtime_snapshot(
-        db,
-        task_id,
-        workflow_runtime_state,
-        ChapterGenerationSnapshotWriteMode::ReplaceRuntimeState,
-        Utc::now().naive_utc(),
-    )
-    .await
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchGenerationTaskPersistenceSeed {
+    pub(crate) id: String,
+    pub(crate) project_id: String,
+    pub(crate) user_id: String,
+    pub(crate) start_chapter_number: i32,
+    pub(crate) chapter_count: i32,
+    pub(crate) chapter_ids: Value,
+    pub(crate) style_id: Option<i32>,
+    pub(crate) target_word_count: i32,
+    pub(crate) enable_analysis: bool,
+    pub(crate) total_chapters: i32,
+    pub(crate) current_chapter_id: Option<String>,
+    pub(crate) current_chapter_number: Option<i32>,
+    pub(crate) max_retries: i32,
+}
+
+impl BatchGenerationTaskPersistenceSeed {
+    pub(crate) fn into_active_model(
+        self,
+        now: NaiveDateTime,
+    ) -> batch_generation_task::ActiveModel {
+        batch_generation_task::ActiveModel {
+            id: Set(self.id),
+            project_id: Set(self.project_id),
+            user_id: Set(self.user_id),
+            start_chapter_number: Set(self.start_chapter_number),
+            chapter_count: Set(self.chapter_count),
+            chapter_ids: Set(self.chapter_ids),
+            style_id: Set(self.style_id),
+            target_word_count: Set(self.target_word_count),
+            enable_analysis: Set(self.enable_analysis),
+            status: Set(ChapterTaskStatus::PENDING.to_string()),
+            total_chapters: Set(self.total_chapters),
+            completed_chapters: Set(0),
+            failed_chapters: Set(json!([])),
+            current_chapter_id: Set(self.current_chapter_id),
+            current_chapter_number: Set(self.current_chapter_number),
+            current_retry_count: Set(0),
+            max_retries: Set(self.max_retries),
+            created_at: Set(Some(now)),
+            started_at: Set(None),
+            completed_at: Set(None),
+            error_message: Set(None),
+        }
+    }
+}
+
+/// 单章和批量共用排队事务。创建合并初始快照，恢复仅替换通过版本检查的快照。
+pub(crate) enum GenerationTaskWrite {
+    Create,
+    Resume {
+        expected_status: String,
+        expected_completed_at: Option<NaiveDateTime>,
+    },
+}
+
+impl GenerationTaskWrite {
+    pub(crate) async fn persist(
+        self,
+        db: &DatabaseConnection,
+        task_id: &str,
+        active: batch_generation_task::ActiveModel,
+        runtime_state: Value,
+    ) -> Result<(), AdmissionError> {
+        use batch_generation_task::Column;
+        let txn = db.begin().await?;
+        let mode = match self {
+            Self::Create => {
+                active.insert(&txn).await?;
+                ChapterGenerationSnapshotWriteMode::MergeRuntimeState
+            }
+            Self::Resume {
+                expected_status,
+                expected_completed_at,
+            } => {
+                // 同一任务恢复后可能再次失败，旧命令不能重置新一轮的检查点。
+                let update = batch_generation_task::Entity::update_many()
+                    .set(active)
+                    .filter(Column::Id.eq(task_id))
+                    .filter(Column::Status.eq(expected_status))
+                    .filter(match expected_completed_at {
+                        Some(time) => Column::CompletedAt.eq(time),
+                        None => Column::CompletedAt.is_null(),
+                    })
+                    .filter(Column::Status.is_in(ChapterTaskStatus::RESUMABLE))
+                    .exec(&txn)
+                    .await?;
+                if update.rows_affected != 1 {
+                    return Err("Batch generation task changed before resume".into());
+                }
+                ChapterGenerationSnapshotWriteMode::ReplaceRuntimeState
+            }
+        };
+        batch_capacity::check(&txn, task_id).await?;
+        persist_chapter_generation_runtime_snapshot(
+            &txn,
+            task_id,
+            runtime_state,
+            mode,
+            Utc::now().naive_utc(),
+        )
+        .await?;
+        txn.commit().await?;
+        Ok(())
+    }
 }

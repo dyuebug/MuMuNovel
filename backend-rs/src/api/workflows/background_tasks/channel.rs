@@ -4,14 +4,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::services::workflows::cooperative_cancellation::CooperativeCancellationToken;
 use crate::tasks::registry::TaskRegistry;
 use crate::tasks::stream::TaskStreamHub;
-use crate::tasks::types::TaskEvent;
+use crate::tasks::types::{TaskEvent, WorkerChange};
 use crate::utils::sse::{SseChannel, SseTaskCapture, SseTaskOutputEvent};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -38,40 +37,16 @@ impl Progress {
         stream_hub: &TaskStreamHub,
         task_id: &str,
     ) -> bool {
-        let updated = registry
-            .update_if(
-                task_id,
-                |record| record.status.is_active(),
-                |record| {
-                    if let Some(message) = &self.message {
-                        record.message.clone_from(message);
-                    }
-                    if let Some(percent) = self.percent {
-                        record.progress = record.progress.max(percent.min(100) as i32);
-                    }
-                    record.updated_at = Utc::now();
-                },
-            )
-            .await;
-        let Some(record) = updated else {
-            return false;
-        };
-        stream_hub
-            .fanout(
-                task_id,
-                &TaskEvent {
-                    event_type: "progress".into(),
-                    task_id: Some(task_id.to_string()),
-                    message: Some(record.message),
-                    progress: Some(record.progress),
-                    status: Some(record.status.to_string()),
-                    content: None,
-                    data: None,
-                    error: None,
-                },
-            )
-            .await;
-        true
+        super::apply_worker_change(
+            registry,
+            stream_hub,
+            task_id,
+            WorkerChange::Progress {
+                message: self.message.as_deref(),
+                percent: self.percent,
+            },
+        )
+        .await
     }
 }
 

@@ -17,6 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static CONFLICTS: AtomicU64 = AtomicU64::new(0);
 static LEGACY: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn record_unversioned_attempt() {
+    LEGACY.fetch_add(1, Relaxed);
+}
+
 pub(crate) fn write_stats() -> serde_json::Value {
     serde_json::json!({"conflicts":CONFLICTS.load(Relaxed),"unversioned_content_attempts":LEGACY.load(Relaxed)})
 }

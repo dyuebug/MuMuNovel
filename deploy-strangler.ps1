@@ -481,10 +481,8 @@ else {
 
 # ---- Build ----
 if (-not $SkipBuild) {
-    Write-Step "Building Rust migrator image"
-    Build-ServiceImage -ServiceName $DbMigratorService
-
-    Write-Step "Building Rust backend image"
+    # Both services share the build configuration and image tag.
+    Write-Step "Building shared Rust backend and migrator image"
     Build-ServiceImage -ServiceName $RustService
 }
 

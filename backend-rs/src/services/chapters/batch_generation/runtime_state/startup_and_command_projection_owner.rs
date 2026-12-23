@@ -1,7 +1,6 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::Utc;
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
-};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait};
 use serde_json::{json, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
@@ -34,11 +33,11 @@ use crate::services::workflows::cooperative_cancellation::{
 use super::{
     build_batch_generation_runtime_checkpoint_for_stage,
     build_batch_generation_runtime_launch_input_from_runtime_state_seed,
-    merge_batch_generation_runtime_state, persist_batch_generation_runtime_snapshot_replace,
-    project_merged_batch_generation_runtime_state, upsert_batch_generation_runtime_snapshot,
-    BatchGenerationExecutionInput, BatchGenerationResumeTaskResetMutationPlan,
-    BatchGenerationSnapshotStage, BatchGenerationStepProgress, BatchGenerationTaskStage,
-    BatchGenerationTaskStageMutation, ResumeBatchGenerationCommandState, ResumeResetSemantics,
+    merge_batch_generation_runtime_state, project_merged_batch_generation_runtime_state,
+    upsert_batch_generation_runtime_snapshot, BatchGenerationExecutionInput,
+    BatchGenerationResumeTaskResetMutationPlan, BatchGenerationSnapshotStage,
+    BatchGenerationStepProgress, BatchGenerationTaskStage, BatchGenerationTaskStageMutation,
+    GenerationTaskWrite, ResumeBatchGenerationCommandState, ResumeResetSemantics,
 };
 
 pub(crate) fn build_batch_generation_startup_and_command_projection_owner_contract() -> Value {
@@ -71,7 +70,7 @@ pub(crate) fn build_batch_generation_startup_and_command_projection_owner_contra
                 "BatchGenerationResumeResetPersistencePlan::from_resume_task_with_existing_runtime_state",
                 "BatchGenerationResumeResetPersistencePlan::into_resume_response_payload",
                 "BatchGenerationResumeSnapshotPlan::from_resume_checkpoint",
-                "reset_batch_generation_task_for_resume"
+                "BatchGenerationResumeResetPersistencePlan::persist"
             ],
             "response_projection_fields": [
                 "checkpoint",
@@ -303,10 +302,13 @@ impl BatchGenerationQueuedSnapshotPlan {
 
     pub(crate) async fn persist(
         self,
-        db: &impl ConnectionTrait,
+        db: &DatabaseConnection,
         task_id: &str,
-    ) -> Result<(), String> {
-        upsert_batch_generation_runtime_snapshot(db, task_id, self.runtime_state).await
+        task: batch_generation_task::ActiveModel,
+    ) -> Result<(), crate::tasks::batch_capacity::AdmissionError> {
+        GenerationTaskWrite::Create
+            .persist(db, task_id, task, self.runtime_state)
+            .await
     }
 }
 
@@ -331,10 +333,6 @@ impl BatchGenerationResumeSnapshotPlan {
     #[cfg(test)]
     pub(crate) fn runtime_state(&self) -> &Value {
         &self.runtime_state
-    }
-
-    async fn persist_replace(self, db: &impl ConnectionTrait, task_id: &str) -> Result<(), String> {
-        persist_batch_generation_runtime_snapshot_replace(db, task_id, self.runtime_state).await
     }
 }
 
@@ -402,13 +400,6 @@ pub(crate) fn build_batch_generation_startup_snapshot_and_runtime_launch_input_f
     );
 
     (startup_snapshot_plan, runtime_input)
-}
-
-pub(crate) async fn reset_batch_generation_task_for_resume(
-    db: &DatabaseConnection,
-    plan: BatchGenerationResumeResetPersistencePlan,
-) -> Result<(), String> {
-    plan.persist(db).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,7 +531,7 @@ impl BatchGenerationCancelledPersistencePlan {
         let update_result = batch_generation_task::Entity::update_many()
             .set(active)
             .filter(batch_generation_task::Column::Id.eq(&batch_id))
-            .filter(batch_generation_task::Column::Status.is_in(["pending", "running"]))
+            .filter(batch_generation_task::Column::Status.is_in(ChapterTaskStatus::ACTIVE))
             .exec(&transaction)
             .await
             .map_err(|error| error.to_string())?;
@@ -581,7 +572,7 @@ pub(crate) fn prepare_batch_generation_cancel_persistence_plan(
     task: &batch_generation_task::Model,
     snapshot: Option<&batch_generation_snapshot::Model>,
 ) -> Result<BatchGenerationCancelledPersistencePlan, PrepareBatchGenerationCancelPersistenceError> {
-    if matches!(task.status.as_str(), "completed" | "failed" | "cancelled") {
+    if !ChapterTaskStatus::can_cancel(&task.status) {
         return Err(PrepareBatchGenerationCancelPersistenceError::InvalidStatus(
             task.status.clone(),
         ));
@@ -828,30 +819,23 @@ impl BatchGenerationResumeResetPersistencePlan {
         }
     }
 
-    pub(crate) async fn persist(self, db: &DatabaseConnection) -> Result<(), String> {
+    pub(crate) async fn persist(
+        self,
+        db: &DatabaseConnection,
+    ) -> Result<(), crate::tasks::batch_capacity::AdmissionError> {
         let mut active = batch_generation_task::ActiveModel::default();
         self.task_reset_plan
             .apply_to_active_model(&mut active, Utc::now().naive_utc());
-        let txn = db.begin().await.map_err(|error| error.to_string())?;
-        let update = batch_generation_task::Entity::update_many()
-            .set(active)
-            .filter(batch_generation_task::Column::Id.eq(&self.batch_id))
-            .filter(batch_generation_task::Column::Status.eq(self.expected_status))
-            // 同一任务恢复后可能再次失败，旧命令不能重置新一轮的检查点。
-            .filter(match self.expected_completed_at {
-                Some(time) => batch_generation_task::Column::CompletedAt.eq(time),
-                None => batch_generation_task::Column::CompletedAt.is_null(),
-            })
-            .filter(batch_generation_task::Column::Status.is_in(["failed", "cancelled"]))
-            .exec(&txn)
-            .await
-            .map_err(|error| error.to_string())?;
-        if update.rows_affected != 1 {
-            return Err("Batch generation task changed before resume".into());
+        GenerationTaskWrite::Resume {
+            expected_status: self.expected_status,
+            expected_completed_at: self.expected_completed_at,
         }
-        self.resume_snapshot_plan
-            .persist_replace(&txn, &self.batch_id)
-            .await?;
-        txn.commit().await.map_err(|error| error.to_string())
+        .persist(
+            db,
+            &self.batch_id,
+            active,
+            self.resume_snapshot_plan.runtime_state,
+        )
+        .await
     }
 }

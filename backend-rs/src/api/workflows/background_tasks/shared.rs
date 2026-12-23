@@ -1,5 +1,5 @@
 use super::*;
-use crate::tasks::shared::{Claim, LiveSnapshot, SharedTasks};
+use crate::tasks::shared::{AdmissionResult, Claim, LiveSnapshot, SharedTasks};
 use axum::response::{
     sse::{Event, KeepAlive, Sse},
     Response,
@@ -21,22 +21,22 @@ pub(super) async fn admit(
 ) -> Result<Option<TaskRecord>, AuthenticatedTaskCreateError> {
     let unavailable = |_| AuthenticatedTaskCreateError::StorageUnavailable;
     let tx = store.begin().await.map_err(unavailable)?;
-    SharedTasks::lock_admission(&tx)
-        .await
-        .map_err(unavailable)?;
-    let existing = store
+    let existing = match store
         .admit(&tx, record, payload)
         .await
-        .map_err(unavailable)?;
-    if existing.is_none() {
-        let usage = SharedTasks::other_active(&tx, record)
-            .await
-            .map_err(unavailable)?;
-        if let Some(scope) = usage.exceeded(crate::tasks::capacity::limits(), &record.project_id) {
-            return Err(AuthenticatedTaskCreateError::Capacity(scope));
+        .map_err(unavailable)?
+    {
+        AdmissionResult::Existing(task) => Some(*task),
+        AdmissionResult::Inserted(usage) => {
+            if let Some(scope) =
+                usage.exceeded(crate::tasks::capacity::limits(), &record.project_id)
+            {
+                return Err(AuthenticatedTaskCreateError::Capacity(scope));
+            }
+            audit_before_admission(&tx, record, payload).await?;
+            None
         }
-        audit_before_admission(&tx, record, payload).await?;
-    }
+    };
     tx.commit().await.map_err(unavailable)?;
     Ok(existing)
 }
@@ -109,6 +109,7 @@ pub(crate) fn start_worker(
 }
 
 struct Subscription {
+    wakeups: tokio::sync::broadcast::Receiver<String>,
     _active: crate::api::system::runtime_metrics::Subscription,
     store: SharedTasks,
     id: String,
@@ -132,29 +133,12 @@ impl Subscription {
         if !changed {
             return;
         }
-        let mut event = TaskEvent {
-            event_type: "progress".into(),
-            task_id: Some(self.id.clone()),
-            message: Some(task.message),
-            progress: Some(task.progress),
-            status: Some(task.status.to_string()),
-            content: None,
-            data: task.result,
-            error: task.error,
-        };
         self.finished = task.status.is_terminal();
-        event.event_type = match task.status {
-            TaskStatus::Completed => {
-                event.event_type = "result".into();
-                self.pending.push_back(json!(event).to_string());
-                "done"
+        task.emit_events(true, |event| {
+            if let Ok(data) = serde_json::to_string(event) {
+                self.pending.push_back(data);
             }
-            TaskStatus::Cancelled => "cancelled",
-            TaskStatus::Failed => "error",
-            _ => "progress",
-        }
-        .into();
-        self.pending.push_back(json!(event).to_string());
+        });
     }
 
     async fn next(mut self) -> Option<(Result<Event, std::convert::Infallible>, Self)> {
@@ -165,7 +149,15 @@ impl Subscription {
             if self.finished {
                 return None;
             }
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            // 通知仅触发快照重读。落后或断连时仍以持久化游标补齐事件。
+            let changed = async {
+                while let Ok(id) = self.wakeups.recv().await {
+                    if id == self.id {
+                        break;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(350), changed).await;
             match self
                 .store
                 .snapshot(&self.id, &self.user, Some(self.position))
@@ -180,6 +172,7 @@ impl Subscription {
 }
 
 pub(super) async fn stream(store: SharedTasks, id: String, user: String) -> Response {
+    let wakeups = store.subscribe_changes();
     let snapshot = match store.snapshot(&id, &user, None).await {
         Ok(Some(snapshot)) => snapshot,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -187,6 +180,7 @@ pub(super) async fn stream(store: SharedTasks, id: String, user: String) -> Resp
     };
     let initial = json!(build_connected_task_event(&id, &snapshot.task)).to_string();
     let state = Subscription {
+        wakeups,
         _active: crate::api::system::runtime_metrics::Subscription::open(),
         store,
         id,

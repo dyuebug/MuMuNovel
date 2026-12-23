@@ -12,7 +12,7 @@ export interface ChapterGenerationRuntimeDependencies {
     projectId?: string,
   ) => Promise<ChapterSingleGenerateResponse>;
   getTaskStatus: ChapterGenerationRuntimePort['getTaskStatus'];
-  getChapter: (chapterId: string) => Promise<{ content?: string | null }>;
+  getChapter: ChapterGenerationRuntimePort['getChapter'];
   getCandidateDraft: (chapterId: string) => Promise<{
     candidate_draft?: Pick<ChapterCandidateDraft, 'content' | 'content_preview'> | null;
   }>;
@@ -27,10 +27,7 @@ export const createChapterGenerationRuntimePort = (
 ): ChapterGenerationRuntimePort => ({
   createTask: dependencies.createTask,
   getTaskStatus: dependencies.getTaskStatus,
-  getChapterContent: async (chapterId) => {
-    const chapter = await dependencies.getChapter(chapterId);
-    return typeof chapter.content === 'string' ? chapter.content : '';
-  },
+  getChapter: dependencies.getChapter,
   getCandidateDraftContent: async (chapterId) => {
     const response = await dependencies.getCandidateDraft(chapterId);
     return response?.candidate_draft ?? null;

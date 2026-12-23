@@ -1,6 +1,3 @@
-use std::convert::Infallible;
-
-use axum::response::sse::Event;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -17,7 +14,7 @@ use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::single_generation::result_lifecycle::{
     build_single_generation_followup_draft_result, single_generation_candidate_draft_lifecycle_view,
 };
-use crate::utils::sse::{sse_done, sse_json, sse_result, SseProgress};
+use crate::utils::generation::{GenerationEvent, GenerationProgress};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SingleGenerationStreamSuccessArtifacts {
@@ -332,27 +329,27 @@ impl SingleGenerationStreamSuccessArtifacts {
     pub(crate) async fn emit_success(
         &self,
         result: &GeneratedChapterResult,
-        tx: &mpsc::Sender<Result<Event, Infallible>>,
-        tracker: &mut SseProgress,
+        tx: &mpsc::Sender<GenerationEvent>,
+        tracker: &mut GenerationProgress,
     ) {
         for step in self.build_success_emission_plan(result) {
             match step {
                 SingleGenerationStreamEmissionStep::Complete(message) => {
-                    let _ = tx.send(Ok(tracker.complete(Some(&message)))).await;
+                    let _ = tx.send(tracker.complete(Some(&message))).await;
                 }
                 SingleGenerationStreamEmissionStep::Payload(payload) => {
                     let event = match payload {
                         SingleGenerationStreamSuccessEventPayload::Json(payload) => {
-                            sse_json(&payload)
+                            GenerationEvent::Payload(payload)
                         }
                         SingleGenerationStreamSuccessEventPayload::Result(payload) => {
-                            sse_result(&payload)
+                            GenerationEvent::Result(payload)
                         }
                     };
-                    let _ = tx.send(Ok(event)).await;
+                    let _ = tx.send(event).await;
                 }
                 SingleGenerationStreamEmissionStep::Done => {
-                    let _ = tx.send(Ok(sse_done())).await;
+                    let _ = tx.send(GenerationEvent::Done).await;
                 }
             };
         }

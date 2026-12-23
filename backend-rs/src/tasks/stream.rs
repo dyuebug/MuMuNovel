@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
-use crate::tasks::types::TaskEvent;
+use crate::tasks::types::{TaskEvent, TaskRecord};
 
 const DEFAULT_CAPACITY: usize = 200;
 
@@ -39,15 +39,25 @@ impl TaskStreamHub {
             return;
         }
         let sender = self.senders.read().await.get(task_id).cloned();
-        Self::send(sender, event);
+        Self::send(sender.as_ref(), event);
     }
 
-    pub async fn fanout_terminal(&self, task_id: &str, event: &TaskEvent) {
-        let sender = self.senders.write().await.remove(task_id);
-        Self::send(sender, event);
+    pub(crate) async fn fanout_state(&self, task: &TaskRecord) {
+        // 共享模式由提交后的版本通知驱动 SSE，执行者不重复发布。
+        if self.shared.is_some() {
+            return;
+        }
+        let sender = if task.status.is_terminal() {
+            self.senders.write().await.remove(&task.task_id)
+        } else {
+            self.senders.read().await.get(&task.task_id).cloned()
+        };
+        if let Some(sender) = sender {
+            task.emit_events(false, |event| Self::send(Some(&sender), event));
+        }
     }
 
-    fn send(sender: Option<broadcast::Sender<String>>, event: &TaskEvent) {
+    fn send(sender: Option<&broadcast::Sender<String>>, event: &TaskEvent) {
         if let Some(sender) = sender {
             if let Ok(json) = serde_json::to_string(event) {
                 let _ = sender.send(json);
@@ -142,18 +152,21 @@ mod tests {
     async fn terminal_fanout_delivers_then_releases_sender_for_reconnect() {
         let hub = TaskStreamHub::new();
         let mut terminal_receiver = hub.subscribe("task-1").await;
-        let terminal_event = TaskEvent {
-            event_type: "done".to_string(),
-            task_id: Some("task-1".to_string()),
-            message: Some("completed".to_string()),
-            progress: Some(100),
-            status: Some("completed".to_string()),
-            content: None,
-            data: None,
-            error: None,
-        };
-
-        hub.fanout_terminal("task-1", &terminal_event).await;
+        let mut task = super::TaskRecord::new(
+            "task-1".into(),
+            "polish_text".into(),
+            "u".into(),
+            "p".into(),
+            "interactive".into(),
+        );
+        task.status = crate::tasks::types::TaskStatus::Completed;
+        task.progress = 100;
+        task.result = Some(json!({"ok": true}));
+        hub.fanout_state(&task).await;
+        let result: TaskEvent =
+            serde_json::from_str(&terminal_receiver.recv().await.unwrap()).unwrap();
+        assert_eq!(result.event_type, "result");
+        assert_eq!(result.data, task.result);
 
         let payload = terminal_receiver
             .recv()

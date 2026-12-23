@@ -16,20 +16,13 @@ mod shared_tests;
 use channel::run_channel_task;
 use uuid::Uuid;
 
-use crate::api::books::polish::{
-    execute_polish_batch_task, execute_polish_text_task, PolishBatchRequest, PolishRequest,
-};
+use crate::api::books::polish::{execute_polish_batch_task, execute_polish_text_task};
 use crate::api::cast::careers::execute_career_system_request;
-use crate::api::cast::careers::CareerSystemRequest;
 use crate::api::cast::characters::GenerateCharacterRequest;
 use crate::api::cast::organizations::GenerateOrganizationRequest;
 use crate::api::projects::wizard::{
     execute_characters_request, execute_regenerate_world_building_request,
-    execute_world_building_request, CharactersRequest, OutlineRequest,
-    RegenerateWorldBuildingRequest, WorldBuildingRequest,
-};
-use crate::api::story::inspiration::{
-    execute_generate_options_task, execute_quick_generate_task, execute_refine_options_task,
+    execute_world_building_request, RegenerateWorldBuildingRequest,
 };
 use crate::api::story::outlines::{
     build_outline_batch_expand_execution_request, build_outline_expand_execution_request,
@@ -59,16 +52,19 @@ use crate::services::novel_autopilot::{
     repository::{NovelAutopilotRepository, NovelAutopilotRepositoryError},
     types::NovelAutopilotRunStatus,
 };
+use crate::services::story::inspiration::{
+    execute_generate_options_task, execute_quick_generate_task, execute_refine_options_task,
+};
 use crate::services::workflows::cooperative_cancellation::{
     global_cooperative_cancellation_registry, CooperativeCancellationScope,
     CooperativeCancellationToken,
 };
 use crate::tasks::catalog::{definition_for, ProjectRequirement, TaskExecutor};
-use crate::tasks::checkpoint::touch_checkpoint_at;
 use crate::tasks::registry::TaskRegistry;
 use crate::tasks::stream::TaskStreamHub;
 use crate::tasks::types::{
     TaskCreateRequest, TaskEvent, TaskListQuery, TaskRecord, TaskStatus, TaskWorkflowUpdate,
+    UserChange, WorkerChange,
 };
 const BACKGROUND_TASKS_LIST_CREATE_ROUTE: &str = "/background-tasks";
 const BACKGROUND_TASKS_DETAIL_ROUTE: &str = "/background-tasks/{task_id}";
@@ -811,11 +807,11 @@ fn spawn_task_execution(
                     return;
                 }
                 Err(error) => {
-                    if mark_task_running(
+                    if apply_worker_change(
                         &registry,
                         &stream_hub,
                         &record.task_id,
-                        "任务调度时间无效",
+                        WorkerChange::Start("任务调度时间无效"),
                     )
                     .await
                     {
@@ -826,13 +822,25 @@ fn spawn_task_execution(
                             NOVEL_BOOK_AUTOPILOT_EXECUTION_FAILED,
                         )
                         .await;
-                        fail_task(&registry, &stream_hub, &record.task_id, &error).await;
+                        apply_worker_change(
+                            &registry,
+                            &stream_hub,
+                            &record.task_id,
+                            WorkerChange::Fail(&error),
+                        )
+                        .await;
                     }
 
                     return;
                 }
             }
-            if !mark_task_running(&registry, &stream_hub, &record.task_id, "任务已开始执行").await
+            if !apply_worker_change(
+                &registry,
+                &stream_hub,
+                &record.task_id,
+                WorkerChange::Start("任务已开始执行"),
+            )
+            .await
             {
                 return;
             }
@@ -855,7 +863,13 @@ fn spawn_task_execution(
             };
 
             if let Some(Err(error)) = result {
-                fail_task(&registry, &stream_hub, &record.task_id, &error).await;
+                apply_worker_change(
+                    &registry,
+                    &stream_hub,
+                    &record.task_id,
+                    WorkerChange::Fail(&error),
+                )
+                .await;
             }
         };
         tokio::select! {
@@ -895,107 +909,17 @@ async fn wait_for_task_not_before(
     }
 }
 
-async fn mark_task_running(
+async fn apply_worker_change(
     registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
-    task_id: &str,
-    message: &str,
+    hub: &TaskStreamHub,
+    id: &str,
+    change: WorkerChange<'_>,
 ) -> bool {
-    let now = Utc::now();
-    let updated = registry
-        .update_if(
-            task_id,
-            |record| record.status == TaskStatus::Pending,
-            |record| {
-                record.status = TaskStatus::Running;
-                record.started_at = Some(now);
-                record.updated_at = now;
-                record.message = message.to_string();
-                if record.progress <= 0 {
-                    record.progress = 1;
-                }
-            },
-        )
-        .await;
-
-    if let Some(record) = updated {
-        stream_hub
-            .fanout(
-                task_id,
-                &TaskEvent {
-                    event_type: "progress".into(),
-                    task_id: Some(task_id.to_string()),
-                    message: Some(record.message),
-                    progress: Some(record.progress),
-                    status: Some(record.status.to_string()),
-                    content: None,
-                    data: None,
-                    error: None,
-                },
-            )
-            .await;
-        true
-    } else {
-        false
-    }
-}
-
-async fn complete_task(
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
-    task_id: &str,
-    result: serde_json::Value,
-    message: Option<String>,
-) {
-    let now = Utc::now();
-    let updated = registry
-        .update_if(
-            task_id,
-            |record| record.status.is_active(),
-            |record| {
-                record.status = TaskStatus::Completed;
-                record.progress = 100;
-                record.result = Some(result.clone());
-                record.error = None;
-                record.completed_at = Some(now);
-                record.updated_at = now;
-                record.message = message.unwrap_or_else(|| "任务执行完成".to_string());
-            },
-        )
-        .await;
-
-    if let Some(record) = updated {
-        stream_hub
-            .fanout(
-                task_id,
-                &TaskEvent {
-                    event_type: "result".into(),
-                    task_id: Some(task_id.to_string()),
-                    message: Some(record.message.clone()),
-                    progress: Some(record.progress),
-                    status: Some(record.status.to_string()),
-                    content: None,
-                    data: record.result.clone(),
-                    error: None,
-                },
-            )
-            .await;
-        stream_hub
-            .fanout_terminal(
-                task_id,
-                &TaskEvent {
-                    event_type: "done".into(),
-                    task_id: Some(task_id.to_string()),
-                    message: Some(record.message),
-                    progress: Some(100),
-                    status: Some("completed".into()),
-                    content: None,
-                    data: record.result,
-                    error: None,
-                },
-            )
-            .await;
-    }
+    let Some(task) = registry.worker_update(id, change).await else {
+        return false;
+    };
+    hub.fanout_state(&task).await;
+    true
 }
 
 fn novel_book_autopilot_completion_message(task_result: &Value) -> String {
@@ -1039,46 +963,6 @@ fn is_context_invalid_reason_code(reason_code: &str) -> bool {
         reason_code,
         "chapter_analysis_context_invalid" | "chapter_repair_context_invalid"
     )
-}
-
-async fn fail_task(
-    registry: &TaskRegistry,
-    stream_hub: &TaskStreamHub,
-    task_id: &str,
-    error: &str,
-) {
-    let now = Utc::now();
-    let updated = registry
-        .update_if(
-            task_id,
-            |record| record.status.is_active(),
-            |record| {
-                record.status = TaskStatus::Failed;
-                record.error = Some(error.to_string());
-                record.completed_at = Some(now);
-                record.updated_at = now;
-                record.message = error.to_string();
-            },
-        )
-        .await;
-
-    if let Some(record) = updated {
-        stream_hub
-            .fanout_terminal(
-                task_id,
-                &TaskEvent {
-                    event_type: "error".into(),
-                    task_id: Some(task_id.to_string()),
-                    message: Some(record.message.clone()),
-                    progress: Some(record.progress),
-                    status: Some(record.status.to_string()),
-                    content: None,
-                    data: None,
-                    error: record.error,
-                },
-            )
-            .await;
-    }
 }
 
 pub(crate) async fn best_effort_wait_for_human_after_schedule_failure(
@@ -1244,19 +1128,51 @@ async fn execute_task(
             (result, message)
         }
         TaskExecutor::WizardWorldBuilding => (
-            run_wizard_world_building(&dependencies, record, payload, cancellation_token).await?,
+            run_wizard(
+                &dependencies,
+                record,
+                payload,
+                cancellation_token,
+                "世界观",
+                execute_world_building_request,
+            )
+            .await?,
             "世界观生成完成".into(),
         ),
         TaskExecutor::WizardCareerSystem => (
-            run_wizard_career_system(&dependencies, record, payload, cancellation_token).await?,
+            run_wizard(
+                &dependencies,
+                record,
+                payload,
+                cancellation_token,
+                "职业体系",
+                execute_career_system_request,
+            )
+            .await?,
             "职业体系生成完成".into(),
         ),
         TaskExecutor::WizardCharacters => (
-            run_wizard_characters(&dependencies, record, payload, cancellation_token).await?,
+            run_wizard(
+                &dependencies,
+                record,
+                payload,
+                cancellation_token,
+                "角色",
+                execute_characters_request,
+            )
+            .await?,
             "角色生成完成".into(),
         ),
         TaskExecutor::WizardOutline => (
-            run_wizard_outline(&dependencies, record, payload, cancellation_token).await?,
+            run_wizard(
+                &dependencies,
+                record,
+                payload,
+                cancellation_token,
+                "大纲",
+                execute_outline_request,
+            )
+            .await?,
             "大纲生成完成".into(),
         ),
         TaskExecutor::WorldRegenerate => (
@@ -1280,15 +1196,15 @@ async fn execute_task(
             "组织生成完成".into(),
         ),
         TaskExecutor::InspirationGenerateOptions => (
-            run_inspiration_generate_options(db, record, payload).await?,
+            execute_generate_options_task(db, &record.user_id, payload).await?,
             "灵感选项生成完成".into(),
         ),
         TaskExecutor::InspirationRefineOptions => (
-            run_inspiration_refine_options(db, record, payload).await?,
+            execute_refine_options_task(db, &record.user_id, payload).await?,
             "灵感选项优化完成".into(),
         ),
         TaskExecutor::InspirationQuickGenerate => (
-            run_inspiration_quick_generate(db, record, payload).await?,
+            execute_quick_generate_task(db, &record.user_id, payload).await?,
             "灵感补全完成".into(),
         ),
         TaskExecutor::ChapterPartialRegenerate => (
@@ -1309,15 +1225,26 @@ async fn execute_task(
             "拆书失败步骤重试完成".into(),
         ),
         TaskExecutor::PolishText => (
-            run_polish_text(db, record, payload).await?,
+            execute_polish_text_task(db, &record.user_id, decode_task(payload, " AI 去味")?)
+                .await?,
             "AI 去味完成".into(),
         ),
         TaskExecutor::PolishBatch => (
-            run_polish_batch(db, record, payload).await?,
+            execute_polish_batch_task(db, &record.user_id, decode_task(payload, "批量 AI 去味")?)
+                .await?,
             "批量 AI 去味完成".into(),
         ),
     };
-    complete_task(registry, stream_hub, &record.task_id, result, Some(message)).await;
+    apply_worker_change(
+        registry,
+        stream_hub,
+        &record.task_id,
+        WorkerChange::Complete {
+            result,
+            message: Some(message),
+        },
+    )
+    .await;
     Ok(())
 }
 
@@ -1409,82 +1336,25 @@ async fn run_book_autopilot_tick(
     Ok(task_result)
 }
 
-async fn run_wizard_world_building(
-    dependencies: &TaskExecutorDependencies<'_>,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-    cancellation_token: CooperativeCancellationToken,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::from_value::<WorldBuildingRequest>(payload)
-        .map_err(|error| format!("无效的世界观任务参数: {}", error))?;
-    run_channel_task(
-        dependencies.registry,
-        dependencies.stream_hub,
-        &record.task_id,
-        cancellation_token,
-        |channel| async move {
-            execute_world_building_request(dependencies.db, &channel, &record.user_id, body).await;
-        },
-    )
-    .await
+fn decode_task<T: serde::de::DeserializeOwned>(payload: Value, label: &str) -> Result<T, String> {
+    serde_json::from_value(payload).map_err(|error| format!("无效的{label}任务参数: {error}"))
 }
 
-async fn run_wizard_career_system(
+async fn run_wizard<T: serde::de::DeserializeOwned>(
     dependencies: &TaskExecutorDependencies<'_>,
     record: &TaskRecord,
-    payload: serde_json::Value,
+    payload: Value,
     cancellation_token: CooperativeCancellationToken,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::from_value::<CareerSystemRequest>(payload)
-        .map_err(|error| format!("无效的职业体系任务参数: {}", error))?;
+    label: &str,
+    execute: impl AsyncFn(&DatabaseConnection, &crate::utils::sse::SseChannel, &str, T),
+) -> Result<Value, String> {
+    let body = decode_task(payload, label)?;
     run_channel_task(
         dependencies.registry,
         dependencies.stream_hub,
         &record.task_id,
         cancellation_token,
-        |channel| async move {
-            execute_career_system_request(dependencies.db, &channel, &record.user_id, body).await;
-        },
-    )
-    .await
-}
-
-async fn run_wizard_characters(
-    dependencies: &TaskExecutorDependencies<'_>,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-    cancellation_token: CooperativeCancellationToken,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::from_value::<CharactersRequest>(payload)
-        .map_err(|error| format!("无效的角色任务参数: {}", error))?;
-    run_channel_task(
-        dependencies.registry,
-        dependencies.stream_hub,
-        &record.task_id,
-        cancellation_token,
-        |channel| async move {
-            execute_characters_request(dependencies.db, &channel, &record.user_id, body).await;
-        },
-    )
-    .await
-}
-
-async fn run_wizard_outline(
-    dependencies: &TaskExecutorDependencies<'_>,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-    cancellation_token: CooperativeCancellationToken,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::from_value::<OutlineRequest>(payload)
-        .map_err(|error| format!("无效的大纲任务参数: {}", error))?;
-    run_channel_task(
-        dependencies.registry,
-        dependencies.stream_hub,
-        &record.task_id,
-        cancellation_token,
-        |channel| async move {
-            execute_outline_request(dependencies.db, &channel, &record.user_id, body).await;
-        },
+        |channel| async move { execute(dependencies.db, &channel, &record.user_id, body).await },
     )
     .await
 }
@@ -1565,30 +1435,6 @@ async fn run_organization_generate(
     crate::api::cast::organizations::generate_organization_task(db, &record.user_id, body)
         .await
         .map_err(|error| error.to_string())
-}
-
-async fn run_inspiration_generate_options(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    execute_generate_options_task(db, &record.user_id, payload).await
-}
-
-async fn run_inspiration_refine_options(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    execute_refine_options_task(db, &record.user_id, payload).await
-}
-
-async fn run_inspiration_quick_generate(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    execute_quick_generate_task(db, &record.user_id, payload).await
 }
 
 async fn run_chapter_partial_regenerate(
@@ -1752,26 +1598,6 @@ async fn run_book_import_retry_failed_steps(
     .await
 }
 
-async fn run_polish_text(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::from_value::<PolishRequest>(payload)
-        .map_err(|error| format!("无效的 AI 去味任务参数: {}", error))?;
-    execute_polish_text_task(db, &record.user_id, body).await
-}
-
-async fn run_polish_batch(
-    db: &DatabaseConnection,
-    record: &TaskRecord,
-    payload: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::from_value::<PolishBatchRequest>(payload)
-        .map_err(|error| format!("无效的批量 AI 去味任务参数: {}", error))?;
-    execute_polish_batch_task(db, &record.user_id, body).await
-}
-
 fn take_required_string(
     payload: &mut Value,
     field_name: &str,
@@ -1889,27 +1715,8 @@ async fn try_cancel_active_task(
     task_id: &str,
     user_id: &str,
 ) -> Result<Option<TaskRecord>, sea_orm::DbErr> {
-    let now = Utc::now();
     registry
-        .control_update(
-            task_id,
-            |record| record.user_id == user_id && record.status.is_active(),
-            |record| {
-                let checkpoint = touch_checkpoint_at(
-                    record.checkpoint.as_ref(),
-                    "cancelled",
-                    Some(record.progress),
-                    Some("任务已取消"),
-                    Some(&json!({"error": "用户取消"})),
-                    now,
-                );
-                record.status = TaskStatus::Cancelled;
-                record.message = "任务已取消".into();
-                record.completed_at = Some(now);
-                record.updated_at = now;
-                record.checkpoint = Some(checkpoint);
-            },
-        )
+        .control_update(task_id, user_id, UserChange::Cancel)
         .await
 }
 
@@ -1924,17 +1731,7 @@ pub(crate) async fn cancel_task_runtime(
     };
     global_cooperative_cancellation_registry()
         .cancel(CooperativeCancellationScope::BackgroundTask, task_id);
-    let event = TaskEvent {
-        event_type: "cancelled".into(),
-        task_id: Some(task_id.to_string()),
-        message: Some("任务已取消".into()),
-        progress: None,
-        status: Some("cancelled".into()),
-        content: None,
-        data: None,
-        error: None,
-    };
-    stream_hub.fanout_terminal(task_id, &event).await;
+    stream_hub.fanout_state(&updated).await;
     Ok(Some(updated))
 }
 
@@ -2009,48 +1806,14 @@ pub async fn update_workflow_state(
     Json(update): Json<TaskWorkflowUpdate>,
 ) -> impl IntoResponse {
     let update_result = registry
-        .control_update(
-            &task_id,
-            |r| r.user_id == claims.sub && r.status.is_active(),
-            |r| {
-                if let Some(sc) = &update.stage_code {
-                    r.stage_code = Some(sc.clone());
-                }
-                if let Some(em) = &update.execution_mode {
-                    r.execution_mode = em.clone();
-                }
-                if let Some(ws) = &update.workflow_scope {
-                    r.workflow_scope = Some(ws.clone());
-                }
-                if let Some(msg) = &update.message {
-                    r.message = msg.clone();
-                }
-                if let Some(prog) = update.progress {
-                    r.progress = prog.clamp(0, 100);
-                }
-                if let Some(cp) = &update.checkpoint {
-                    r.checkpoint = Some(cp.clone());
-                }
-                r.updated_at = Utc::now();
-            },
-        )
+        .control_update(&task_id, &claims.sub, UserChange::Workflow(update))
         .await;
 
     let Ok(updated) = update_result else {
         return shared::unavailable();
     };
     if let Some(updated) = updated {
-        let event = TaskEvent {
-            event_type: "progress".into(),
-            task_id: Some(task_id.clone()),
-            message: Some(updated.message.clone()),
-            progress: Some(updated.progress),
-            status: Some(updated.status.to_string()),
-            content: None,
-            data: None,
-            error: None,
-        };
-        stream_hub.fanout(&task_id, &event).await;
+        stream_hub.fanout_state(&updated).await;
 
         return (StatusCode::OK, Json(compatible_task_payload(&updated))).into_response();
     }
@@ -2173,16 +1936,17 @@ mod tests {
     use super::channel::{run_channel_task, sync_channel_state_to_task};
     use super::{
         adapt_character_generation_task_request, adapt_organization_generation_task_request,
-        build_background_tasks_route_owner_contract, build_connected_task_event,
-        build_missing_task_payload, build_task_list_response, cancel_active_task, cancel_task,
-        compatible_task_payload, complete_task, enrich_task_payload, execute_task, fail_task,
-        map_task_list_query_request_error, mark_task_running, next_task_stream_data,
+        apply_worker_change, build_background_tasks_route_owner_contract,
+        build_connected_task_event, build_missing_task_payload, build_task_list_response,
+        cancel_active_task, cancel_task, compatible_task_payload, enrich_task_payload,
+        execute_task, map_task_list_query_request_error, next_task_stream_data,
         normalize_task_statuses_query, novel_book_autopilot_completion_message,
         prepare_task_execution_payload, spawn_task_execution, subscribe_task_with_latest_snapshot,
         task_type_allows_empty_project, wait_for_task_not_before, TaskExecutorDependencies,
-        TaskListQueryRequestError, TaskListRequest, TaskStreamState, BACKGROUND_TASKS_CANCEL_ROUTE,
-        BACKGROUND_TASKS_DETAIL_ROUTE, BACKGROUND_TASKS_LIST_CREATE_ROUTE,
-        BACKGROUND_TASKS_STREAM_ROUTE, BACKGROUND_TASKS_WORKFLOW_STATE_ROUTE,
+        TaskListQueryRequestError, TaskListRequest, TaskStreamState, WorkerChange,
+        BACKGROUND_TASKS_CANCEL_ROUTE, BACKGROUND_TASKS_DETAIL_ROUTE,
+        BACKGROUND_TASKS_LIST_CREATE_ROUTE, BACKGROUND_TASKS_STREAM_ROUTE,
+        BACKGROUND_TASKS_WORKFLOW_STATE_ROUTE,
     };
     use crate::models::{autopilot_invocation_audit, project};
     use crate::services::accounts::auth::Claims;
@@ -2878,7 +2642,13 @@ mod tests {
         let cancel_barrier = barrier.clone();
         let mark_future = async {
             mark_barrier.wait().await;
-            mark_task_running(&registry, &stream_hub, "task-1", "任务已开始执行").await
+            apply_worker_change(
+                &registry,
+                &stream_hub,
+                "task-1",
+                WorkerChange::Start("任务已开始执行"),
+            )
+            .await
         };
         let cancel_future = async {
             cancel_barrier.wait().await;
@@ -2906,7 +2676,13 @@ mod tests {
             Some("cancelled")
         );
         assert!(
-            !mark_task_running(&registry, &stream_hub, "task-1", "不应重新运行").await,
+            !apply_worker_change(
+                &registry,
+                &stream_hub,
+                "task-1",
+                WorkerChange::Start("不应重新运行")
+            )
+            .await,
             "cancelled task must remain terminal after concurrent admission"
         );
         if running_admitted {
@@ -2941,18 +2717,32 @@ mod tests {
         let mut receiver = stream_hub.subscribe("task-1").await;
 
         assert!(
-            !mark_task_running(&registry, &stream_hub, "task-1", "不应重新运行").await,
+            !apply_worker_change(
+                &registry,
+                &stream_hub,
+                "task-1",
+                WorkerChange::Start("不应重新运行")
+            )
+            .await,
             "cancelled task must not be admitted for execution"
         );
-        complete_task(
+        apply_worker_change(
             &registry,
             &stream_hub,
             "task-1",
-            json!({"late": "result"}),
-            Some("不应完成".to_string()),
+            WorkerChange::Complete {
+                result: json!({"late": "result"}),
+                message: Some("不应完成".to_string()),
+            },
         )
         .await;
-        fail_task(&registry, &stream_hub, "task-1", "不应失败").await;
+        apply_worker_change(
+            &registry,
+            &stream_hub,
+            "task-1",
+            WorkerChange::Fail("不应失败"),
+        )
+        .await;
 
         assert!(
             matches!(
@@ -2992,18 +2782,32 @@ mod tests {
         registry.insert(recovered).await;
 
         assert!(
-            !mark_task_running(&registry, &stream_hub, "task-1", "不应重新运行").await,
+            !apply_worker_change(
+                &registry,
+                &stream_hub,
+                "task-1",
+                WorkerChange::Start("不应重新运行")
+            )
+            .await,
             "recovered failed task must not be admitted for execution"
         );
-        complete_task(
+        apply_worker_change(
             &registry,
             &stream_hub,
             "task-1",
-            json!({"late": "result"}),
-            Some("不应完成".to_string()),
+            WorkerChange::Complete {
+                result: json!({"late": "result"}),
+                message: Some("不应完成".to_string()),
+            },
         )
         .await;
-        fail_task(&registry, &stream_hub, "task-1", "不应覆盖恢复诊断").await;
+        apply_worker_change(
+            &registry,
+            &stream_hub,
+            "task-1",
+            WorkerChange::Fail("不应覆盖恢复诊断"),
+        )
+        .await;
 
         let unchanged = registry.get("task-1").await.expect("task should remain");
         assert_eq!(unchanged.status, TaskStatus::Failed);
@@ -3042,12 +2846,14 @@ mod tests {
         assert_eq!(active.completed_at, None);
         assert_eq!(active.result, None);
 
-        complete_task(
+        apply_worker_change(
             &registry,
             &stream_hub,
             "task-1",
-            result.clone(),
-            Some("任务执行完成".to_string()),
+            WorkerChange::Complete {
+                result: result.clone(),
+                message: Some("任务执行完成".to_string()),
+            },
         )
         .await;
 
@@ -3387,12 +3193,14 @@ mod tests {
         let authorized_record = task_record();
         registry.insert(authorized_record.clone()).await;
 
-        complete_task(
+        apply_worker_change(
             &registry,
             &stream_hub,
             "task-1",
-            json!({"chapter": "done"}),
-            Some("任务执行完成".to_string()),
+            WorkerChange::Complete {
+                result: json!({"chapter": "done"}),
+                message: Some("任务执行完成".to_string()),
+            },
         )
         .await;
 

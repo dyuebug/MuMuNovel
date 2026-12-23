@@ -53,7 +53,10 @@ $GatewaySmokeScript = Join-Path $PSScriptRoot "backend\tools\run_strangler_gatew
 $GatewaySmokeOutputPath = Join-Path $PSScriptRoot "tmp\smoke\tmp_strangler_gateway_smoke_latest.json"
 $GatewaySmokeManifestPath = Join-Path $PSScriptRoot "deploy\strangler-gateway-probes.json"
 $FrontendDirectory = Join-Path $PSScriptRoot "frontend"
+$FrontendOutputDirectory = Join-Path $PSScriptRoot "backend\static"
+$FrontendBuildStatePath = Join-Path $LogDirectory "frontend-build-state.json"
 $Utf8NoBomEncoding = [System.Text.UTF8Encoding]::new($false)
+. (Join-Path $PSScriptRoot 'deploy\frontend-build-cache.ps1')
 
 function Initialize-LogFile {
     New-Item -ItemType Directory -Force -Path $LogDirectory | Out-Null
@@ -263,6 +266,22 @@ function Build-FrontendAssets {
         throw 'Neither npm nor pnpm was found on PATH.'
     }
 
+    if (-not [string]::IsNullOrWhiteSpace($env:VITE_OUT_DIR)) {
+        $configuredOutput = if ([System.IO.Path]::IsPathRooted($env:VITE_OUT_DIR)) {
+            [System.IO.Path]::GetFullPath($env:VITE_OUT_DIR)
+        } else {
+            [System.IO.Path]::GetFullPath((Join-Path $FrontendDirectory $env:VITE_OUT_DIR))
+        }
+        if ($configuredOutput.TrimEnd('\', '/') -ne $FrontendOutputDirectory.TrimEnd('\', '/')) {
+            throw 'VITE_OUT_DIR must point to backend/static for deployment. Clear it or use ../backend/static.'
+        }
+    }
+    $snapshot = Get-FrontendBuildSnapshot -FrontendDirectory $FrontendDirectory -OutputDirectory $FrontendOutputDirectory
+    # A failed or interrupted build must invalidate the previous success state.
+    if (Test-Path -LiteralPath $FrontendBuildStatePath) {
+        Remove-Item -LiteralPath $FrontendBuildStatePath
+    }
+
     Push-Location $FrontendDirectory
     try {
         if ($npm -eq 'npm') {
@@ -274,31 +293,8 @@ function Build-FrontendAssets {
     finally {
         Pop-Location
     }
-}
-
-function Get-ChangedPathList {
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-LogLine "git command not found; frontend change detection disabled."
-        return @()
-    }
-
-    $captured = @()
-    & git -C $PSScriptRoot status --porcelain=v1 | Tee-Object -Variable captured | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-LogLine "git status failed; frontend change detection disabled."
-        return @()
-    }
-
-    $paths = @()
-    foreach ($line in $captured) {
-        if ([string]::IsNullOrWhiteSpace($line) -or $line.Length -lt 4) { continue }
-        $path = $line.Substring(3).Trim()
-        if ($path.Contains(" -> ")) {
-            $path = ($path -split " -> ", 2)[1].Trim()
-        }
-        $paths += ($path -replace '\\', '/')
-    }
-    return $paths
+    Save-FrontendBuildCache -FrontendDirectory $FrontendDirectory -OutputDirectory $FrontendOutputDirectory `
+        -StatePath $FrontendBuildStatePath -ExpectedInputHash $snapshot.InputHash
 }
 
 function Resolve-FrontendBuildDecision {
@@ -320,31 +316,15 @@ function Resolve-FrontendBuildDecision {
         }
     }
 
-    $changedPaths = Get-ChangedPathList
-    $frontendChangedPaths = @($changedPaths | Where-Object {
-        $_ -like "frontend/*" -or $_ -like "backend/static/*"
-    })
-
-    if ($frontendChangedPaths.Count -gt 0) {
-        return [pscustomobject]@{
-            ShouldBuild = $true
-            Reason = "detected changed frontend/static path: $($frontendChangedPaths[0])"
-            DetectedPaths = $frontendChangedPaths
-        }
-    }
-
-    return [pscustomobject]@{
-        ShouldBuild = $false
-        Reason = "no changed frontend/static paths detected"
-        DetectedPaths = @()
-    }
+    return Get-FrontendBuildCacheDecision -FrontendDirectory $FrontendDirectory `
+        -OutputDirectory $FrontendOutputDirectory -StatePath $FrontendBuildStatePath
 }
 
 function Confirm-FrontendBuild {
     param([string[]]$DetectedPaths)
 
     Write-Host ""
-    Write-Host "Detected frontend/static changes:" -ForegroundColor Yellow
+    Write-Host "Frontend rebuild required. Checking these paths:" -ForegroundColor Yellow
     foreach ($path in ($DetectedPaths | Select-Object -First 8)) {
         Write-Host "  $path" -ForegroundColor DarkYellow
     }
@@ -451,7 +431,6 @@ Write-LogLine "Frontend build decision: $($frontendBuildDecision.ShouldBuild) ($
 
 if (
     $frontendBuildDecision.ShouldBuild -and
-    $frontendBuildDecision.Reason.StartsWith("detected changed frontend/static path:") -and
     -not $BuildFrontend -and
     -not $SkipFrontendBuild -and
     $ShouldPauseOnExit

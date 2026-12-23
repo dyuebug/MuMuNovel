@@ -1,9 +1,9 @@
 use std::{collections::HashMap, fmt, future::Future};
 
+use crate::services::generation::stream::{collect_text, CollectedText, StreamError};
 use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use serde_json::Value;
-use tokio_stream::StreamExt;
 
 use crate::{
     ai::service::AIService,
@@ -51,12 +51,7 @@ impl GeneratedFoundation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FoundationGenerationProgress {
-    pub message: String,
-    pub progress: u32,
-    pub status: &'static str,
-}
+pub(crate) use crate::services::generation::stream::ProgressUpdate as FoundationGenerationProgress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FoundationGenerationError {
@@ -187,53 +182,29 @@ where
         }
         emit_progress(&mut on_progress, "生成基础设定中...", 20, "processing").await?;
 
-        let mut accumulated_text = String::new();
-        let mut chunk_count = 0u64;
-        let mut provider_failed = false;
-        let mut stream =
-            ai_service.generate_text_stream(prompt.clone(), configured_system_prompt.clone(), None);
-
-        while let Some(chunk_result) = stream.next().await {
-            ensure_not_cancelled(cancellation_token)?;
-            match chunk_result {
-                Ok(chunk) => {
-                    if let Some(reasoning) =
-                        chunk.reasoning_content.filter(|value| !value.is_empty())
-                    {
-                        on_reasoning(reasoning)
-                            .await
-                            .map_err(|_| FoundationGenerationError::Observer)?;
-                    }
-                    if let Some(content) = chunk.content.filter(|value| !value.is_empty()) {
-                        accumulated_text.push_str(&content);
-                        on_content(content)
-                            .await
-                            .map_err(|_| FoundationGenerationError::Observer)?;
-                        chunk_count += 1;
-                        if chunk_count.is_multiple_of(10) {
-                            let char_bonus = (accumulated_text.chars().count() as f64
-                                / ESTIMATED_FOUNDATION_OUTPUT_CHARS as f64
-                                * 60.0) as u32;
-                            emit_progress(
-                                &mut on_progress,
-                                &format!(
-                                    "生成基础设定中... ({}字符)",
-                                    accumulated_text.chars().count()
-                                ),
-                                (20 + char_bonus).clamp(20, 80),
-                                "processing",
-                            )
-                            .await?;
-                        }
-                    }
-                    if chunk.done {
-                        break;
-                    }
-                }
-                Err(_) => provider_failed = true,
-            }
-        }
-
+        let CollectedText {
+            text: accumulated_text,
+            provider_failed,
+        } = collect_text(
+            ai_service.generate_text_stream(prompt.clone(), configured_system_prompt.clone(), None),
+            cancellation_token,
+            &mut on_content,
+            &mut on_reasoning,
+            |chars| {
+                on_progress(FoundationGenerationProgress::writing(
+                    "生成基础设定中...",
+                    chars,
+                    ESTIMATED_FOUNDATION_OUTPUT_CHARS,
+                    20,
+                    60,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            StreamError::Cancelled => FoundationGenerationError::Cancelled,
+            StreamError::Observer => FoundationGenerationError::Observer,
+        })?;
         if accumulated_text.trim().is_empty() {
             last_failure = if provider_failed {
                 FoundationGenerationError::Provider

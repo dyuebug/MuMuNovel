@@ -1,0 +1,721 @@
+{
+  "environment": {
+    "lab": "Windows, PostgreSQL 16.13, synthetic, loopback model",
+    "profile_users": 8,
+    "profile_steps": 30,
+    "archive_chapters": 30000,
+    "completed_batches": 50000,
+    "profile_business_pool": 16,
+    "profile_model_pool": 8,
+    "instances": 2,
+    "model_delay_ms": 200
+  },
+  "builds": {
+    "before": {
+      "revision": "20261221_shared_tasks",
+      "migration_repeat": "no-op",
+      "preflight_exit": 0,
+      "binary_sha256": "d020cccaa4c637b5863e201e2d89632a8f462d7c3f3588fafe8e0cf837568adf",
+      "index_sha256": "f94ce6a01f769e3d0b02069bb95e6a0a685224de20d2a52a7f73a46dedfd9f28",
+      "postgres": "16.13 (Debian 16.13-1.pgdg13+1)"
+    },
+    "after": {
+      "revision": "20261222_runtime_indexes",
+      "migration_repeat": "no-op",
+      "preflight_exit": 0,
+      "binary_sha256": "d0dba02be35c75deed4d817ca7d1cbf63c92f7695207491ac22abc1b69cff653",
+      "index_sha256": "f94ce6a01f769e3d0b02069bb95e6a0a685224de20d2a52a7f73a46dedfd9f28",
+      "postgres": "16.13 (Debian 16.13-1.pgdg13+1)"
+    }
+  },
+  "runs": [
+    {
+      "file": "database-20261222T143001162337Z.json",
+      "build": "before",
+      "stage": {
+        "users": 8,
+        "requests": 1680,
+        "http_errors": 0,
+        "journey_errors": [],
+        "model_calls": 80,
+        "requests_per_second": 336.12,
+        "db_peak_sessions": 29,
+        "db_peak_active": 2,
+        "p95_ms": {
+          "edit": 51.418,
+          "polish": 388.453
+        }
+      },
+      "plans": {
+        "batch_active": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 50000,
+          "blocks": 770,
+          "execution_ms": 3.224
+        },
+        "chapter_list": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 30085,
+          "blocks": 498,
+          "execution_ms": 1.888
+        },
+        "chapter_range": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 30092,
+          "blocks": 498,
+          "execution_ms": 0.932
+        }
+      },
+      "blocking": {
+        "chapter": {
+          "wait_event": "transactionid",
+          "request_ms": 172.0,
+          "status": 200,
+          "observed_ms": null
+        },
+        "admission": {
+          "wait_event": "advisory",
+          "request_ms": 141.0,
+          "status": 201,
+          "observed_ms": null
+        }
+      },
+      "database": null,
+      "sql": [
+        {
+          "area": "chapters",
+          "operation": "SELECT",
+          "calls": 960,
+          "total_ms": 474.892,
+          "mean_ms": 0.4947,
+          "blocks": 122507
+        },
+        {
+          "area": "admission_lock",
+          "operation": "SELECT",
+          "calls": 80,
+          "total_ms": 171.577,
+          "mean_ms": 2.1447,
+          "blocks": 0
+        }
+      ]
+    },
+    {
+      "file": "database-20261222T143014608963Z.json",
+      "build": "after",
+      "stage": {
+        "users": 8,
+        "requests": 1680,
+        "http_errors": 0,
+        "journey_errors": [],
+        "model_calls": 80,
+        "requests_per_second": 341.88,
+        "db_peak_sessions": 26,
+        "db_peak_active": 2,
+        "p95_ms": {
+          "edit": 48.437,
+          "polish": 404.303
+        }
+      },
+      "plans": {
+        "batch_active": {
+          "scan": "Index Only Scan",
+          "index": "ix_batch_generation_active",
+          "removed": 0,
+          "blocks": 1,
+          "execution_ms": 0.016
+        },
+        "chapter_list": {
+          "scan": "Index Scan",
+          "index": "ix_chapters_project_number",
+          "removed": 0,
+          "blocks": 4,
+          "execution_ms": 0.019
+        },
+        "chapter_range": {
+          "scan": "Index Scan",
+          "index": "ix_chapters_project_number",
+          "removed": 0,
+          "blocks": 4,
+          "execution_ms": 0.01
+        }
+      },
+      "blocking": {
+        "chapter": {
+          "wait_event": "transactionid",
+          "request_ms": 172.0,
+          "status": 200,
+          "observed_ms": 154
+        },
+        "admission": {
+          "wait_event": "advisory",
+          "request_ms": 140.0,
+          "status": 201,
+          "observed_ms": 132
+        }
+      },
+      "database": {
+        "admission": {
+          "chapter": {
+            "calls": 0,
+            "max_us": 0,
+            "total_us": 0
+          },
+          "task": {
+            "calls": 81,
+            "max_us": 135798,
+            "total_us": 362204
+          }
+        },
+        "budget": {
+          "available": 97,
+          "business": 16,
+          "headroom": 47,
+          "instances": 2,
+          "listener": 1,
+          "model": 8,
+          "per_instance": 25,
+          "planned": 50
+        },
+        "lock_waiters": 0,
+        "oldest_wait_ms": 0,
+        "sessions": 26
+      },
+      "sql": [
+        {
+          "area": "chapters",
+          "operation": "SELECT",
+          "calls": 960,
+          "total_ms": 40.084,
+          "mean_ms": 0.0418,
+          "blocks": 5568
+        },
+        {
+          "area": "admission_lock",
+          "operation": "SELECT",
+          "calls": 80,
+          "total_ms": 177.646,
+          "mean_ms": 2.2206,
+          "blocks": 0
+        }
+      ]
+    },
+    {
+      "file": "database-20261222T143028500704Z.json",
+      "build": "after",
+      "stage": {
+        "users": 8,
+        "requests": 1680,
+        "http_errors": 0,
+        "journey_errors": [],
+        "model_calls": 80,
+        "requests_per_second": 340.81,
+        "db_peak_sessions": 27,
+        "db_peak_active": 1,
+        "p95_ms": {
+          "edit": 53.243,
+          "polish": 383.076
+        }
+      },
+      "plans": {
+        "batch_active": {
+          "scan": "Index Only Scan",
+          "index": "ix_batch_generation_active",
+          "removed": 0,
+          "blocks": 1,
+          "execution_ms": 0.015
+        },
+        "chapter_list": {
+          "scan": "Index Scan",
+          "index": "ix_chapters_project_number",
+          "removed": 0,
+          "blocks": 4,
+          "execution_ms": 0.024
+        },
+        "chapter_range": {
+          "scan": "Index Scan",
+          "index": "ix_chapters_project_number",
+          "removed": 0,
+          "blocks": 4,
+          "execution_ms": 0.012
+        }
+      },
+      "blocking": {
+        "chapter": {
+          "wait_event": "transactionid",
+          "request_ms": 156.0,
+          "status": 200,
+          "observed_ms": 150
+        },
+        "admission": {
+          "wait_event": "advisory",
+          "request_ms": 141.0,
+          "status": 201,
+          "observed_ms": 133
+        }
+      },
+      "database": {
+        "admission": {
+          "chapter": {
+            "calls": 0,
+            "max_us": 0,
+            "total_us": 0
+          },
+          "task": {
+            "calls": 81,
+            "max_us": 136903,
+            "total_us": 278302
+          }
+        },
+        "budget": {
+          "available": 97,
+          "business": 16,
+          "headroom": 47,
+          "instances": 2,
+          "listener": 1,
+          "model": 8,
+          "per_instance": 25,
+          "planned": 50
+        },
+        "lock_waiters": 0,
+        "oldest_wait_ms": 0,
+        "sessions": 27
+      },
+      "sql": [
+        {
+          "area": "chapters",
+          "operation": "SELECT",
+          "calls": 960,
+          "total_ms": 42.431,
+          "mean_ms": 0.0442,
+          "blocks": 5549
+        },
+        {
+          "area": "admission_lock",
+          "operation": "SELECT",
+          "calls": 80,
+          "total_ms": 90.762,
+          "mean_ms": 1.1345,
+          "blocks": 0
+        }
+      ]
+    },
+    {
+      "file": "database-20261222T143041918983Z.json",
+      "build": "before",
+      "stage": {
+        "users": 8,
+        "requests": 1680,
+        "http_errors": 0,
+        "journey_errors": [],
+        "model_calls": 80,
+        "requests_per_second": 332.84,
+        "db_peak_sessions": 27,
+        "db_peak_active": 2,
+        "p95_ms": {
+          "edit": 60.262,
+          "polish": 386.556
+        }
+      },
+      "plans": {
+        "batch_active": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 50000,
+          "blocks": 770,
+          "execution_ms": 3.107
+        },
+        "chapter_list": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 30085,
+          "blocks": 498,
+          "execution_ms": 1.878
+        },
+        "chapter_range": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 30092,
+          "blocks": 498,
+          "execution_ms": 0.959
+        }
+      },
+      "blocking": {
+        "chapter": {
+          "wait_event": "transactionid",
+          "request_ms": 156.0,
+          "status": 200,
+          "observed_ms": null
+        },
+        "admission": {
+          "wait_event": "advisory",
+          "request_ms": 141.0,
+          "status": 201,
+          "observed_ms": null
+        }
+      },
+      "database": null,
+      "sql": [
+        {
+          "area": "chapters",
+          "operation": "SELECT",
+          "calls": 960,
+          "total_ms": 499.29,
+          "mean_ms": 0.5201,
+          "blocks": 122600
+        },
+        {
+          "area": "admission_lock",
+          "operation": "SELECT",
+          "calls": 80,
+          "total_ms": 170.083,
+          "mean_ms": 2.126,
+          "blocks": 0
+        }
+      ]
+    },
+    {
+      "file": "database-20261222T143055828793Z.json",
+      "build": "before",
+      "stage": {
+        "users": 8,
+        "requests": 1680,
+        "http_errors": 0,
+        "journey_errors": [],
+        "model_calls": 80,
+        "requests_per_second": 337.0,
+        "db_peak_sessions": 28,
+        "db_peak_active": 3,
+        "p95_ms": {
+          "edit": 48.178,
+          "polish": 382.392
+        }
+      },
+      "plans": {
+        "batch_active": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 50000,
+          "blocks": 770,
+          "execution_ms": 3.111
+        },
+        "chapter_list": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 30085,
+          "blocks": 498,
+          "execution_ms": 1.989
+        },
+        "chapter_range": {
+          "scan": "Seq Scan",
+          "index": null,
+          "removed": 30092,
+          "blocks": 498,
+          "execution_ms": 0.969
+        }
+      },
+      "blocking": {
+        "chapter": {
+          "wait_event": "transactionid",
+          "request_ms": 156.0,
+          "status": 200,
+          "observed_ms": null
+        },
+        "admission": {
+          "wait_event": "advisory",
+          "request_ms": 141.0,
+          "status": 201,
+          "observed_ms": null
+        }
+      },
+      "database": null,
+      "sql": [
+        {
+          "area": "chapters",
+          "operation": "SELECT",
+          "calls": 960,
+          "total_ms": 450.489,
+          "mean_ms": 0.4693,
+          "blocks": 122650
+        },
+        {
+          "area": "admission_lock",
+          "operation": "SELECT",
+          "calls": 80,
+          "total_ms": 132.839,
+          "mean_ms": 1.6605,
+          "blocks": 0
+        }
+      ]
+    },
+    {
+      "file": "database-20261222T143108898580Z.json",
+      "build": "after",
+      "stage": {
+        "users": 8,
+        "requests": 1680,
+        "http_errors": 0,
+        "journey_errors": [],
+        "model_calls": 80,
+        "requests_per_second": 340.27,
+        "db_peak_sessions": 27,
+        "db_peak_active": 1,
+        "p95_ms": {
+          "edit": 51.543,
+          "polish": 379.31
+        }
+      },
+      "plans": {
+        "batch_active": {
+          "scan": "Index Only Scan",
+          "index": "ix_batch_generation_active",
+          "removed": 0,
+          "blocks": 1,
+          "execution_ms": 0.017
+        },
+        "chapter_list": {
+          "scan": "Index Scan",
+          "index": "ix_chapters_project_number",
+          "removed": 0,
+          "blocks": 4,
+          "execution_ms": 0.019
+        },
+        "chapter_range": {
+          "scan": "Index Scan",
+          "index": "ix_chapters_project_number",
+          "removed": 0,
+          "blocks": 4,
+          "execution_ms": 0.009
+        }
+      },
+      "blocking": {
+        "chapter": {
+          "wait_event": "transactionid",
+          "request_ms": 156.0,
+          "status": 200,
+          "observed_ms": 149
+        },
+        "admission": {
+          "wait_event": "advisory",
+          "request_ms": 141.0,
+          "status": 201,
+          "observed_ms": 132
+        }
+      },
+      "database": {
+        "admission": {
+          "chapter": {
+            "calls": 0,
+            "max_us": 0,
+            "total_us": 0
+          },
+          "task": {
+            "calls": 81,
+            "max_us": 134995,
+            "total_us": 270159
+          }
+        },
+        "budget": {
+          "available": 97,
+          "business": 16,
+          "headroom": 47,
+          "instances": 2,
+          "listener": 1,
+          "model": 8,
+          "per_instance": 25,
+          "planned": 50
+        },
+        "lock_waiters": 0,
+        "oldest_wait_ms": 0,
+        "sessions": 27
+      },
+      "sql": [
+        {
+          "area": "chapters",
+          "operation": "SELECT",
+          "calls": 960,
+          "total_ms": 41.738,
+          "mean_ms": 0.0435,
+          "blocks": 5563
+        },
+        {
+          "area": "admission_lock",
+          "operation": "SELECT",
+          "calls": 80,
+          "total_ms": 81.878,
+          "mean_ms": 1.0235,
+          "blocks": 0
+        }
+      ]
+    }
+  ],
+  "alerts": {
+    "wait_event": "transactionid",
+    "request_ms": 4641.0,
+    "status": 200,
+    "observed_ms": 4629,
+    "point": {
+      "alerts": [
+        "数据库连接预算超配",
+        "数据库锁等待超过一秒"
+      ],
+      "at": "2026-12-22T14:31:29.835229900Z",
+      "batches": 0,
+      "conflicts": 0,
+      "errors": 0,
+      "lock_waiters": 1,
+      "model": 0,
+      "oldest_wait_ms": 4505,
+      "pool_active": 1,
+      "pool_total": 3,
+      "rejected": 0,
+      "tasks": 0,
+      "waiting": 0
+    },
+    "budget": {
+      "available": 97,
+      "business": 50,
+      "headroom": -53,
+      "instances": 2,
+      "listener": 1,
+      "model": 24,
+      "per_instance": 75,
+      "planned": 150
+    },
+    "remaining": 0
+  },
+  "migration_checks": {
+    "conflicting_index_exit": 1,
+    "rollback_head": "20261221_shared_tasks",
+    "concurrent_exit": [
+      0,
+      0
+    ],
+    "concurrent_noop_count": 1,
+    "indexes": 2,
+    "fixture_preserved": true,
+    "repeat_noop": true,
+    "alembic_step_indexes_down_up": [
+      0,
+      2
+    ]
+  },
+  "browser": {
+    "chapter_counts": true,
+    "draft_after_reload": true,
+    "stale_write": 409,
+    "manual_merge": true,
+    "capacity": {
+      "pool": {
+        "active": 0,
+        "idle": 4,
+        "total": 4
+      },
+      "active": 2,
+      "status": 429,
+      "scope": "user"
+    },
+    "sse": [
+      "connected",
+      "result",
+      "done"
+    ],
+    "auto_refresh": true,
+    "database_budget": true,
+    "history": true,
+    "mobile": true,
+    "passed": true,
+    "chromium": "147.0.7727.15",
+    "response_count": 25,
+    "chapter_puts": [
+      200,
+      409,
+      200
+    ]
+  },
+  "safety": {
+    "passed": true,
+    "database": {
+      "admission": {
+        "chapter": {
+          "calls": 3,
+          "max_us": 454,
+          "total_us": 1287
+        },
+        "task": {
+          "calls": 12,
+          "max_us": 3671,
+          "total_us": 10182
+        }
+      },
+      "budget": {
+        "available": 97,
+        "business": 20,
+        "headroom": 51,
+        "instances": 2,
+        "listener": 1,
+        "model": 2,
+        "per_instance": 23,
+        "planned": 46
+      },
+      "lock_waiters": 0,
+      "oldest_wait_ms": 0,
+      "sessions": 13
+    },
+    "history": {
+      "restored": true,
+      "background_samples": 2
+    },
+    "peer_patch_to_sse_p95_ms": 7.2
+  },
+  "release": {
+    "utc": "2026-12-22T14:32:07.358393+00:00",
+    "config": {
+      "levels": [
+        20
+      ],
+      "steps": 270,
+      "chapters": 12,
+      "model_delay_ms": 200
+    },
+    "functional_pass": true,
+    "performance_gate": "baseline_only",
+    "browser": {
+      "chromium": "147.0.7727.15",
+      "login": true,
+      "chapter_reload": true
+    },
+    "takeover_seconds": 31.549,
+    "database": {
+      "completed": 1820,
+      "cancelled": 1,
+      "word_count_mismatch": 0,
+      "residual_leases_or_replays": 0
+    },
+    "local_recovery": {
+      "completed_preserved": true,
+      "pending": "restart_required",
+      "post_restore_polish": true
+    },
+    "events_excluded": true,
+    "backup_restore": true,
+    "final_probes": true,
+    "stage": {
+      "users": 20,
+      "requests": 37800,
+      "http_errors": 0,
+      "journey_errors": [],
+      "model_calls": 1800,
+      "requests_per_second": 825.67,
+      "db_peak_sessions": 43,
+      "db_peak_active": 3,
+      "p95_ms": {
+        "edit": 69.116,
+        "polish": 386.5
+      }
+    }
+  }
+}

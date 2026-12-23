@@ -98,7 +98,7 @@ Rust、Python 默认读模型和运维探针采用[同一组样本](../../backen
 
 | 范围 | 调用方、输入和保留原因 |
 | --- | --- |
-| [历史迁移](../../backend/alembic/postgres/) 与 [migrator_app](../../backend/migrator_app/) | 28 个修订和 env.py 维护历史 PostgreSQL 图，25 个迁移应用文件提供模型等支持。工具测试核对模型注册、人工决策迁移和项目字数回填与 Rust 修订及 SQL 的一致性。严禁以 Rust 新库初始化成功代替旧库升级验证。 |
+| [历史迁移](../../backend/alembic/postgres/) 与 [migrator_app](../../backend/migrator_app/) | 30 个修订和 env.py 维护历史 PostgreSQL 图，25 个迁移应用文件提供模型等支持。工具测试核对模型注册、人工决策迁移和项目字数回填与 Rust 修订及 SQL 的一致性。严禁以 Rust 新库初始化成功代替旧库升级验证。 |
 | [alembic_versioning.py](../../backend/tools/alembic_versioning.py) 与 [check_alembic_revision_health.py](../../backend/tools/check_alembic_revision_health.py) | 前者供 Alembic env 和健康检查使用，处理版本列容量等差异。后者由 [专项 CI](../../.github/workflows/alembic-revision-health.yml) 和 [PowerShell 入口](../../check-alembic-health.ps1) 调用，检查修订图。 |
 | [setup_postgres.py](../../backend/scripts/setup_postgres.py) | 独立初始化工具可创建用户、数据库、授权并更新环境文件，建表调用 Rust migration-executor。工具测试替换子进程核对命令。Compose 直接挂载 [init_postgres.sql](../../backend/scripts/init_postgres.sql) 并运行 Rust 迁移服务。 |
 | [run_strangler_gateway_smoke.py](../../backend/tools/run_strangler_gateway_smoke.py) | [部署](../../deploy-strangler.ps1#L55) 和[快速部署](../../redeploy-fast.ps1#L52) 调用，读取[探针清单](../../deploy/strangler-gateway-probes.json)。测试覆盖路由组、登录要求、字段提取和探针选择。Rust 单元测试无法替代经 Nginx 的检查。 |
@@ -119,7 +119,7 @@ Rust、Python 默认读模型和运维探针采用[同一组样本](../../backen
 | --- | --- | --- |
 | backend | `python -m pytest -p no:cacheprovider tests/test_tools` | 77 通过 |
 | backend | `python -m pytest -p no:cacheprovider tests/test_api tests/test_services` | 823 通过 |
-| backend | `python tools/check_alembic_revision_health.py` | 历史单头 `20260810_project_current_words_backfill`，后续追加 `20261221_shared_tasks` |
+| backend | `python tools/check_alembic_revision_health.py` | 历史单头 `20260810_project_current_words_backfill`，后续追加 `20261221_shared_tasks` 和 [`20261222_runtime_indexes`](rust-database-optimization.zh-CN.md) |
 | Rust | 使用本机已有测试可执行文件，按上表函数名从 `--list` 解析完整名称并用 `--exact` 运行 | 20 通过，0 忽略。随后重新编译并运行工作区测试，按表中函数名核对 20 项均通过。未验证线上服务 |
 
 复查时从仓库根目录运行 `git ls-files 'backend/*.py' 'backend-rs/*.py'`，核对文件名和类声明。解析 Python import、from import、延迟加载字符串并搜索 Rust、工作流与部署脚本中的路径。Rust 用例可用 `cargo test --locked --manifest-path backend-rs/Cargo.toml <函数名>` 逐项复测，确认实际命中数。动态拼接和仓库外调用无法靠静态引用完全排除。

@@ -1,6 +1,8 @@
 import { useCallback, useEffect } from 'react';
 import { Form, message } from 'antd';
-import { clearDraft, compareDraft, restoreDraft } from '../../../features/chapters/editorDraft';
+import { generatedEditorPatch } from '../../../features/chapters/editorGeneration';
+import type { GenerateChapterContentCompletionResult } from '../../../features/chapters/workflows/generationRuntime';
+import { clearDraft, compareDraft, keepDraft, restoreDraft } from '../../../features/chapters/editorDraft';
 import { submitChapterEditorUpdate } from '../../../features/chapters/editorSaveWorkflow';
 import { useChapterDialogSession } from '../../../features/chapters/hooks/useChapterDialogSession';
 import { silentRequestConfig } from '../../../services/core/httpClient';
@@ -52,6 +54,25 @@ export function useChapterEditor({
     setCurrentChapter(null);
   }, [cancelDetails, close, setChapterQualityMetrics, setCurrentChapter]);
 
+  const captureGenerationTarget = (id: string) => {
+    const base = useStore.getState().currentChapter;
+    return (result: GenerateChapterContentCompletionResult) => {
+      if (!base || base.id !== id || base.project_id !== projectId || useStore.getState().currentChapter !== base) return;
+      const patch = generatedEditorPatch(base, editorForm.getFieldsValue(true), result);
+      if (!patch) {
+        message.info('生成结果已就绪。当前草稿或章节版本已变化，请核对后再保存。');
+        return;
+      }
+      editorForm.setFieldsValue(patch);
+      if (result.content_source === 'chapter' && result.savedChapter) {
+        setCurrentChapter({ ...base, ...result.savedChapter });
+        clearDraft(base);
+      } else {
+        keepDraft(base, editorForm);
+      }
+    };
+  };
+
   const handleEditorSubmit = (values: ChapterUpdate) => save(async (session, isEditorCurrent) => {
     const chapter = useStore.getState().currentChapter;
     if (!chapter || chapter.id !== session.chapterId || !chapter.revision || !values.expected_revision) {
@@ -82,5 +103,5 @@ export function useChapterEditor({
     });
   });
 
-  return { editingId: chapterId, saving, editorForm, handleOpenEditor, handleCloseEditor, handleEditorSubmit };
+  return { editingId: chapterId, saving, editorForm, captureGenerationTarget, handleOpenEditor, handleCloseEditor, handleEditorSubmit };
 }

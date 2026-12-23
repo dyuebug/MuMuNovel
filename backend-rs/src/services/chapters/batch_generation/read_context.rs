@@ -1,3 +1,4 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use serde_json::{json, Value};
 
@@ -35,8 +36,7 @@ use self::stream_progress_owner::{
 };
 #[cfg(test)]
 use self::stream_state_owner::{
-    batch_generation_stream_connected_event_payload, batch_generation_stream_data_event,
-    batch_generation_stream_heartbeat_comment, batch_generation_stream_heartbeat_event,
+    batch_generation_stream_connected_event_payload,
     batch_generation_stream_task_not_found_event_payload,
     batch_generation_stream_timeout_event_payload,
     build_batch_generation_stream_state_from_task_and_snapshot,
@@ -58,8 +58,6 @@ pub(crate) use self::task_recovery_owner::{
 use crate::models::batch_generation_task;
 use crate::services::chapters::batch_generation::task_payload_base::build_chapter_batch_generation_task_payload_base_owner_contract;
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::build_chapter_generation_snapshot_owner_contract;
-
-const ACTIVE_BATCH_GENERATION_STATUSES: [&str; 2] = ["pending", "running"];
 
 pub(crate) fn build_batch_generation_read_context_owner_contract() -> Value {
     json!({
@@ -184,7 +182,7 @@ pub(crate) async fn load_owned_task(
 }
 
 pub(crate) fn active_batch_generation_statuses() -> [&'static str; 2] {
-    ACTIVE_BATCH_GENERATION_STATUSES
+    ChapterTaskStatus::ACTIVE
 }
 
 #[cfg(test)]
@@ -1604,7 +1602,7 @@ mod read_context_stream_tests {
     };
     use crate::models::{batch_generation_snapshot, batch_generation_task};
     use crate::services::chapters::batch_generation::task_payload_base::BatchGenerationQualityStatusContext;
-    use axum::response::sse::Event;
+    use crate::utils::generation::GenerationEvent;
     use serde_json::json;
 
     fn build_task(status: &str) -> batch_generation_task::Model {
@@ -1745,10 +1743,7 @@ mod read_context_stream_tests {
 
     #[test]
     fn should_build_python_compatible_stream_heartbeat_comment() {
-        assert_eq!(
-            super::batch_generation_stream_heartbeat_comment(),
-            "heartbeat"
-        );
+        assert_eq!(crate::utils::sse::HEARTBEAT_COMMENT, "heartbeat");
     }
 
     #[test]
@@ -1927,21 +1922,20 @@ mod read_context_stream_tests {
     #[test]
     fn should_resolve_stream_status_owner_contract() {
         assert_eq!(
-            BatchGenerationResolvedStreamStatus::from_status("completed").terminal_kind(None),
+            BatchGenerationResolvedStreamStatus::from_status("completed").terminal_kind(),
             Some(BatchGenerationStreamTerminalKind::Completed)
         );
         assert_eq!(
-            BatchGenerationResolvedStreamStatus::from_status("failed").terminal_kind(None),
+            BatchGenerationResolvedStreamStatus::from_status("failed").terminal_kind(),
             Some(BatchGenerationStreamTerminalKind::Failed)
         );
         assert_eq!(
-            BatchGenerationResolvedStreamStatus::from_status("cancelled").terminal_kind(None),
+            BatchGenerationResolvedStreamStatus::from_status("cancelled").terminal_kind(),
             Some(BatchGenerationStreamTerminalKind::Cancelled)
         );
         assert_eq!(
-            BatchGenerationResolvedStreamStatus::from_status("failed")
-                .terminal_kind(Some(&"自动修复后重试".to_string())),
-            Some(BatchGenerationStreamTerminalKind::Failed)
+            BatchGenerationResolvedStreamStatus::from_status("unknown").terminal_kind(),
+            None
         );
         assert_eq!(
             BatchGenerationResolvedStreamStatus::from_status("failed").event_status(),
@@ -1956,7 +1950,7 @@ mod read_context_stream_tests {
             "processing"
         );
         assert_eq!(
-            BatchGenerationResolvedStreamStatus::from_status("running").terminal_kind(None),
+            BatchGenerationResolvedStreamStatus::from_status("running").terminal_kind(),
             None
         );
         assert_eq!(
@@ -2201,10 +2195,7 @@ mod read_context_stream_tests {
 
         assert_eq!(task_not_found_payload["error"], "批量生成任务不存在");
         assert_eq!(timed_out_payload["code"], 408);
-        assert_eq!(
-            super::batch_generation_stream_heartbeat_comment(),
-            "heartbeat"
-        );
+        assert_eq!(crate::utils::sse::HEARTBEAT_COMMENT, "heartbeat");
     }
 
     fn build_snapshot() -> batch_generation_snapshot::Model {
@@ -2225,25 +2216,53 @@ mod read_context_stream_tests {
         }
     }
 
-    #[test]
-    fn should_build_stream_transport_events_from_owner_contract() {
-        let payload = json!({
-            "type": "progress",
-            "message": "处理中"
-        });
-        let data_event = super::batch_generation_stream_data_event(payload.clone());
-        let heartbeat_event = super::batch_generation_stream_heartbeat_event();
+    #[tokio::test]
+    async fn dropping_subscription_releases_its_reader_without_polling_again() {
+        use futures::StreamExt;
+        let reader = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&reader);
+        let stream = super::stream_state_owner::build_batch_generation_status_stream(
+            build_stream_state("running"),
+            move || {
+                let _ = &reader;
+                async { panic!("unexpected reload") }
+            },
+        );
+        let mut stream = Box::pin(stream);
+        assert!(
+            matches!(stream.next().await, Some(GenerationEvent::Payload(value)) if value["progress"] == 0)
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(GenerationEvent::Payload(_))
+        ));
+        assert!(weak.upgrade().is_some());
+        drop(stream);
+        assert!(weak.upgrade().is_none());
+    }
 
-        let data_debug = format!("{data_event:?}");
-        let heartbeat_debug = format!("{heartbeat_event:?}");
-        let expected_data_debug = format!("{:?}", Event::default().data(payload.to_string()));
-        let expected_heartbeat_debug = format!("{:?}", Event::default().comment("heartbeat"));
-
-        assert_eq!(data_debug, expected_data_debug);
-        assert_eq!(heartbeat_debug, expected_heartbeat_debug);
+    #[tokio::test]
+    async fn terminal_subscription_drains_initial_events_without_a_reload() {
+        use futures::StreamExt;
+        let state = BatchGenerationStreamState::from_task_state(build_task("completed"), None);
         assert_eq!(
-            super::batch_generation_stream_heartbeat_comment(),
-            "heartbeat"
+            state.terminal_kind,
+            Some(BatchGenerationStreamTerminalKind::Completed)
+        );
+        let expected = state.events();
+        let events: Vec<_> =
+            super::stream_state_owner::build_batch_generation_status_stream(state, || async {
+                panic!("terminal subscription reloaded")
+            })
+            .collect()
+            .await;
+        assert_eq!(events.len(), expected.len() + 1);
+        assert_eq!(
+            &events[1..],
+            expected
+                .into_iter()
+                .map(GenerationEvent::Payload)
+                .collect::<Vec<_>>()
         );
     }
 

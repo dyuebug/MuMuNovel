@@ -593,3 +593,76 @@ test.describe('tracked chapter analysis client', () => {
     expect(projections).toBe(0);
   });
 });
+
+test('chapter reads preserve the wire response, enforce task identity and project mode-specific checkpoints', async () => {
+  const updates: Parameters<ChapterSingleTaskTrackingOperations['syncChapterTask']>[0][] = [];
+  const status = buildBatchStatus({
+    batch_id: 'task', current_chapter_id: 'latest',
+    checkpoint: Object.freeze({ chapter_id: 'previous', attempt: 2 }),
+    terminal_reason: 'manual_review', review_required: true, can_resume: false,
+  });
+  const tracking: ChapterSingleTaskTrackingOperations = {
+    syncChapterTask(input) {
+      updates.push(input);
+      return { task_id: input.taskId, task_type: input.taskType, status: 'running', progress: 0, message: '' };
+    },
+    syncTaskUpdate: unexpected,
+  };
+  const single = createTrackedChapterSingleTaskApi({
+    createSingleGenerateTask: unexpected, getSingleGenerateTaskStatus: async () => status,
+    cancelSingleGenerateTask: unexpected, resumeSingleGenerateTask: unexpected,
+  }, tracking);
+  const batch = createTrackedChapterBatchTaskApi({
+    createBatchGenerateTask: unexpected, getBatchGenerateStatus: async () => status,
+    getActiveBatchGenerateTask: unexpected, listActiveTasks: unexpected,
+    cancelBatchGenerateTask: unexpected, resumeBatchGenerateTask: unexpected,
+  }, { ...tracking, syncActiveList: unexpected });
+
+  for (const read of [single.getSingleGenerateTaskStatus, batch.getBatchGenerateStatus]) {
+    expect(await read('different')).toBe(status);
+    expect(await read('task')).toBe(status);
+  }
+  expect(updates).toMatchObject([
+    { taskType: 'chapter_single_generate', checkpoint: { chapter_id: 'latest', attempt: 2 } },
+    { taskType: 'chapters_batch_generate', checkpoint: { chapter_id: 'previous', attempt: 2 } },
+  ]);
+  for (const update of updates) {
+    expect(update).toMatchObject({ terminalReason: 'manual_review', reviewRequired: true, canResume: false });
+  }
+});
+
+test('late or unrelated chapter commands cannot overwrite another run', async () => {
+  const projected: string[] = [];
+  const cancelled = { batch_id: 'task', message: '', completed_chapters: 0, total_chapters: 1 };
+  const resumed = { ...cancelled, status: 'pending', resumed_from_batch_id: 'task' };
+  let revision = 0;
+  const api = createTrackedChapterSingleTaskApi({
+    createSingleGenerateTask: unexpected, getSingleGenerateTaskStatus: unexpected,
+    cancelSingleGenerateTask: async () => cancelled,
+    resumeSingleGenerateTask: async () => resumed,
+  }, {
+    captureReadGuard: () => {
+      const before = revision;
+      return () => revision === before;
+    },
+    syncTaskUpdate(input) {
+      projected.push(input.task_id);
+      return input;
+    },
+    syncChapterTask(input) {
+      projected.push(input.taskId);
+      return { task_id: input.taskId, task_type: input.taskType, status: 'pending', progress: 0, message: '' };
+    },
+  });
+  const cancel = api.cancelSingleGenerateTask('task');
+  const resume = api.resumeSingleGenerateTask('task');
+  revision += 1;
+  expect(await cancel).toBe(cancelled);
+  expect(await resume).toBe(resumed);
+  await api.cancelSingleGenerateTask('other');
+  await api.resumeSingleGenerateTask('other');
+  expect(projected).toEqual([]);
+  resumed.batch_id = 'replacement';
+  await api.resumeSingleGenerateTask('task');
+  expect(projected).toEqual(['replacement']);
+});

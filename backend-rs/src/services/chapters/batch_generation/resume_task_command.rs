@@ -93,6 +93,7 @@ pub(crate) enum PrepareOwnedBatchGenerationResumeError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResumeBatchGenerationTaskCommandError {
+    Capacity(&'static str),
     Task(LoadOwnedBatchGenerationTaskError),
     Domain(ResumeBatchGenerationDomainError),
     Config(String),
@@ -1851,24 +1852,16 @@ mod tests {
         let task = || batch_generation_task::Entity::find_by_id("batch-resume-db-smoke").one(&db);
         let original = task().await.unwrap().unwrap();
         db.execute_unprepared("CREATE TRIGGER fail_resume BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT, 'resume rejected'); END").await.unwrap();
-        assert!(reset
-            .clone()
-            .persist(&db)
-            .await
-            .unwrap_err()
-            .contains("resume rejected"));
+        assert!(matches!(reset.clone().persist(&db).await,
+            Err(crate::tasks::batch_capacity::AdmissionError::Storage(reason)) if reason.contains("resume rejected")));
         assert_eq!(task().await.unwrap().unwrap(), original);
         db.execute_unprepared("DROP TRIGGER fail_resume")
             .await
             .unwrap();
         reset.clone().persist(&db).await.unwrap();
         assert_eq!(task().await.unwrap().unwrap().status, "pending");
-        assert!(reset
-            .clone()
-            .persist(&db)
-            .await
-            .unwrap_err()
-            .contains("changed before resume"));
+        assert!(matches!(reset.clone().persist(&db).await,
+            Err(crate::tasks::batch_capacity::AdmissionError::Storage(reason)) if reason.contains("changed before resume")));
         let mut next = task().await.unwrap().unwrap().into_active_model();
         next.status = Set("failed".into());
         next.completed_at = Set(original

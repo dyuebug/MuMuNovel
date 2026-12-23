@@ -16,7 +16,8 @@ echo =======================
 echo Fast path for code-only changes: rebuild Rust backend, restart runtime, and verify.
 echo.
 echo Usage: redeploy-fast.bat [-BuildFrontend^|-SkipFrontendBuild] [-NoCache] [-UseCnMirror] [-SkipSmoke] [-NoPause^|-NonInteractive]
-echo        Default: auto-detect changes; prompt when frontend/static files changed and console is interactive.
+echo        Default: verify inputs and static assets against the last successful frontend build.
+echo        Missing or changed build state triggers a build; interactive consoles ask for confirmation.
 echo.
 set "PS_HOST_FLAGS="
 if defined NO_PAUSE_FLAG set "PS_HOST_FLAGS=-NonInteractive"

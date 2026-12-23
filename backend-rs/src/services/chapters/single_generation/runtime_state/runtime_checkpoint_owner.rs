@@ -1,5 +1,9 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::{NaiveDateTime, Utc};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{
+    ActiveModelTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QuerySelect, Set,
+    TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::models::batch_generation_task;
@@ -146,9 +150,9 @@ impl SingleGenerationSnapshotStage {
 impl SingleGenerationTaskStage {
     pub(crate) fn status(self) -> &'static str {
         match self {
-            SingleGenerationTaskStage::Preparing => "running",
-            SingleGenerationTaskStage::Completed => "completed",
-            SingleGenerationTaskStage::Failed => "failed",
+            SingleGenerationTaskStage::Preparing => ChapterTaskStatus::RUNNING,
+            SingleGenerationTaskStage::Completed => ChapterTaskStatus::COMPLETED,
+            SingleGenerationTaskStage::Failed => ChapterTaskStatus::FAILED,
         }
     }
 
@@ -212,28 +216,6 @@ impl SingleGenerationTaskStage {
         }
     }
 
-    pub(crate) async fn persist_for_task(
-        self,
-        db: &DatabaseConnection,
-        task_id: &str,
-        chapter_id: &str,
-        chapter_number: Option<i32>,
-        error_message: Option<String>,
-        now: NaiveDateTime,
-    ) -> Result<(), String> {
-        if let Some(task_model) = batch_generation_task::Entity::find_by_id(task_id)
-            .one(db)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            let mut active: batch_generation_task::ActiveModel = task_model.into();
-            self.apply_to_active_model(&mut active, chapter_id, chapter_number, error_message, now);
-            active.update(db).await.map_err(|error| error.to_string())?;
-        }
-
-        Ok(())
-    }
-
     pub(crate) fn apply_to_active_model(
         self,
         active: &mut batch_generation_task::ActiveModel,
@@ -286,65 +268,121 @@ impl SingleGenerationTaskStage {
         db: &DatabaseConnection,
         task_id: &str,
         chapter_id: &str,
-    ) -> Result<(), String> {
+        user_id: &str,
+    ) -> Result<SingleGenerationRun, String> {
+        let txn = db.begin().await.map_err(|error| error.to_string())?;
+        let task = locked_task(&txn, task_id).await?;
+        if task.status != ChapterTaskStatus::PENDING
+            || task.user_id != user_id
+            || task.current_chapter_id.as_deref() != Some(chapter_id)
+        {
+            return Err(STALE_RUN.to_owned());
+        }
+        let mut active = task.into();
         let now = Utc::now().naive_utc();
-        Self::Preparing
-            .persist_for_task(db, task_id, chapter_id, None, None, now)
-            .await?;
-
-        upsert_chapter_generation_runtime_snapshot(
-            db,
-            task_id,
-            build_single_generation_runtime_checkpoint_for_stage(
-                SingleGenerationSnapshotStage::Preparing,
-                chapter_id,
-                None,
-                None,
-            ),
-            Utc::now().naive_utc(),
-        )
-        .await?;
-        upsert_chapter_generation_runtime_snapshot(
-            db,
-            task_id,
-            build_single_generation_runtime_checkpoint_for_stage(
-                SingleGenerationSnapshotStage::Generating,
-                chapter_id,
-                None,
-                None,
-            ),
-            Utc::now().naive_utc(),
-        )
-        .await
+        Self::Preparing.apply_to_active_model(&mut active, chapter_id, None, None, now);
+        let saved = active.update(&txn).await.map_err(|e| e.to_string())?;
+        let run = SingleGenerationRun {
+            task_id: saved.id,
+            user_id: saved.user_id,
+            chapter_id: chapter_id.to_owned(),
+            started_at: saved.started_at.ok_or(STALE_RUN)?,
+        };
+        for stage in [
+            SingleGenerationSnapshotStage::Preparing,
+            SingleGenerationSnapshotStage::Generating,
+        ] {
+            let checkpoint =
+                build_single_generation_runtime_checkpoint_for_stage(stage, chapter_id, None, None);
+            upsert_chapter_generation_runtime_snapshot(&txn, task_id, checkpoint, now).await?;
+        }
+        txn.commit().await.map_err(|e| e.to_string())?;
+        Ok(run)
     }
 
     pub(crate) async fn persist_with_checkpoint_payload(
         self,
         db: &DatabaseConnection,
-        task_id: &str,
-        chapter_id: &str,
+        run: &SingleGenerationRun,
         chapter_number: Option<i32>,
-        error_message: Option<String>,
-        checkpoint_payload: Value,
+        failure: Option<(String, Value)>,
+        checkpoints: impl IntoIterator<Item = Value>,
     ) -> Result<(), String> {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        let task = run.lock(&txn).await?;
         let now = Utc::now().naive_utc();
-        self.persist_for_task(
-            db,
-            task_id,
-            chapter_id,
-            chapter_number,
-            error_message.clone(),
-            now,
-        )
-        .await?;
+        let mut active: batch_generation_task::ActiveModel = task.into();
+        let message = failure.map(|(message, entry)| {
+            let failed = super::lifecycle_owner::append_single_generation_failed_chapter_entry(
+                active.failed_chapters.as_ref(),
+                Some(&entry),
+            );
+            active.failed_chapters = Set(failed);
+            message
+        });
+        self.apply_to_active_model(&mut active, &run.chapter_id, chapter_number, message, now);
+        active.update(&txn).await.map_err(|e| e.to_string())?;
+        for checkpoint in checkpoints {
+            upsert_chapter_generation_runtime_snapshot(&txn, &run.task_id, checkpoint, now).await?;
+        }
+        txn.commit().await.map_err(|e| e.to_string())
+    }
+}
 
+const STALE_RUN: &str = "single_chapter_attempt_superseded";
+
+async fn locked_task(
+    txn: &DatabaseTransaction,
+    task_id: &str,
+) -> Result<batch_generation_task::Model, String> {
+    batch_generation_task::Entity::find_by_id(task_id)
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| STALE_RUN.to_owned())
+}
+
+/// 以数据库回读的时间标识本轮执行，避免不同数据库时间精度造成误判。
+#[derive(Debug, Clone)]
+pub(crate) struct SingleGenerationRun {
+    pub(crate) task_id: String,
+    pub(crate) chapter_id: String,
+    pub(crate) user_id: String,
+    pub(crate) started_at: NaiveDateTime,
+}
+
+impl SingleGenerationRun {
+    pub(crate) async fn lock(
+        &self,
+        txn: &DatabaseTransaction,
+    ) -> Result<batch_generation_task::Model, String> {
+        let task = locked_task(txn, &self.task_id).await?;
+        if task.status != ChapterTaskStatus::RUNNING
+            || task.started_at != Some(self.started_at)
+            || task.user_id != self.user_id
+            || task.current_chapter_id.as_deref() != Some(&self.chapter_id)
+        {
+            return Err(STALE_RUN.to_owned());
+        }
+        Ok(task)
+    }
+
+    pub(crate) async fn save_contract(
+        &self,
+        db: &DatabaseConnection,
+        state: Value,
+    ) -> Result<(), String> {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        self.lock(&txn).await?;
         upsert_chapter_generation_runtime_snapshot(
-            db,
-            task_id,
-            checkpoint_payload,
+            &txn,
+            &self.task_id,
+            state,
             Utc::now().naive_utc(),
         )
-        .await
+        .await?;
+        txn.commit().await.map_err(|e| e.to_string())
     }
 }
 

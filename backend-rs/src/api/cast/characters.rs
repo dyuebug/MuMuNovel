@@ -15,17 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::ai::service::AIService;
 use crate::models::{
     career, character, character_career, organization, organization_member, project, relationship,
 };
 use crate::services::accounts::auth::Claims;
+use crate::services::cast::cast_generation::{
+    load_interactive_template, render_prompt, CastContext,
+};
 use crate::services::cast::character::{
     CharacterCreateAttributes, CharacterService, CharacterUpdateAttributes,
 };
-use crate::services::prompts::prompt_template::PromptTemplateService;
-use crate::services::system::settings::SettingsService;
-use crate::services::wizard::setup::clean_json_response;
+use crate::services::generation::client::GenerationClient;
+use crate::services::projects::manage::ProjectService;
 
 const CHARACTERS_PROJECT_LIST_ROUTE: &str = "/characters/project/{project_id}";
 const CHARACTERS_LIST_CREATE_ROUTE: &str = "/characters";
@@ -483,84 +484,11 @@ fn parse_stage_value(value: Option<&Value>) -> Option<i32> {
     }
 }
 
-async fn load_character_prompt_template(
-    db: &DatabaseConnection,
-    user_id: &str,
-) -> Result<String, String> {
-    let _ = PromptTemplateService::sync_managed_templates_for_user(db, user_id).await;
-
-    if let Some(template) =
-        PromptTemplateService::find_user_template(db, user_id, "SINGLE_CHARACTER_GENERATION")
-            .await?
-    {
-        if template.is_active {
-            let content = template.template_content.trim();
-            if !content.is_empty() {
-                return Ok(content.to_string());
-            }
-        }
-    }
-
-    PromptTemplateService::system_template_info("SINGLE_CHARACTER_GENERATION")
-        .map(|template| template.content.clone())
-        .ok_or_else(|| "缺少角色生成提示词模板".to_string())
-}
-
-async fn load_generate_project(
-    db: &DatabaseConnection,
-    project_id: &str,
-    user_id: &str,
-) -> Result<Option<project::Model>, String> {
-    project::Entity::find()
-        .filter(project::Column::Id.eq(project_id))
-        .filter(project::Column::UserId.eq(user_id))
-        .one(db)
-        .await
-        .map_err(|error| error.to_string())
-}
-
 async fn build_character_generation_context(
     db: &DatabaseConnection,
     project_model: &project::Model,
 ) -> Result<String, String> {
-    let existing_characters = character::Entity::find()
-        .filter(character::Column::ProjectId.eq(&project_model.id))
-        .order_by_desc(character::Column::CreatedAt)
-        .all(db)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut existing_chars_info = String::new();
-    let mut character_list = Vec::new();
-    let mut organization_list = Vec::new();
-
-    for item in existing_characters.iter().take(10) {
-        if item.is_organization {
-            organization_list.push(format!(
-                "- {} [{}]",
-                item.name,
-                item.organization_type
-                    .clone()
-                    .unwrap_or_else(|| "组织".to_string())
-            ));
-        } else {
-            character_list.push(format!(
-                "- {}（{}）",
-                item.name,
-                item.role_type.clone().unwrap_or_else(|| "未知".to_string())
-            ));
-        }
-    }
-
-    if !character_list.is_empty() {
-        existing_chars_info.push_str("\n已有角色：\n");
-        existing_chars_info.push_str(&character_list.join("\n"));
-    }
-    if !organization_list.is_empty() {
-        existing_chars_info.push_str("\n\n已有组织：\n");
-        existing_chars_info.push_str(&organization_list.join("\n"));
-    }
-
+    let context = CastContext::load(db, project_model).await?;
     let careers = career::Entity::find()
         .filter(career::Column::ProjectId.eq(&project_model.id))
         .order_by_asc(career::Column::CareerType)
@@ -617,18 +545,7 @@ async fn build_character_generation_context(
         careers_info.push_str("\n\n⚠️ 项目中暂无职业设定");
     }
 
-    Ok(format!(
-        "项目信息：\n- 书名：{}\n- 主题：{}\n- 类型：{}\n- 时间背景：{}\n- 地理位置：{}\n- 氛围基调：{}\n- 世界规则：{}{}{}\n",
-        project_model.title,
-        project_model.theme.as_deref().unwrap_or("未设定"),
-        project_model.genre.as_deref().unwrap_or("未设定"),
-        project_model.world_time_period.as_deref().unwrap_or("未设定"),
-        project_model.world_location.as_deref().unwrap_or("未设定"),
-        project_model.world_atmosphere.as_deref().unwrap_or("未设定"),
-        project_model.world_rules.as_deref().unwrap_or("未设定"),
-        existing_chars_info,
-        careers_info
-    ))
+    Ok(context.character(&careers_info))
 }
 
 fn build_character_generation_user_input(body: &GenerateCharacterRequest) -> String {
@@ -1398,26 +1315,28 @@ pub(crate) async fn generate_character_task(
     user_id: &str,
     body: GenerateCharacterRequest,
 ) -> Result<Value, GenerateCharacterTaskError> {
-    let project_model = load_generate_project(db, &body.project_id, user_id)
+    let project_model = ProjectService::get(db, &body.project_id, user_id)
         .await
         .map_err(GenerateCharacterTaskError::Internal)?
         .ok_or(GenerateCharacterTaskError::ProjectNotFoundOrAccessDenied)?;
 
-    let prompt_template = load_character_prompt_template(db, user_id)
-        .await
-        .map_err(GenerateCharacterTaskError::Internal)?;
+    let prompt_template = load_interactive_template(
+        db,
+        user_id,
+        "SINGLE_CHARACTER_GENERATION",
+        "缺少角色生成提示词模板",
+    )
+    .await
+    .map_err(GenerateCharacterTaskError::Internal)?;
     let project_context = build_character_generation_context(db, &project_model)
         .await
         .map_err(GenerateCharacterTaskError::Internal)?;
     let user_input = build_character_generation_user_input(&body);
 
-    let mut params = HashMap::new();
-    params.insert("project_context".to_string(), project_context);
-    params.insert("user_input".to_string(), user_input);
-    let prompt = PromptTemplateService::format_prompt(&prompt_template, &params)
+    let prompt = render_prompt(&prompt_template, project_context, user_input)
         .map_err(GenerateCharacterTaskError::Internal)?;
 
-    let ai_config = SettingsService::build_ai_config(
+    let client = GenerationClient::load(
         db,
         user_id,
         body.provider.as_deref(),
@@ -1426,16 +1345,10 @@ pub(crate) async fn generate_character_task(
     )
     .await
     .map_err(GenerateCharacterTaskError::BadRequest)?;
-    let ai_service = AIService::new(ai_config);
-    let response = ai_service
-        .generate_text(&prompt, None, None)
+    let (ai_payload, _) = client
+        .generate_json(&prompt, "角色生成结果不是有效JSON")
         .await
         .map_err(GenerateCharacterTaskError::BadGateway)?;
-
-    let cleaned = clean_json_response(&response.content);
-    let ai_payload = serde_json::from_str::<Value>(&cleaned).map_err(|error| {
-        GenerateCharacterTaskError::BadGateway(format!("角色生成结果不是有效JSON: {}", error))
-    })?;
 
     let name = value_text(ai_payload.get("name"))
         .or_else(|| normalized_string(body.name.as_deref()))

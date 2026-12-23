@@ -4,10 +4,10 @@ use std::{
     future::Future,
 };
 
+use crate::services::generation::stream::{collect_text, CollectedText, StreamError};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
 use serde_json::Value;
-use tokio_stream::StreamExt;
 
 use crate::{
     ai::service::AIService,
@@ -129,12 +129,7 @@ pub(crate) struct GeneratedOrganizationMembership {
     pub loyalty: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CharacterGenerationProgress {
-    pub message: String,
-    pub progress: u32,
-    pub status: &'static str,
-}
+pub(crate) use crate::services::generation::stream::ProgressUpdate as CharacterGenerationProgress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WizardCharacterGenerationError {
@@ -331,52 +326,31 @@ where
                 "processing",
             )
             .await?;
-            let mut accumulated = String::new();
-            let mut chunk_count = 0u64;
-            let mut provider_failed = false;
-            let mut stream = ai_service.generate_text_stream(prompt, system_prompt.clone(), None);
-            while let Some(chunk_result) = stream.next().await {
-                ensure_not_cancelled(cancellation_token)?;
-                match chunk_result {
-                    Ok(chunk) => {
-                        if let Some(reasoning) =
-                            chunk.reasoning_content.filter(|value| !value.is_empty())
-                        {
-                            on_reasoning(reasoning)
-                                .await
-                                .map_err(|_| WizardCharacterGenerationError::Observer)?;
-                        }
-                        if let Some(content) = chunk.content.filter(|value| !value.is_empty()) {
-                            accumulated.push_str(&content);
-                            on_content(content)
-                                .await
-                                .map_err(|_| WizardCharacterGenerationError::Observer)?;
-                            chunk_count += 1;
-                            if chunk_count.is_multiple_of(10) {
-                                let extra = (accumulated.chars().count() as f64
-                                    / ESTIMATED_CHARACTER_OUTPUT_CHARS as f64
-                                    * 40.0) as u32;
-                                emit_progress(
-                                    &mut on_progress,
-                                    &format!(
-                                        "生成第{}/{}批角色中...",
-                                        batch_index + 1,
-                                        total_batches
-                                    ),
-                                    (batch_progress + extra).clamp(batch_progress, 80),
-                                    "processing",
-                                )
-                                .await?;
-                            }
-                        }
-                        if chunk.done {
-                            break;
-                        }
-                    }
-                    Err(_) => provider_failed = true,
-                }
-            }
-
+            let CollectedText {
+                text: accumulated,
+                provider_failed,
+            } = collect_text(
+                ai_service.generate_text_stream(prompt, system_prompt.clone(), None),
+                cancellation_token,
+                &mut on_content,
+                &mut on_reasoning,
+                |chars| {
+                    let extra =
+                        (chars as f64 / ESTIMATED_CHARACTER_OUTPUT_CHARS as f64 * 40.0) as u32;
+                    on_progress(CharacterGenerationProgress {
+                        message: format!("生成第{}/{}批角色中...", batch_index + 1, total_batches),
+                        progress: batch_progress
+                            .saturating_add(extra)
+                            .clamp(batch_progress, 80),
+                        status: "processing",
+                    })
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                StreamError::Cancelled => WizardCharacterGenerationError::Cancelled,
+                StreamError::Observer => WizardCharacterGenerationError::Observer,
+            })?;
             if accumulated.trim().is_empty() {
                 last_failure = if provider_failed {
                     WizardCharacterGenerationError::Provider

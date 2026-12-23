@@ -1,3 +1,4 @@
+use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::NaiveDateTime;
 use serde_json::{json, Map, Value};
 
@@ -5,7 +6,6 @@ use crate::models::batch_generation_task;
 
 const SINGLE_GENERATION_TASK_TYPE: &str = "chapter_single_generate";
 const SINGLE_GENERATION_EXECUTION_MODE: &str = "interactive";
-const SINGLE_GENERATION_ACTIVE_TASK_STATUSES: [&str; 2] = ["pending", "running"];
 
 pub(crate) fn build_single_generation_task_view_payload_owner_contract() -> Value {
     json!({
@@ -84,7 +84,7 @@ pub(crate) fn single_generation_pending_stage_code() -> &'static str {
 }
 
 pub(crate) fn single_generation_active_task_statuses() -> [&'static str; 2] {
-    SINGLE_GENERATION_ACTIVE_TASK_STATUSES
+    ChapterTaskStatus::ACTIVE
 }
 
 fn single_generation_runtime_candidate_gateway_metadata(

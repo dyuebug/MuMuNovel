@@ -1,3 +1,4 @@
+pub mod batch_capacity;
 pub mod capacity;
 pub mod catalog;
 pub mod checkpoint;
