@@ -116,7 +116,7 @@ Required assertions:
 - A real unmount must reject late responses and prevent navigation or state updates.
 - Targeted Playwright auth coverage must reach the post-callback UI, not stop at a loading-state assertion.
 
-Reference: `frontend/src/pages/AuthCallback.tsx` and `frontend/e2e/auth.spec.ts`.
+Reference: `frontend/src/pages/auth-callback/AuthCallbackPage.tsx` and `frontend/e2e/auth.spec.ts`.
 
 ### Stable route ownership in Playwright
 

@@ -13,7 +13,7 @@ use crate::{
         career, character, novel_autopilot_human_decision, novel_autopilot_run,
         novel_autopilot_step_run, organization, organization_member, project, relationship,
     },
-    services::project_service::{ProjectAccessQueryError, ProjectService},
+    services::projects::manage::{ProjectAccessQueryError, ProjectService},
 };
 
 pub(crate) use super::{

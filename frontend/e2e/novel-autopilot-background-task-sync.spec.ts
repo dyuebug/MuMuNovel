@@ -106,12 +106,12 @@ test.describe('novel autopilot background task synchronization', () => {
       await Promise.all([
         '../src/features/novel-autopilot/commands.ts',
         '../src/features/novel-autopilot/useNovelAutopilotRunSession.ts',
-        '../src/pages/ProjectDetail.tsx',
-        '../src/pages/Careers.tsx',
-        '../src/pages/Characters.tsx',
-        '../src/pages/Organizations.tsx',
-        '../src/pages/Relationships.tsx',
-        '../src/pages/ChapterAnalysis.tsx',
+        '../src/pages/project-detail/ProjectDetailPage.tsx',
+        '../src/pages/careers/CareersPage.tsx',
+        '../src/pages/characters/CharactersPage.tsx',
+        '../src/pages/organizations/OrganizationsPage.tsx',
+        '../src/pages/relationships/RelationshipsPage.tsx',
+        '../src/pages/chapter-analysis/ChapterAnalysisPage.tsx',
       ].map((path) => readFile(new URL(path, import.meta.url), 'utf8')))
     );
 

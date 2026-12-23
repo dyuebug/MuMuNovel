@@ -4,10 +4,10 @@ use serde_json::{json, Value};
 use crate::{
     models::novel_autopilot_run,
     services::{
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        project_export_service::{
+        projects::export::{
             build_project_export_artifact, ProjectExportArtifact, ProjectExportServiceError,
         },
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };

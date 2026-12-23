@@ -11,8 +11,8 @@ use crate::models::{
     organization_member, plot_analysis, project, relationship, story_memory,
 };
 use crate::services::{
-    chapter_content_digest_service::chapter_content_digest,
-    chapter_generation_history_persistence_service::{
+    chapters::content_digest::chapter_content_digest,
+    chapters::generation::history_persistence::{
         build_applied_chapter_generation_history_active_model,
         AppliedChapterGenerationHistoryContext,
     },
@@ -2157,7 +2157,7 @@ async fn chapter_analysis_commit_rejects_human_chapter_edit_and_existing_analysi
     let expected = ChapterBusinessSnapshot::load(&db, PROJECT_ID, CHAPTER_ID)
         .await
         .expect("load expected chapter snapshot");
-    crate::services::chapter_analysis_runtime_service::persistence_owner::build_plot_analysis_active_model(
+    crate::services::chapters::analysis::runtime::persistence_owner::build_plot_analysis_active_model(
         &load_chapter(&db).await,
         &accepted_analysis_commit().payload,
         test_time(),
@@ -2199,7 +2199,7 @@ async fn chapter_analysis_commit_replaces_analysis_for_stale_content_digest() {
     let expected = ChapterBusinessSnapshot::load(&db, PROJECT_ID, CHAPTER_ID)
         .await
         .expect("load expected chapter snapshot");
-    let mut stale = crate::services::chapter_analysis_runtime_service::persistence_owner::build_plot_analysis_active_model(
+    let mut stale = crate::services::chapters::analysis::runtime::persistence_owner::build_plot_analysis_active_model(
         &load_chapter(&db).await,
         &accepted_analysis_commit().payload,
         test_time(),

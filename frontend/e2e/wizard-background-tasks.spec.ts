@@ -2,8 +2,7 @@ import { expect, test } from '@playwright/test';
 
 import {
   assertSingleBackgroundTaskWindow,
-  buildTaskStatusRequestPredicate,
-  extractBackgroundTaskIdFromUrl,
+  buildCreateTaskRequestPredicate,
   prepareAuthenticatedPage,
   requiresRealBackend,
   trackBackgroundTaskRequests,
@@ -34,14 +33,23 @@ test.describe('wizard background task smoke', () => {
     await page.locator('#theme').fill('fantasy adventure');
 
     const observationStart = Date.now();
-    const statusRequestPromise = page.waitForRequest(buildTaskStatusRequestPredicate(), { timeout: 30000 });
-
+    const isWorldTask = buildCreateTaskRequestPredicate('wizard_world_building');
+    const created = page.waitForResponse((response) => isWorldTask(response.request()));
     await page.locator(submitSelector).click();
-    const statusRequest = await statusRequestPromise;
-    const taskId = extractBackgroundTaskIdFromUrl(statusRequest.url());
+    const response = await created;
+    expect(response.ok()).toBeTruthy();
+    const { task_id: taskId } = await response.json() as { task_id: string };
+    expect(taskId).toBeTruthy();
     await page.waitForTimeout(8000);
     tracker.detach();
 
-    assertSingleBackgroundTaskWindow(tracker.requests, observationStart, 20, taskId);
+    // 快速模型可在观察窗口内完成世界观并推进到职业、角色等后续步骤。
+    const creates = tracker.requests.filter((item) => item.timestamp >= observationStart && item.method === 'POST');
+    expect(creates[0]?.taskType).toBe('wizard_world_building');
+    expect(new Set(creates.map((item) => item.taskType)).size).toBe(creates.length);
+    assertSingleBackgroundTaskWindow(
+      tracker.requests.filter((item) => item.method !== 'POST' || item.taskType === 'wizard_world_building'),
+      observationStart, 20, taskId,
+    );
   });
 });

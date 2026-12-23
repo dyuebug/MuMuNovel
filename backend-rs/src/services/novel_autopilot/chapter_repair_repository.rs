@@ -9,12 +9,10 @@ use serde_json::Value;
 use crate::{
     models::{chapter_draft_attempt, novel_autopilot_run, novel_autopilot_step_run},
     services::{
-        chapter_content_digest_service::chapter_content_digest,
-        chapter_draft_source_service::extract_candidate_draft_full_content,
-        chapter_generation_history_persistence_service::build_single_generation_candidate_draft_attempt_active_model,
-        chapter_repair_generation_service::{
-            CHAPTER_REPAIR_RETRY_SOURCE, CHAPTER_REPAIR_RETRY_STATE,
-        },
+        chapters::content_digest::chapter_content_digest,
+        chapters::draft::source::extract_candidate_draft_full_content,
+        chapters::generation::history_persistence::build_single_generation_candidate_draft_attempt_active_model,
+        chapters::repair_generation::{CHAPTER_REPAIR_RETRY_SOURCE, CHAPTER_REPAIR_RETRY_STATE},
     },
 };
 

@@ -109,6 +109,8 @@ const openUserManagement = async (page: Page) => {
   await page.goto('/user-management');
   await expect(page.getByRole('button', { name: '用户 A禁用' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('button', { name: '用户 B禁用' })).toBeVisible();
+  // 默认模拟返回空的监控响应，管理操作仍应正常工作。
+  await expect(page.getByTestId('runtime-metrics')).toContainText('指标暂不可用');
   expect(pageErrors, pageErrors.join('\n\n')).toEqual([]);
 };
 

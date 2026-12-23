@@ -88,7 +88,7 @@ A lightweight event bus exists for a small number of cross-view notifications.
 - Store/service bridge:
   `frontend/src/features/projects/storeSync.ts`
 - Local page state with route/layout concerns:
-  `frontend/src/pages/ProjectDetail.tsx`
+  `frontend/src/pages/project-detail/ProjectDetailPage.tsx`
 
 ## Persisted Terminal-Task Test Fixtures
 

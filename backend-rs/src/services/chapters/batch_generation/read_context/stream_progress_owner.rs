@@ -1,0 +1,90 @@
+use serde_json::{json, Value};
+
+use crate::services::chapters::batch_generation::read_context::stream_state_owner::insert_stream_candidate_gateway;
+
+pub(crate) fn build_batch_generation_stream_progress_owner_contract() -> Value {
+    json!({
+        "owner": "chapter_batch_generation_read_context_service::stream_progress_owner",
+        "scope": "batch_generation_stream_progress_event_projection",
+        "python_source_map": [],
+        "rust_owner_map": [
+            "backend-rs/src/services/chapters/batch_generation/read_context.rs",
+            "backend-rs/src/services/chapters/batch_generation/read_context/stream_progress_owner.rs",
+            "backend-rs/src/api/system/health.rs"
+        ],
+        "behavior_contract": {
+            "entrypoints": [
+                "build_batch_generation_stream_progress_event"
+            ],
+            "event_type": "progress",
+            "fields": [
+                "message",
+                "progress",
+                "status",
+                "phase",
+                "current_retry_count",
+                "max_retries",
+                "candidate_gateway"
+            ]
+        },
+        "active_consumers": [
+            "chapter_batch_generation_read_context_service",
+            "chapter-batch-generation-active-gateway-smoke-rust"
+        ],
+        "validation_boundary": [
+            "cargo test chapter_batch_generation_read_context_service",
+            "cargo test api::system::health",
+            "python backend/tools/run_strangler_gateway_smoke.py --validate-manifest-only",
+            "cargo check"
+        ],
+        "service_runtime_closeout_status": {
+            "owner_profile": "phase5-batch-generation-owner",
+            "batch_generation_manifest_probe_count": 11,
+            "rust_manifest_probe_count": 11,
+            "python_fallback_probe_count": 0,
+            "stream_progress_event_owner": "build_batch_generation_stream_progress_event",
+            "stream_state_event_owner": "BatchGenerationStreamState::events",
+            "event_type": "progress",
+            "candidate_gateway_projection_owner": "BatchGenerationStreamProgressEventInput.candidate_gateway",
+            "source_map_closeout_ready": true,
+            "physical_python_closeout_completed": true,
+            "remaining_cutover_gate": "batch-generation read-context source-map package deleted; surviving Python closeout work is now limited to separate shared runtime/projection source-map packages",
+            "status": "rust_batch_generation_stream_progress_owner_source_map_deleted"
+        },
+        "rollback_boundary": {
+            "source_map_policy": "batch_generation_stream_progress_owner_is_rust_only_and_surviving_candidate_event_projection_surfaces_are_tracked_by_external_runtime_contracts",
+            "runtime_state_keys": [
+                "progress",
+                "phase",
+                "last_message"
+            ]
+        }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchGenerationStreamProgressEventInput {
+    pub(crate) message: String,
+    pub(crate) progress: i32,
+    pub(crate) status: &'static str,
+    pub(crate) phase: String,
+    pub(crate) current_retry_count: i32,
+    pub(crate) max_retries: i32,
+    pub(crate) candidate_gateway: Option<Value>,
+}
+
+pub(crate) fn build_batch_generation_stream_progress_event(
+    input: BatchGenerationStreamProgressEventInput,
+) -> Value {
+    let mut event = json!({
+        "type": "progress",
+        "message": input.message,
+        "progress": input.progress,
+        "status": input.status,
+        "phase": input.phase,
+        "current_retry_count": input.current_retry_count,
+        "max_retries": input.max_retries,
+    });
+    insert_stream_candidate_gateway(&mut event, input.candidate_gateway.as_ref());
+    event
+}

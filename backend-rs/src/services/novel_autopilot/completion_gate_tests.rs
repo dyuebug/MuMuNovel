@@ -10,9 +10,9 @@ use crate::{
         chapter, novel_autopilot_run, novel_autopilot_step_run, outline, plot_analysis, project,
     },
     services::{
-        chapter_content_digest_service::chapter_content_digest,
-        novel_workflow_service::{get_state, NovelWorkflowPhase},
-        project_export_service::{build_project_export_artifact, PROJECT_EXPORT_FORMAT_TXT},
+        chapters::content_digest::chapter_content_digest,
+        projects::export::{build_project_export_artifact, PROJECT_EXPORT_FORMAT_TXT},
+        projects::novel_workflow::{get_state, NovelWorkflowPhase},
     },
 };
 

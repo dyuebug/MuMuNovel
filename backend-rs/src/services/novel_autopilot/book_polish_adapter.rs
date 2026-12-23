@@ -3,12 +3,12 @@ use serde_json::{json, Value};
 
 use crate::{
     services::{
-        book_polish_generation_service::{
+        books::polish_generation::{
             generate_book_polish_candidate, BookPolishGenerationError, BookPolishGenerationRequest,
         },
-        chapter_generation_execution_contract_service::prepare_role_aware_generation_execution_config,
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        generation_contract_service::GenerationIntentKind,
+        chapters::generation::execution_contract::prepare_role_aware_generation_execution_config,
+        generation::contract::GenerationIntentKind,
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };

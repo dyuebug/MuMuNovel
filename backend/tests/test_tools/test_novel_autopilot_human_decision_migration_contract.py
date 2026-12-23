@@ -12,7 +12,8 @@ RUST_MIGRATION_METADATA = (
     / "backend-rs"
     / "src"
     / "services"
-    / "schema_migration_metadata_service.rs"
+    / "system"
+    / "migrations.rs"
 )
 HUMAN_DECISION_TABLE = "novel_autopilot_human_decisions"
 HUMAN_DECISION_INDEX = "ix_novel_autopilot_human_decisions_run_created_at_id"

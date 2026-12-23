@@ -34,6 +34,17 @@ impl NovelAutopilotOutputObserver {
         self.emit("reasoning_chunk", content.into()).await;
     }
 
+    // 生成回调要求 Result。观察器只发布事件，不把订阅者断开视为生成失败。
+    pub(super) async fn forward_content<E>(&self, text: String) -> Result<(), E> {
+        self.content(text).await;
+        Ok(())
+    }
+
+    pub(super) async fn forward_reasoning<E>(&self, text: String) -> Result<(), E> {
+        self.reasoning(text).await;
+        Ok(())
+    }
+
     /// Returns and clears the conservative output-token estimate observed in this tick.
     ///
     /// The provider abstraction does not expose authoritative usage. Counting one Unicode scalar

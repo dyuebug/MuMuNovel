@@ -4,7 +4,7 @@
 
 Applies to inspiration candidate generation, refinement, quick completion,
 background recovery, and research-use labels. Owners are
-`backend-rs/src/api/inspiration.rs`, `prompt_template_service.rs`, and
+`backend-rs/src/api/story/inspiration.rs`, `prompt_template_service.rs`, and
 `frontend/src/features/inspiration/sessionContext.ts`.
 
 ## 2. Signatures

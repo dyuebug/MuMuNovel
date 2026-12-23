@@ -22,6 +22,7 @@ export type BackgroundTaskRequestRecord = {
   method: string;
   url: string;
   taskId: string | null;
+  taskType?: string;
   timestamp: number;
 };
 
@@ -129,6 +130,9 @@ export const trackBackgroundTaskRequests = (page: Page) => {
       method: request.method(),
       url: url.replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, '{id}'),
       taskId: extractBackgroundTaskIdFromUrl(url),
+      taskType: request.method() === 'POST' && url.endsWith('/api/background-tasks')
+        ? request.postDataJSON()?.task_type
+        : undefined,
       timestamp: Date.now(),
     });
   };

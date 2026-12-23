@@ -143,7 +143,7 @@ Rust backend 容器内部服务端口为 `8001`。不再使用长期运行的 Py
 
 `fetch-models` 已由 Rust settings API 接管：
 
-- Rust route 常量：`backend-rs/src/api/settings.rs`
+- Rust route 常量：`backend-rs/src/api/system/settings.rs`
 - Gateway 访问路径：`POST /api/settings/fetch-models`
 - Rust 内部 route：`/settings/fetch-models`
 - 前端调用：`frontend/src/services/modules/settings.ts`

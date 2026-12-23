@@ -4,16 +4,16 @@ use serde::Serialize;
 use crate::{
     models::novel_autopilot_run,
     services::{
-        book_completion_consistency_service::{
+        books::completion_consistency::{
             load_book_completion_consistency, BookCompletionConsistencyError,
         },
-        novel_workflow_service::{
-            self, NovelWorkflowAuditContext, NovelWorkflowError, NovelWorkflowPhase,
-            NovelWorkflowTransitionReceipt,
-        },
-        project_export_service::{
+        projects::export::{
             build_project_export_artifact, ProjectExportArtifactDescriptorV1,
             ProjectExportServiceError, PROJECT_EXPORT_DESCRIPTOR_SCHEMA_VERSION,
+        },
+        projects::novel_workflow::{
+            self, NovelWorkflowAuditContext, NovelWorkflowError, NovelWorkflowPhase,
+            NovelWorkflowTransitionReceipt,
         },
     },
 };
@@ -88,7 +88,7 @@ pub(crate) async fn evaluate_complete_book_completion_gate(
     let pending_rewrites =
         serde_json::from_value::<Vec<BookReviewRewriteReference>>(run.pending_rewrites.clone())
             .map_err(|_| NovelAutopilotCompletionGateError::InvalidPendingRewrites)?;
-    let workflow = novel_workflow_service::get_state(db, &run.project_id, user_id)
+    let workflow = novel_workflow::get_state(db, &run.project_id, user_id)
         .await
         .map_err(NovelAutopilotCompletionGateError::Workflow)?;
 
@@ -187,7 +187,7 @@ pub(crate) async fn advance_complete_book_workflow_once(
         ));
     }
 
-    novel_workflow_service::transition(
+    novel_workflow::transition(
         db,
         &run.project_id,
         user_id,
@@ -224,7 +224,7 @@ fn next_completion_workflow_phase(current: NovelWorkflowPhase) -> Option<NovelWo
 #[cfg(test)]
 mod tests {
     use super::next_completion_workflow_phase;
-    use crate::services::novel_workflow_service::NovelWorkflowPhase;
+    use crate::services::projects::novel_workflow::NovelWorkflowPhase;
 
     #[test]
     fn completion_workflow_advances_one_legal_phase_per_tick() {

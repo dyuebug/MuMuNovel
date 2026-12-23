@@ -15,11 +15,11 @@ SOURCE_MAP_FREEZE_REASON = (
     "legacy batch single-chapter candidate runtime orchestration."
 )
 SOURCE_MAP_RUST_OWNER = (
-    "backend-rs/src/api/health.rs; "
-    "backend-rs/src/services/chapter_single_generation_prepare_service/research_payload_owner.rs; "
-    "backend-rs/src/services/chapter_batch_generation_runtime_state_service.rs; "
-    "backend-rs/src/services/chapter_batch_generation_read_context_service.rs; "
-    "backend-rs/src/services/chapter_candidate_event_service.rs"
+    "backend-rs/src/api/system/health.rs; "
+    "backend-rs/src/services/chapters/single_generation/prepare/research_payload_owner.rs; "
+    "backend-rs/src/services/chapters/batch_generation/runtime_state.rs; "
+    "backend-rs/src/services/chapters/batch_generation/read_context.rs; "
+    "backend-rs/src/services/chapters/batch_generation/runtime_state/selected_candidate_event_owner.rs"
 )
 SOURCE_MAP_ROLLBACK_FLAG = "batch_generation_route_flag_retired_test_only_source_map"
 SOURCE_MAP_PHYSICAL_CLOSEOUT_ACTION = "freeze"

@@ -6,7 +6,7 @@ use sea_orm::{
 
 use crate::{
     models::{novel_autopilot_run, novel_autopilot_step_run, plot_analysis},
-    services::chapter_content_digest_service::chapter_content_digest,
+    services::chapters::content_digest::chapter_content_digest,
 };
 
 use super::{

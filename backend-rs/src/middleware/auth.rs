@@ -11,7 +11,7 @@ use axum::{
 use serde_json::json;
 use tower::{Layer, Service};
 
-use crate::services::auth::AuthService;
+use crate::services::accounts::auth::AuthService;
 
 #[derive(Clone)]
 pub struct AuthLayer {

@@ -1,0 +1,155 @@
+use sea_orm::DatabaseConnection;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig;
+#[cfg(test)]
+use crate::services::chapters::generation::execution_contract::SingleChapterGenerationExecutionInput;
+use crate::services::chapters::single_generation::existing_background_task::load_owned_single_generation_existing_background_task_payload;
+#[cfg(test)]
+use crate::services::chapters::single_generation::prepare::SingleChapterGenerationTarget;
+use crate::services::chapters::single_generation::prepare::{
+    load_single_chapter_generation_target, PrepareSingleChapterGenerationRequestError,
+    SingleChapterGenerationRouteRequest,
+};
+
+use super::restore_owner::PreparedSingleChapterGenerationRestoredRuntimeLaunch;
+
+#[derive(Debug, Clone)]
+pub(crate) enum SingleGenerationBackgroundWriteWorkflowEntry {
+    ExistingTaskPayload(Value),
+    Launch(
+        Box<crate::services::chapters::single_generation::background_launch::PreparedSingleGenerationBackgroundLaunchParts>,
+    ),
+}
+
+impl SingleGenerationBackgroundWriteWorkflowEntry {
+    pub(crate) async fn start_from_route_payload(
+        db: &DatabaseConnection,
+        chapter_id: &str,
+        user_id: &str,
+        route_request: SingleChapterGenerationRouteRequest,
+        candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+        now: chrono::NaiveDateTime,
+    ) -> Result<Value, PrepareSingleChapterGenerationRequestError> {
+        Self::prepare(db, chapter_id, user_id, route_request)
+            .await?
+            .persist_and_dispatch(db, candidate_gateway_config, now)
+            .await
+    }
+
+    pub(crate) async fn prepare(
+        db: &DatabaseConnection,
+        chapter_id: &str,
+        user_id: &str,
+        route_request: SingleChapterGenerationRouteRequest,
+    ) -> Result<Self, PrepareSingleChapterGenerationRequestError> {
+        let chapter_target = load_single_chapter_generation_target(db, chapter_id, user_id).await?;
+        if let Some(existing_task_payload) =
+            load_owned_single_generation_existing_background_task_payload(
+                db,
+                chapter_id,
+                &chapter_target.project_id,
+                user_id,
+            )
+            .await
+            .map_err(PrepareSingleChapterGenerationRequestError::Internal)?
+        {
+            return Ok(Self::ExistingTaskPayload(existing_task_payload));
+        }
+
+        let task_id = Uuid::new_v4().to_string();
+        let launch_parts = PreparedSingleChapterGenerationRestoredRuntimeLaunch::prepare_background_launch_parts_from_route_target(
+            db,
+            user_id,
+            route_request,
+            chapter_target,
+            task_id,
+        )
+        .await?;
+
+        Ok(Self::Launch(Box::new(launch_parts)))
+    }
+
+    pub(crate) async fn persist_and_dispatch(
+        self,
+        db: &DatabaseConnection,
+        candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
+        now: chrono::NaiveDateTime,
+    ) -> Result<Value, PrepareSingleChapterGenerationRequestError> {
+        match self {
+            Self::ExistingTaskPayload(payload) => Ok(payload),
+            Self::Launch(launch_parts) => {
+                (*launch_parts)
+                    .persist_and_dispatch(db, candidate_gateway_config, now)
+                    .await
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_existing_task_payload(payload: Value) -> Self {
+        Self::ExistingTaskPayload(payload)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_prepared_request(
+        task_id: String,
+        user_id: &str,
+        chapter_target: SingleChapterGenerationTarget,
+        execution_input: SingleChapterGenerationExecutionInput,
+        request_runtime_state: crate::services::chapters::generation::execution_contract::BatchGenerationRequestRuntimeState,
+        runtime_state_payload: Value,
+    ) -> Self {
+        Self::Launch(Box::new(
+            crate::services::chapters::single_generation::background_launch::build_background_launch_parts_from_prepared_request(
+                task_id,
+                user_id,
+                chapter_target,
+                execution_input,
+                request_runtime_state,
+                runtime_state_payload,
+            ),
+        ))
+    }
+}
+
+pub(crate) fn build_single_generation_write_workflow_runtime_owner_contract() -> Value {
+    json!({
+        "owner": "chapter_single_generation_runtime_restore_workflow_service::write_workflow_owner",
+        "scope": "single_generation_background_write_existing_task_check_launch_and_dispatch",
+        "python_source_map": [],
+        "rust_owner_map": [
+            "backend-rs/src/services/chapters/single_generation/runtime_restore_workflow.rs",
+            "backend-rs/src/services/chapters/single_generation/runtime_restore_workflow/write_workflow_owner.rs",
+            "backend-rs/src/services/chapters/single_generation/runtime_restore_workflow/restore_owner.rs",
+            "backend-rs/src/services/chapters/single_generation/background_launch.rs",
+            "backend-rs/src/api/chapters/generation.rs"
+        ],
+        "behavior_contract": {
+            "entrypoints": [
+                "SingleGenerationBackgroundWriteWorkflowEntry::start_from_route_payload",
+                "SingleGenerationBackgroundWriteWorkflowEntry::prepare",
+                "SingleGenerationBackgroundWriteWorkflowEntry::persist_and_dispatch"
+            ],
+            "decision_path": [
+                "load_single_chapter_generation_target",
+                "load_owned_single_generation_existing_background_task_payload",
+                "prepare_background_launch_parts_from_route_target",
+                "persist_and_dispatch"
+            ],
+            "result_branches": [
+                "ExistingTaskPayload",
+                "Launch"
+            ]
+        },
+        "validation_boundary": [
+            "cargo test chapter_single_generation_runtime_restore_workflow_service",
+            "cargo check"
+        ],
+        "rollback_boundary": {
+            "python_source_map_retained": true,
+            "same_round_python_edit_required": false
+        }
+    })
+}

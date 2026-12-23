@@ -1,5 +1,7 @@
 # 章节 API 网关边界说明
 
+[章节路由入口](../../backend-rs/src/api/chapters/mod.rs) 将 CRUD、草稿、生成、重写、分析和批量路由合并。下文使用业务名称，文件位置以 [章节业务模块](../../backend-rs/src/services/chapters/mod.rs) 和[调用链](../05-代码结构.md#追踪一次批量生成)为准。
+
 ## 1. 目的
 
 章节相关接口是 MuMuNovel 中最复杂、最容易继续膨胀的一条业务链路。
@@ -63,7 +65,7 @@
 - 批量任务恢复、取消、进度查询
 - 与批量分析、修复策略联动的协调逻辑
 
-[批量路由](../../backend-rs/src/api/chapter_batch_generation.rs)解析请求、身份、数据库与配置，调用服务并映射 HTTP / SSE 输出。
+[批量路由](../../backend-rs/src/api/chapters/batch_generation.rs)解析请求、身份、数据库与配置，调用服务并映射 HTTP / SSE 输出。
 
 | 操作 | 服务调用 |
 | --- | --- |

@@ -20,16 +20,19 @@ use url::Url;
 use crate::config::{AppConfig, AppRuntimeMode};
 use crate::mcp::McpClientManager;
 use crate::middleware::auth::AuthLayer;
-use crate::services::book_import_service::BookImportService;
-use crate::services::chapter_candidate_route_gateway_service::build_chapter_candidate_route_gateway_config_from_app_config;
+use crate::services::books::import::BookImportService;
+use crate::services::chapters::candidate::route_gateway::build_chapter_candidate_route_gateway_config_from_app_config;
 use crate::tasks::registry::TaskRegistry;
 use crate::tasks::stream::TaskStreamHub;
 
-use super::{
-    admin, ai_test, auth, autopilot, background_tasks, book_import, careers, changelog, chapters,
-    characters, foreshadows, health, inspiration, mcp_plugins, memories, novel_autopilot_runs,
-    organizations, outlines, polish, projects, prompt_templates, prompt_workshop, relationships,
-    settings, users, wizard, writing_styles,
+use crate::api::{
+    accounts::admin, accounts::auth, accounts::users, autopilot::control as autopilot,
+    autopilot::runs as novel_autopilot_runs, books::import as book_import, books::polish,
+    cast::careers, cast::characters, cast::organizations, cast::relationships, chapters,
+    projects::manage as projects, projects::wizard, prompts::prompt_templates,
+    prompts::prompt_workshop, prompts::writing_styles, story::foreshadows, story::inspiration,
+    story::memories, story::outlines, system::ai_test, system::changelog, system::health,
+    system::mcp_plugins, system::settings, workflows::background_tasks,
 };
 
 #[derive(Debug)]
@@ -222,7 +225,7 @@ pub fn build(
                     |response: &axum::http::Response<_>,
                      latency: std::time::Duration,
                      _span: &tracing::Span| {
-                        super::runtime_metrics::http(response.status(), latency);
+                        crate::api::system::runtime_metrics::http(response.status(), latency);
                         tracing::info!(
                             status = %response.status(),
                             latency_ms = latency.as_millis(),
@@ -278,7 +281,7 @@ pub fn build(
         .merge(admin::routes())
         .route(
             "/admin/runtime-metrics",
-            axum::routing::get(super::runtime_metrics::runtime),
+            axum::routing::get(crate::api::system::runtime_metrics::runtime),
         )
         .merge(changelog::routes())
         .merge(ai_test::routes())

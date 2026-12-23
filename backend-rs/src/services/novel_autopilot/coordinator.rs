@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 
 use crate::{
     services::{
-        chapter_candidate_route_gateway_service::ChapterCandidateRouteGatewayConfig,
-        cooperative_cancellation_service::CooperativeCancellationToken,
+        chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig,
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };

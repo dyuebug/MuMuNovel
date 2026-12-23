@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 
 import {
   loadChapterWritingStyles,
-} from '../src/pages/chapterWritingStyleLoadHelpers';
+} from '../src/pages/chapters/helpers/writingStyleLoad';
 import { createProjectWritingStyleCache } from '../src/services/projectWritingStyleCache';
 import type { WritingStyle } from '../src/types';
 

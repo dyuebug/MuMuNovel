@@ -19,8 +19,8 @@
 6. 长文本区域和预览卡片滚动正常，不出现整体页面被顶出视口的情况。
 
 ## 大纲页：智能生成 / 续写大纲
-- 入口：`frontend/src/pages/Outline.tsx`
-- 内容：`frontend/src/components/OutlineGenerateModalContent.tsx`
+- 入口：`frontend/src/pages/outline/OutlinePage.tsx`
+- 内容：`frontend/src/pages/outline/components/OutlineGenerateModalContent.tsx`
 - 检查点：
   1. 无大纲项目打开后标题显示“智能生成大纲”，确认按钮显示“开始生成”。
   2. 已有大纲项目打开后标题显示“智能生成/续写大纲”，并带当前已有章节数标签。
@@ -30,8 +30,8 @@
   6. 创作预设、结构蓝图、结果卡、联网检索、其他要求能在单次滚动中浏览到主要内容。
 
 ## 章节页：批量生成章节
-- 入口：`frontend/src/pages/Chapters.tsx`
-- 内容：`frontend/src/components/ChapterBatchGenerateModal.tsx`
+- 入口：`frontend/src/pages/chapters/ChaptersPage.tsx`
+- 内容：`frontend/src/pages/chapters/generation/ChapterBatchGenerateModal.tsx`
 - 检查点：
   1. 弹窗标题、底部按钮、摘要卡片均为正常中文。
   2. “修复重点 / 当前修复策略 / 当前提示依据 / 当前最弱项”显示正常。
@@ -40,8 +40,8 @@
   5. 打开批量生成后，滚动区域只在弹窗内部，不影响底层页面。
 
 ## 章节页：整章重生成
-- 入口：`frontend/src/pages/Chapters.tsx`
-- 内容：`frontend/src/components/ChapterRegenerationModal.tsx`
+- 入口：`frontend/src/pages/chapters/ChaptersPage.tsx`
+- 内容：`frontend/src/pages/chapters/components/ChapterRegenerationModal.tsx`
 - 检查点：
   1. 自动修复建议、最近质量信号、修改来源能正常显示。
   2. 自定义修改要求与联网检索位于同一首屏区域，减少来回滚动。
@@ -50,8 +50,8 @@
   5. 长内容时弹窗 body 内部滚动正常，不出现超出视口导致难以操作的问题。
 
 ## 编辑器：局部智能重写
-- 入口：`frontend/src/pages/Chapters.tsx`
-- 内容：`frontend/src/components/PartialRegenerateModal.tsx`
+- 入口：`frontend/src/pages/chapters/ChaptersPage.tsx`
+- 内容：`frontend/src/pages/chapters/editor/PartialRegenerateModal.tsx`
 - 检查点：
   1. 原文内容、重写要求、生成设置三块结构清晰。
   2. 长度控制、联网检索、查询词首屏可见，不必滑到很下面。

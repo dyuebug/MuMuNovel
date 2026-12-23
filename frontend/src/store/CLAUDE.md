@@ -39,9 +39,9 @@
 - 跨组件事件总线：`frontend/src/store/eventBus.ts`
 
 典型消费方：
-- `ProjectDetail.tsx` / `ProjectList.tsx` / `Outline.tsx` / `Chapters.tsx` / `Characters.tsx` 直接消费 `useStore`
+- `ProjectDetailPage.tsx` / `ProjectsPage.tsx` / `OutlinePage.tsx` / `ChaptersPage.tsx` / `CharactersPage.tsx` 直接消费 `useStore`
 - `BackgroundTaskCenter.tsx`、`SSEProgressModal.tsx`、`SSELoadingOverlay.tsx`、多处页面消费 `useBackgroundTaskStore`
-- `ProjectList.tsx` 与 `Settings.tsx` 通过 `eventBus` + `EventNames.SWITCH_TO_MCP_VIEW` 做视图切换联动
+- `ProjectsPage.tsx` 与 `SettingsPage.tsx` 通过 `eventBus` + `EventNames.SWITCH_TO_MCP_VIEW` 做视图切换联动
 - 各 feature 的 query、command 和 workflow 调用领域 API，并通过公开 Store action 写回状态
 
 ---
@@ -102,7 +102,7 @@
 关键点：
 - 提供 `on/off/emit/once/removeAllListeners/listenerCount`
 - 当前事件名覆盖：项目、角色、大纲、章节、视图切换
-- 已知显式使用场景：`Settings.tsx` 触发 `SWITCH_TO_MCP_VIEW`，`ProjectList.tsx` 监听后切换首页宿主视图
+- 已知显式使用场景：`SettingsPage.tsx` 触发 `SWITCH_TO_MCP_VIEW`，`ProjectsPage.tsx` 监听后切换首页宿主视图
 
 说明：事件总线使用范围相对有限，主要用于少量跨页面/跨视图跳转联动。
 
@@ -180,7 +180,7 @@
 3. `frontend/src/features/projects/storeSync.ts`
 4. `frontend/src/store/eventBus.ts`
 5. `frontend/src/components/BackgroundTaskCenter.tsx`
-6. `frontend/src/pages/ProjectDetail.tsx`
+6. `frontend/src/pages/project-detail/ProjectDetailPage.tsx`
 
 ---
 

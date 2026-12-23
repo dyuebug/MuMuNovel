@@ -37,7 +37,7 @@ backend/
   static/                               frontend build output
 ```
 
-Prefer domain-local helpers under the existing services. Add a module when it owns a rule, transaction or integration boundary. Avoid layers that only pass through arguments.
+Group Rust routes and services by domain under `src/api/<domain>/` and `src/services/<domain>/`. Register children in `mod.rs` and use short responsibility names within the domain. Prefer domain-local helpers under the existing services. Add a module when it owns a rule, transaction or integration boundary. Avoid layers that only pass through arguments.
 
 ## Module Organization
 
@@ -178,8 +178,8 @@ Put Rust regressions beside their owning module with `#[cfg(test)]` or in its te
 
 ## Examples
 
-- [Batch HTTP adapter](../../../backend-rs/src/api/chapter_batch_generation.rs)
-- [Batch workflow](../../../backend-rs/src/services/chapter_batch_generation_write_workflow_service/write_workflow_owner.rs)
+- [Batch HTTP adapter](../../../backend-rs/src/api/chapters/batch_generation.rs)
+- [Batch workflow](../../../backend-rs/src/services/chapters/batch_generation/write_workflow/write_workflow_owner.rs)
 - [Task persistence](../../../backend-rs/src/tasks/persistence.rs)
 
 ## Anti-Patterns

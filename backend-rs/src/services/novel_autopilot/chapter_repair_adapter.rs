@@ -4,15 +4,15 @@ use serde_json::{json, Value};
 use crate::{
     models::novel_autopilot_run,
     services::{
-        chapter_candidate_route_gateway_service::ChapterCandidateRouteGatewayConfig,
-        chapter_generation_execution_contract_service::prepare_role_aware_generation_execution_config,
-        chapter_repair_generation_service::{
+        chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig,
+        chapters::generation::execution_contract::prepare_role_aware_generation_execution_config,
+        chapters::repair_generation::{
             generate_chapter_repair_candidate_for_autopilot,
             AutopilotChapterRepairGenerationRequest, ChapterRepairCandidate,
             ChapterRepairGenerationError,
         },
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        generation_contract_service::GenerationIntentKind,
+        generation::contract::GenerationIntentKind,
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };

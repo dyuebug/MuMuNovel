@@ -14,7 +14,7 @@ use crate::ai::types::{
     AIRequestError, AIResponse, AIStreamChunk, ChatMessage, CompletionRequestRef,
     OwnedCompletionRequest, ToolChoice, ToolDef,
 };
-use crate::services::settings_service::default_model_for_provider;
+use crate::services::system::settings::default_model_for_provider;
 
 pub struct AIService {
     config: AIConfig,

@@ -1,16 +1,17 @@
+use super::waiting::waiting_human_view;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 
 use crate::{
     models::{novel_autopilot_run, project},
     services::{
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        project_service::ProjectService,
-        wizard_outline_generation_service::{
+        projects::manage::ProjectService,
+        wizard::outline::{
             generate_outline_plan_for_project_with_guidance, GeneratedOutlineItem,
             GeneratedOutlinePlan, WizardOutlineGenerationError,
         },
-        wizard_service::GenerateOutlinePlanForProject,
+        wizard::setup::GenerateOutlinePlanForProject,
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };
@@ -105,26 +106,8 @@ pub(crate) async fn execute_outline_design_step(
             );
             Ok(())
         },
-        {
-            let output_observer = output_observer.clone();
-            move |content| {
-                let output_observer = output_observer.clone();
-                async move {
-                    output_observer.content(content).await;
-                    Ok(())
-                }
-            }
-        },
-        {
-            let output_observer = output_observer.clone();
-            move |reasoning| {
-                let output_observer = output_observer.clone();
-                async move {
-                    output_observer.reasoning(reasoning).await;
-                    Ok(())
-                }
-            }
-        },
+        |text| output_observer.forward_content(text),
+        |text| output_observer.forward_reasoning(text),
     )
     .await
     {
@@ -355,25 +338,6 @@ async fn finish_waiting_human(
     })
 }
 
-fn waiting_human_view(
-    run: &novel_autopilot_run::Model,
-    terminal: &ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
-    reason_code: &str,
-) -> Value {
-    json!({
-        "run_id": run.id,
-        "run_status": run.status,
-        "run_epoch": run.epoch,
-        "run_version": run.version,
-        "dispatch_status": "waiting_human",
-        "reason_code": reason_code,
-        "step_id": terminal.step.id,
-        "step_type": step.step_type,
-        "step_status": terminal.step.status,
-    })
-}
-
 fn ensure_not_cancelled(
     cancellation_token: &CooperativeCancellationToken,
 ) -> Result<(), OutlineAdapterError> {
@@ -391,7 +355,7 @@ mod tests {
     use super::{outline_commit, outline_item_commit};
     use crate::{
         models::project,
-        services::wizard_outline_generation_service::{
+        services::wizard::outline::{
             GeneratedOutlineCharacterRef, GeneratedOutlineItem, GeneratedOutlinePlan,
             GeneratedPendingChapter,
         },

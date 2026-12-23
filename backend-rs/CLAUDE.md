@@ -4,9 +4,11 @@
 
 ## 选择修改位置
 
+从 [API 模块](src/api/mod.rs) 和 [业务模块](src/services/mod.rs) 查找领域。以章节为例，路由在 [api/chapters](src/api/chapters/mod.rs)，业务在 [services/chapters](src/services/chapters/mod.rs)。文件名使用领域内的职责名，如 `batch_generation/read_context.rs`。模块级测试辅助代码放在最近的共同父模块，保留 `#[cfg(test)]`。
+
 - 协议转换、身份提取和 HTTP 错误映射放在 `src/api/`。保留客户端已使用的状态码、字段与事件顺序。
 - 业务规则和事务归 `src/services/` 对应用例。优先私有函数或业务内模块，确认语义一致后再共享。稳定的生成契约在 [generation-contract](crates/generation-contract/src/lib.rs)。
-- `src/models/` 对应数据库模型。迁移执行在 [schema_migration_metadata_service.rs](src/services/schema_migration_metadata_service.rs)。避免启动时隐式修改表结构。
+- `src/models/` 对应数据库模型。迁移执行在 [migrations.rs](src/services/system/migrations.rs)。避免启动时隐式修改表结构。
 - `src/tasks/` 管理通用任务。本地快照和 PostgreSQL 共享模式分别验证，改动共享模式时运行 `postgres_shared_background_task_lifecycle`。批量章节和自动创作另有数据库记录，修改前阅读[任务状态与恢复](../docs/architecture/evolution.zh-CN.md)。
 - `src/ai/` 与 `src/mcp/` 隔离外部能力。修改重试前核对请求计费、取消和写入幂等性。
 

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     models::{chapter, novel_autopilot_run, novel_autopilot_step_run, plot_analysis},
-    services::chapter_analysis_runtime_service::persistence_owner::{
+    services::chapters::analysis::runtime::persistence_owner::{
         build_plot_analysis_active_model, synchronize_chapter_analysis_derivatives,
     },
 };

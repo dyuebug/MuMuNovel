@@ -12,12 +12,12 @@ test.describe('outline view model', () => {
   test('keeps outline parsing outside the page component', async () => {
     const [modelSource, pageSource] = await Promise.all([
       readFile(new URL('../src/features/outlines/viewModel.ts', import.meta.url), 'utf8'),
-      readFile(new URL('../src/pages/Outline.tsx', import.meta.url), 'utf8'),
+      readFile(new URL('../src/pages/outline/OutlinePage.tsx', import.meta.url), 'utf8'),
     ]);
 
     expect(modelSource).not.toMatch(/from ['"]react['"]/);
     expect(modelSource).not.toMatch(/(?:window|document|localStorage|console)\./);
-    expect(pageSource).toContain("from '../features/outlines/viewModel'");
+    expect(pageSource).toContain("from '../../features/outlines/viewModel'");
     expect(pageSource).not.toMatch(/function parseOutlineStructure\b/);
     expect(pageSource).not.toMatch(/function parseCharacterEntries\b/);
   });

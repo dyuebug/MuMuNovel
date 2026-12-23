@@ -35,7 +35,7 @@ The codebase contains both active refactors and compatibility layers, so
 ### 1. Scope / Trigger
 
 - Trigger: Batch chapter generation advances from one chapter to the next.
-- Owner: `backend-rs/src/services/chapter_batch_generation_runtime_state_service/runtime_driver_owner.rs`.
+- Owner: `backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs`.
 
 ### 2. Signatures
 
@@ -113,17 +113,17 @@ BatchGenerationPostWriteGuardPlan::resolve(task_exists, true)
   `quality_gate_action=manual_review` from the candidate gateway or follow-up
   analysis.
 - Owner:
-  `backend-rs/src/services/chapter_single_generation_result_lifecycle_service/lifecycle_owner.rs`
+  `backend-rs/src/services/chapters/single_generation/result_lifecycle/lifecycle_owner.rs`
   and
-  `backend-rs/src/services/chapter_single_generation_runtime_state_service/terminal_state_owner.rs`
+  `backend-rs/src/services/chapters/single_generation/runtime_state/terminal_state_owner.rs`
   and
-  `backend-rs/src/services/chapter_batch_generation_task_payload_base_service/quality_terminal_status_owner.rs`
+  `backend-rs/src/services/chapters/batch_generation/task_payload_base/quality_terminal_status_owner.rs`
   and
-  `backend-rs/src/services/chapter_batch_generation_runtime_state_service/runtime_driver_owner.rs`
+  `backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs`
   and
-  `backend-rs/src/services/chapter_batch_generation_read_context_service/stream_state_owner.rs`
+  `backend-rs/src/services/chapters/batch_generation/read_context/stream_state_owner.rs`
   and
-  `backend-rs/src/services/chapter_generation_runtime_service/story_repair_quality_context_owner.rs`.
+  `backend-rs/src/services/chapters/generation/runtime/story_repair_quality_context_owner.rs`.
 
 ### 2. Contracts
 
@@ -165,7 +165,7 @@ BatchGenerationPostWriteGuardPlan::resolve(task_exists, true)
 - Trigger: Batch task read/status/list queries evaluate whether a `pending` or
   `running` generation task should be automatically recovered as failed.
 - Owner:
-  `backend-rs/src/services/chapter_batch_generation_read_context_service/task_recovery_owner.rs`
+  `backend-rs/src/services/chapters/batch_generation/read_context/task_recovery_owner.rs`
   and read callers in
   `backend-rs/src/services/chapter_batch_generation_read_context_service/`.
 
@@ -393,7 +393,7 @@ Progress accounting:
   `users-list-auth-guard-python-fallback`,
   `users-set-admin-auth-guard-python-fallback`, and
   `users-reset-password-auth-guard-python-fallback` are retired route-group
-  fallback probes; `backend-rs/src/api/users.rs` plus the Rust
+  fallback probes; `backend-rs/src/api/accounts/users.rs` plus the Rust
   `users-current/list/set-admin/reset-password` probes are the readiness
   evidence. `backend/app/api/users.py` may remain as a rollback/source map,
   but these retired probes must not be reintroduced unless the Rust users route
@@ -408,7 +408,7 @@ Progress accounting:
   `book-import-apply-auth-guard-python-fallback`,
   `book-import-retry-stream-auth-guard-python-fallback`, and
   `book-import-apply-stream-auth-guard-python-fallback` are retired
-  route-group fallback probes; `backend-rs/src/api/book_import.rs` plus the
+  route-group fallback probes; `backend-rs/src/api/books/import.rs` plus the
   Rust `book-import-*` probes are the readiness evidence. Python book import
   route/service/schema files may remain as rollback/source maps, but these
   retired probes must not be reintroduced unless the Rust book import route
@@ -421,7 +421,7 @@ Progress accounting:
   `outlines-generate-stream-auth-guard-python-fallback`,
   `outlines-batch-expand-stream-auth-guard-python-fallback`, and
   `outlines-create-chapters-from-plans-auth-guard-python-fallback` are retired
-  route-group fallback probes; `backend-rs/src/api/outlines.rs` plus the Rust
+  route-group fallback probes; `backend-rs/src/api/story/outlines.rs` plus the Rust
   `outlines-*` probes are the readiness evidence. Python outlines
   route/model/schema/service files may remain as rollback/source maps, but
   these retired probes must not be reintroduced unless the Rust outlines route
@@ -434,7 +434,7 @@ Progress accounting:
   `characters-generate-stream-auth-guard-python-fallback`,
   `characters-export-auth-guard-python-fallback`, and
   `characters-import-auth-guard-python-fallback` are retired regular fallback
-  probes; `backend-rs/src/api/characters.rs` plus the Rust `characters-*`
+  probes; `backend-rs/src/api/cast/characters.rs` plus the Rust `characters-*`
   regular route probes are the readiness evidence. Do not remove or count
   `characters-validate-import-auth-guard-python-fallback` under this regular
   fallback rule: it is asymmetric evidence paired with
@@ -456,7 +456,7 @@ Progress accounting:
   `auth-callback-missing-code-python-fallback`,
   `auth-local-login-invalid-credentials-python-fallback`, and
   `auth-bind-login-invalid-credentials-python-fallback` are retired auth
-  fallback probes; `backend-rs/src/api/auth.rs`,
+  fallback probes; `backend-rs/src/api/accounts/auth.rs`,
   `backend-rs/src/middleware/auth.rs`, and the Rust auth/password service
   owners are the readiness evidence. Python auth route, middleware, user, and
   password files may remain as rollback/source maps, but the retired auth
@@ -507,7 +507,7 @@ cargo check --manifest-path "backend-rs/Cargo.toml" --target-dir "E:/Code/Projec
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_narrative_cleaner_service.rs`
+  `backend-rs/src/services/chapters/narrative_cleaner.rs`
 - Expected owner functions:
   `sanitize_generated_narrative_text(text) -> (String, usize)`.
 - Expected owner functions:
@@ -517,7 +517,7 @@ cargo check --manifest-path "backend-rs/Cargo.toml" --target-dir "E:/Code/Projec
 - Expected production consumer:
   `ChapterGenerationRuntimeContext::build_generated_result(response)
   -> Result<GeneratedChapterResult, String>` in
-  `backend-rs/src/services/chapter_generation_runtime_service.rs`.
+  `backend-rs/src/services/chapters/generation/runtime.rs`.
 
 ### 3. Contracts
 - Generated narrative cleanup must remove meta-only or workflow lines such as
@@ -607,7 +607,7 @@ fn build_generated_result(&self, response: AIResponse) -> Result<GeneratedChapte
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_output_service.rs`.
+  `backend-rs/src/services/chapters/candidate/output.rs`.
 - Expected owner function:
   `collect_generation_candidate_output(request, on_chunk)
   -> Result<ChapterCandidateOutput, String>`.
@@ -734,7 +734,7 @@ if full_content.chars().count() > limit {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_generation_service.rs`.
+  `backend-rs/src/services/chapters/candidate/generation.rs`.
 - Expected owner function:
   `generate_candidate_pool_workflow(request, dependencies)
   -> Result<ChapterCandidateGenerationResult, String>`.
@@ -820,7 +820,7 @@ if full_content.chars().count() > limit {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_record_service.rs`.
+  `backend-rs/src/services/chapters/candidate/record.rs`.
 - Expected owner function:
   `build_generation_candidate_record(request, quality_evaluator,
   quality_gate_plan_builder, log_warning)
@@ -918,7 +918,7 @@ if full_content.chars().count() > limit {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_finalize_service.rs`.
+  `backend-rs/src/services/chapters/candidate/finalize.rs`.
 - Expected owner functions:
   `resolve_final_candidate_state(request, selected_candidate, candidates,
   quality_gate_plan_builder, dependencies) -> ChapterCandidateFinalizeState`.
@@ -1015,7 +1015,7 @@ if full_content.chars().count() > limit {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_word_budget_repair_service.rs`.
+  `backend-rs/src/services/chapters/candidate/word_budget_repair.rs`.
 - Expected owner function:
   `maybe_apply_word_budget_repair_workflow(request, selected_candidate,
   candidates, dependencies) -> ChapterCandidateWordBudgetRepairResult`.
@@ -1108,7 +1108,7 @@ if full_content.chars().count() > limit {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_targeted_final_repair_service.rs`.
+  `backend-rs/src/services/chapters/candidate/targeted_final_repair.rs`.
 - Expected owner function:
   `execute_targeted_final_repair_pass_workflow(request, selected_candidate,
   candidates, dependencies) -> ChapterCandidateTargetedFinalRepairResult`.
@@ -1205,7 +1205,7 @@ if full_content.chars().count() > limit {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_runtime_state_service.rs`
+  `backend-rs/src/services/chapters/candidate/runtime_state.rs`
 - Expected owner functions:
   `resolve_generation_attempt_labels(candidate_index, is_word_budget_repair)`
   returns `generation_path` plus `attempt_kind`.
@@ -1293,7 +1293,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 ## Scenario: Rust chapter batch generation route seam
 
 ### 1. Scope / Trigger
-- Trigger: a change touches `backend-rs/src/api/chapter_batch_generation.rs`
+- Trigger: a change touches `backend-rs/src/api/chapters/batch_generation.rs`
   or its service-owned task/query/stream/runtime helpers.
 - Why this needs code-spec depth: the route group spans HTTP, SSE, task
   persistence, resume/recover semantics, and compatibility response shapes.
@@ -2465,7 +2465,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 - Trigger: a change touches Rust startup/runtime boundary files such as
   `backend-rs/src/config.rs`, `backend-rs/src/main.rs`,
   `backend-rs/src/db/connection.rs`, `backend-rs/src/api/router.rs`,
-  `backend-rs/src/api/auth.rs`, or `backend-rs/src/middleware/auth.rs`.
+  `backend-rs/src/api/accounts/auth.rs`, or `backend-rs/src/middleware/auth.rs`.
 - Why this needs code-spec depth: these files own environment wiring,
   startup failure policy, credentialed browser access, cookie policy, and
   public-vs-protected route boundaries. A small local edit can silently widen
@@ -2479,7 +2479,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 - `api::router::build(...) -> Result<Router, RouterBuildError>` owns CORS
   layer construction and may fail when `CORS_ORIGINS` is invalid for the
   selected runtime mode.
-- Auth cookie writers in `backend-rs/src/api/auth.rs` must route through one
+- Auth cookie writers in `backend-rs/src/api/accounts/auth.rs` must route through one
   local cookie builder/helper boundary instead of ad hoc format strings.
 - `middleware::auth::is_public(path: &str)` remains the owner of public-path
   auth bypass policy and should be expressed as explicit exact/prefix match
@@ -2580,7 +2580,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 ## Scenario: Rust settings models provider contract boundary
 
 ### 1. Scope / Trigger
-- Trigger: a change touches `backend-rs/src/api/settings.rs` model-discovery
+- Trigger: a change touches `backend-rs/src/api/system/settings.rs` model-discovery
   paths such as `get_available_models(...)`, `/settings/fetch-models`, or the
   helper functions that build provider-specific model-list requests.
 - Why this needs code-spec depth: `settings/models` is not a generic “GET
@@ -2677,7 +2677,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 ## Scenario: Rust settings function-calling probe contract boundary
 
 ### 1. Scope / Trigger
-- Trigger: a change touches `backend-rs/src/api/settings.rs`
+- Trigger: a change touches `backend-rs/src/api/system/settings.rs`
   `check_function_calling(...)`, or the Rust AI owner path it depends on
   (`backend-rs/src/ai/service.rs`, `backend-rs/src/ai/clients/openai.rs`,
   `backend-rs/src/ai/clients/anthropic.rs`, `backend-rs/src/ai/types.rs`).
@@ -2817,7 +2817,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 ## Scenario: Rust settings API-connection probe contract boundary
 
 ### 1. Scope / Trigger
-- Trigger: a change touches `backend-rs/src/api/settings.rs`
+- Trigger: a change touches `backend-rs/src/api/system/settings.rs`
   `test_api_connection(...)`, the preset-test path that reuses it, or adjacent
   probe helper functions such as `build_probe_endpoint_diagnostics(...)` and
   `build_probe_details(...)`.
@@ -3267,7 +3267,7 @@ fn insert_python_query_snapshot_runtime_fields(checkpoint: &mut Map<String, Valu
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_executor_service.rs`.
+  `backend-rs/src/services/chapters/candidate/executor.rs`.
 - Expected owner function:
   `generate_best_ranked_candidate_workflow(request, dependencies)
   -> Result<Value, String>`.
@@ -3476,7 +3476,7 @@ assert!(!readiness.cutover_blockers.is_empty());
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_rerank_service.rs`.
+  `backend-rs/src/services/chapters/candidate/rerank.rs`.
 - Expected owner functions include:
   `select_best_generation_candidate(...)`,
   `should_generate_additional_candidate(...)`,
@@ -3536,7 +3536,7 @@ assert!(!readiness.cutover_blockers.is_empty());
 - Manual-review targeted candidate with allowed focus areas and score floor
   -> targeted repair and follow-up formulas accept it when attempt kind allows.
 - Wiring readiness after this owner exists -> rerank formula names point to
-  `backend-rs/src/services/chapter_candidate_rerank_service.rs` and external
+  `backend-rs/src/services/chapters/candidate/rerank.rs` and external
   formula blocker count is zero.
 
 ### 5. Good/Base/Bad Cases
@@ -3591,7 +3591,7 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_executor_default_dependency_service.rs`.
+  `backend-rs/src/services/chapters/candidate/executor_default_dependency.rs`.
 - Expected owner function:
   `generate_best_ranked_candidate_with_default_dependency_wiring(request,
   collect_output, build_record, quality_gate_plan_builder) -> Result<Value,
@@ -3666,7 +3666,7 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 - Rust quality adapter and runtime callback owner file:
   `backend-rs/src/services/chapter_candidate_quality_adapter_service.rs`.
 - Rust default dependency record mapping owner file:
-  `backend-rs/src/services/chapter_candidate_executor_default_dependency_service.rs`.
+  `backend-rs/src/services/chapters/candidate/executor_default_dependency.rs`.
 - Expected owner functions:
   `generate_best_ranked_candidate_with_runtime_adapters(...)`.
 - Expected owner functions:
@@ -3790,7 +3790,7 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs`.
+  `backend-rs/src/services/chapters/candidate/executor_production_adapter.rs`.
 - Expected owner function:
   `resolve_chapter_candidate_production_adapter_decision(...)`.
 - Expected execution owner:
@@ -3863,7 +3863,7 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_route_gateway_service.rs`.
+  `backend-rs/src/services/chapters/candidate/route_gateway.rs`.
 - Expected owner function:
   `build_chapter_candidate_route_gateway_config_from_app_config(...)`.
 - Expected owner function:
@@ -4033,11 +4033,11 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 - Rust owner file:
   `backend-rs/src/services/chapter_candidate_executor_runtime_adapter_service.rs`.
 - Rust owner file:
-  `backend-rs/src/services/chapter_candidate_executor_default_dependency_service.rs`.
+  `backend-rs/src/services/chapters/candidate/executor_default_dependency.rs`.
 - Required upstream boundary:
-  `backend-rs/src/services/chapter_candidate_executor_production_adapter_service.rs`.
+  `backend-rs/src/services/chapters/candidate/executor_production_adapter.rs`.
 - Required route-gateway boundary:
-  `backend-rs/src/services/chapter_candidate_route_gateway_service.rs`.
+  `backend-rs/src/services/chapters/candidate/route_gateway.rs`.
 - Required Send-safe executor hook shape:
   `Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'request>>`.
 - Expected observable route:
@@ -4190,7 +4190,7 @@ assert_eq!(readiness.external_formula_dependency_count, 0);
 - Rust owner file:
   `backend-rs/src/services/chapter_single_generation_candidate_quality_service.rs`.
 - Runtime consumer:
-  `backend-rs/src/services/chapter_generation_runtime_service.rs`.
+  `backend-rs/src/services/chapters/generation/runtime.rs`.
 - Adaptive profile owner:
   `backend-rs/src/services/novel_quality_profile_service.rs`.
 - Owner functions:
@@ -4366,7 +4366,7 @@ build_chapter_candidate_quality_adapter(
 ### 1. Scope / Trigger
 - Trigger: a migration package ports or tightens single-chapter stream finalize
   behavior from `backend/app/services/chapter_generation/stream/finalize_service.py`
-  into `backend-rs/src/services/chapter_single_generation_stream_workflow_service.rs`.
+  into `backend-rs/src/services/chapters/single_generation/stream_workflow.rs`.
 - Why this needs code-spec depth: stream finalize controls the externally
   observed SSE success sequence, quality gate events, final result payload,
   analysis-started event, and latest quality-history sync. Splitting this back
@@ -4375,7 +4375,7 @@ build_chapter_candidate_quality_adapter(
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_single_generation_stream_workflow_service.rs`.
+  `backend-rs/src/services/chapters/single_generation/stream_workflow.rs`.
 - Expected owner type:
   `SingleGenerationStreamSuccessArtifacts`.
 - Expected follow-up owner:
@@ -4500,13 +4500,13 @@ for step in success_artifacts.build_success_emission_plan(result) {
 
 ### 2. Signatures
 - Rust route file:
-  `backend-rs/src/api/chapter_generation_routes.rs`.
+  `backend-rs/src/api/chapters/generation.rs`.
 - Runtime owner:
-  `backend-rs/src/services/chapter_generation_runtime_service.rs`.
+  `backend-rs/src/services/chapters/generation/runtime.rs`.
 - Stream/background owners:
-  `backend-rs/src/services/chapter_single_generation_stream_workflow_service.rs`,
+  `backend-rs/src/services/chapters/single_generation/stream_workflow.rs`,
   `backend-rs/src/services/chapter_single_generation_write_workflow_service.rs`,
-  and `backend-rs/src/services/chapter_single_generation_runtime_state_service.rs`.
+  and `backend-rs/src/services/chapters/single_generation/runtime_state.rs`.
 - Expected gateway-aware runtime function:
   `generate_and_persist_single_chapter_content_with_candidate_route_gateway(...)`.
 - Active-route smoke owner:
@@ -4711,7 +4711,7 @@ for step in success_artifacts.build_success_emission_plan(result) {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_draft_history_service.rs`.
+  `backend-rs/src/services/chapters/draft/history.rs`.
 - Expected owner functions:
   `parse_reviser_result_from_history(generated_content) -> Option<Value>`.
 - Expected owner functions:
@@ -4819,7 +4819,7 @@ fn parse_checker_result(history: &generation_history::Model) -> Option<Value> {
 
 ### 2. Signatures
 - Rust owner file:
-  `backend-rs/src/services/chapter_generation_prompt_service.rs`.
+  `backend-rs/src/services/chapters/generation/prompt.rs`.
 - Expected owner helpers:
   `normalize_creative_mode(value) -> Option<&'static str>`.
 - Expected owner helpers:
@@ -5330,9 +5330,9 @@ Keep fixtures reusable and assertions independent. Verify authorization, cancell
 
 ## Examples
 
-- Batch HTTP and workflow boundary in `backend-rs/src/api/chapter_batch_generation.rs`
-- Readiness in `backend-rs/src/services/production_readiness_service.rs`
-- Runtime settings regressions in `backend-rs/src/api/settings.rs`
+- Batch HTTP and workflow boundary in `backend-rs/src/api/chapters/batch_generation.rs`
+- Readiness in `backend-rs/src/services/system/production_readiness.rs`
+- Runtime settings regressions in `backend-rs/src/api/system/settings.rs`
 
 ## Forbidden / Discouraged Patterns
 
@@ -5348,7 +5348,7 @@ Keep fixtures reusable and assertions independent. Verify authorization, cancell
 
 - Trigger: adding or changing a Rust `background_tasks` task type whose request may
   run without a project.
-- Owner: `backend-rs/src/api/background_tasks.rs`.
+- Owner: `backend-rs/src/api/workflows/background_tasks.rs`.
 
 ### 2. Signatures
 
@@ -6833,7 +6833,7 @@ let receipt = dispatch_autopilot_tool_call(db, context, &payload.tool_name, &pay
 ### 1. Scope / Trigger
 
 - Trigger: a health/readiness test asserts metadata derived from the Rust PostgreSQL migration catalog.
-- Scope: test-only readiness assertions in `backend-rs/src/api/health.rs`; the canonical catalog remains
+- Scope: test-only readiness assertions in `backend-rs/src/api/system/health.rs`; the canonical catalog remains
   `schema_migration_metadata_service::postgres_revision_catalog()`.
 
 ### 2. Signatures

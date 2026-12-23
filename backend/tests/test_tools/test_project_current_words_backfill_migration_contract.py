@@ -11,7 +11,8 @@ RUST_MIGRATION_METADATA = (
     / "backend-rs"
     / "src"
     / "services"
-    / "schema_migration_metadata_service.rs"
+    / "system"
+    / "migrations.rs"
 )
 REVISION = "20260810_project_current_words_backfill"
 DOWN_REVISION = "20260807_autopilot_human_decisions"

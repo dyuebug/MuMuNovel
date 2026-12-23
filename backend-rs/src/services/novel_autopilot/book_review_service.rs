@@ -5,11 +5,11 @@ use sha2::{Digest, Sha256};
 use crate::{
     models::{chapter, plot_analysis},
     services::{
-        book_completion_consistency_service::{
+        books::completion_consistency::{
             load_book_completion_consistency, BookCompletionConsistencyError,
             BookCompletionConsistencyReport,
         },
-        chapter_content_digest_service::chapter_content_digest,
+        chapters::content_digest::chapter_content_digest,
     },
 };
 

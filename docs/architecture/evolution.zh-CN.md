@@ -17,6 +17,10 @@ React 浏览器端
 
 生产部署由 [Compose](../../docker-compose.strangler.yml) 编排。后端和迁移程序共用 Rust 镜像，前端单独构建。Python 保存历史迁移映射、测试适配器和运维工具。当前仍有 SQL 初始化脚本和前端产物放在 `backend/` 下。详见 [Python 支撑边界](../../backend/CLAUDE.md)。
 
+### 当前代码边界
+
+[页面与业务模块对照](../05-代码结构.md#从页面追踪到业务模块)给出完整入口。React 将单页专用 UI、交互与小型辅助函数放在页面目录，跨页面工作流、请求和状态保留独立边界。Rust 在 `api` 与 `services` 层内按业务分组。模块目录控制代码可见性，Cargo 工作区与部署单元维持原有划分。
+
 ## 目标与取舍
 
 继续在一个 Rust 进程内按业务划分模块。先用现有目录、私有子模块和小范围可见性约束依赖。只有独立的稳定契约值得单独形成 crate，例如 [generation-contract](../../backend-rs/crates/generation-contract/src/lib.rs)。暂不要求引入微服务、消息队列、通用仓储接口或整仓迁移目录。
@@ -37,18 +41,18 @@ React 浏览器端
 
 | 任务 | 当前记录与入口 | 变更时需要验证 |
 | --- | --- | --- |
-| 通用后台任务 | 默认[本地快照](../../backend-rs/src/tasks/persistence.rs)，可选[共享任务表](../../backend-rs/src/tasks/shared.rs)和[跨实例订阅](../../backend-rs/src/api/background_tasks/shared.rs) | 分别验证本地损坏恢复、共享领取、取消、旧执行者拒写和重订阅 |
-| 批量章节生成 | [任务表](../../backend-rs/src/models/batch_generation_task.rs)、[快照表](../../backend-rs/src/models/batch_generation_snapshot.rs)、[读取与恢复](../../backend-rs/src/services/chapter_batch_generation_read_context_service.rs) | 任务归属、取消与完成竞争、历史字段缺失、恢复后避免重复写章 |
+| 通用后台任务 | 默认[本地快照](../../backend-rs/src/tasks/persistence.rs)，可选[共享任务表](../../backend-rs/src/tasks/shared.rs)和[跨实例订阅](../../backend-rs/src/api/workflows/background_tasks/shared.rs) | 分别验证本地损坏恢复、共享领取、取消、旧执行者拒写和重订阅 |
+| 批量章节生成 | [任务表](../../backend-rs/src/models/batch_generation_task.rs)、[快照表](../../backend-rs/src/models/batch_generation_snapshot.rs)、[读取与恢复](../../backend-rs/src/services/chapters/batch_generation/read_context.rs) | 任务归属、取消与完成竞争、历史字段缺失、恢复后避免重复写章 |
 | 全书自动创作 | [运行表](../../backend-rs/src/models/novel_autopilot_run.rs)、[步骤表](../../backend-rs/src/models/novel_autopilot_step_run.rs)、[持久化](../../backend-rs/src/services/novel_autopilot/repository.rs) | 运行版本、步骤领取、用户决策、旧执行者提交、启动时对账 |
 
 ### 任务边界与验证范围
 
-默认 `BACKGROUND_TASK_STORE=local` 仅适合单实例。设置为 `postgres` 前先完成[独立迁移](../../backend-rs/src/services/schema_migration_shared_tasks.sql)，所有实例使用同一数据库、存储模式和登录配置。升级和回退时先停止接收任务并处理完活动任务。两种存储之间没有自动导入或双写。详见[部署指南](../09-部署指南.md)。
+默认 `BACKGROUND_TASK_STORE=local` 仅适合单实例。设置为 `postgres` 前先完成[独立迁移](../../backend-rs/src/services/system/schema_migration_shared_tasks.sql)，所有实例使用同一数据库、存储模式和登录配置。升级和回退时先停止接收任务并处理完活动任务。两种存储之间没有自动导入或双写。详见[部署指南](../09-部署指南.md)。
 
 - 同用户、项目、类型和非空请求指纹的活动记录共享一项任务。数据库时间控制 30 秒租约，执行者每 2 秒续租。接管使用行锁和新令牌，过期执行者不能提交进度、结果或分片。远程取消的协作信号由续租检测，已完成的外部调用无法撤销。
 - 仅单段润色和三个灵感生成入口允许自动重跑。带可识别凭据字段的请求不保存重放参数。其他任务按恢复策略标记中断，整书任务通过 Run 的版本和 epoch 对账。过期任务记录无法解析时，用独立列重建失败提示并要求人工检查，后续任务可继续领取。模型调用可能重复计费。任务结果、检查点和可重放输入按敏感业务数据保护，终态清空重放输入。
 - 共享 SSE 连接先返回当前快照，活动订阅每 350 毫秒检查版本。短期分片保存在 PostgreSQL UNLOGGED 表，每项最多 200 条，仅读取最近 60 秒，定期清理。分片可能因断流、接管或数据库重启丢失。重连重读当前状态，不能依赖完整分片回放。已结束的任务收到迟到的进度更新时，向所属用户返回当前状态并保留终态。终态任务按两小时及总量 2,000 条清理，保留活动任务。
-- 批量章节使用[正文提交凭据](../../backend-rs/src/services/chapter_batch_generation_runtime_state_service/chapter_commit.rs)。正文、历史、字数与凭据一起提交，分析完成后更新检查点。中断后从已保存章节继续分析，用户修改正文时阻止自动覆盖。历史快照沿用原有兼容路径。运行中断仍需通过业务入口恢复，通用租约不接管独立批次。
+- 批量章节使用[正文提交凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。正文、历史、字数与凭据一起提交，分析完成后更新检查点。中断后从已保存章节继续分析，用户修改正文时阻止自动覆盖。历史快照沿用原有兼容路径。运行中断仍需通过业务入口恢复，通用租约不接管独立批次。
 
 ### 正文安全与运行保护
 
@@ -89,9 +93,9 @@ React 浏览器端
 | 阶段 | 实现与验证入口 |
 | --- | --- |
 | 1 | [批量生成用例](../05-代码结构.md)列出创建、正文、进度、取消、恢复和前端重查各自的写入边界 |
-| 2 | [续写大纲](../../backend-rs/src/api/outlines.rs)共用流式收集和一次重试，扩写共用[基础字段](../../backend-rs/src/services/outline_expansion_generation_service.rs)。[自动创作仓储](../../backend-rs/src/services/novel_autopilot/repository.rs)统一数据库错误、配置错误和领取结果读取，原来分别有 10、7、6 处同名实现 |
-| 3 | [生成测试样本](../../backend-rs/src/services/chapter_generation_test_support.rs)仅在测试时编译，共用章节、独立数据库、执行配置和恢复快照。测试保留各自请求参数和断言 |
-| 4 | [项目一致性](../../backend-rs/src/services/project_service/consistency.rs)按项目串行修复。[章节修复和润色](../../backend-rs/src/services/novel_autopilot/chapter_repository.rs)共用提交事务。[批量回归](../../backend-rs/src/services/chapter_batch_generation_runtime_state_service/tests.rs)检查回滚、重试竞争、取消和迟到进度 |
+| 2 | [续写大纲](../../backend-rs/src/api/story/outlines.rs)共用流式收集和一次重试，扩写共用[基础字段](../../backend-rs/src/services/story/outline_expansion_generation.rs)。[自动创作仓储](../../backend-rs/src/services/novel_autopilot/repository.rs)统一数据库错误、配置错误和领取结果读取，原来分别有 10、7、6 处同名实现 |
+| 3 | [生成测试样本](../../backend-rs/src/services/chapters/test_support.rs)仅在测试时编译，共用章节、独立数据库、执行配置和恢复快照。测试保留各自请求参数和断言 |
+| 4 | [项目一致性](../../backend-rs/src/services/projects/manage/consistency.rs)按项目串行修复。[章节修复和润色](../../backend-rs/src/services/novel_autopilot/chapter_repository.rs)共用提交事务。[批量回归](../../backend-rs/src/services/chapters/batch_generation/runtime_state/tests.rs)检查回滚、重试竞争、取消和迟到进度 |
 | 5 | [批量会话回归](../../frontend/e2e/chapter-batch-generation-session.spec.ts)覆盖刷新和取消，[单章回归](../../frontend/e2e/chapter-generation-runtime.spec.ts)覆盖断流和项目切换。页面与任务中心复用[进度计算](../../frontend/src/features/chapters/batch-generation/progressProjection.ts) |
 | 6 | [Python 支撑评估](python-support.zh-CN.md)逐项列出适配器、消费者、独有断言、Rust 覆盖和部署依赖。保留历史支撑，尚未证明行为等价的场景单独评审 |
 
@@ -108,7 +112,7 @@ React 浏览器端
 
 ### 一个小改动如何落地
 
-以[续写大纲](../../backend-rs/src/api/outlines.rs)为例。先覆盖空结果、非法 JSON、首次成功、重试成功和重试仍失败。将两种失败原因保留为不同的提示，共用一次流式请求、收集和清洗。对比调用次数、进度顺序、终态与写入结果。提取[基础参数](../../backend-rs/src/services/outline_expansion_generation_service.rs)时，保留[分段扩写](../../backend-rs/src/api/outlines/plot_expansion_owner.rs)独有的前文及起止位置。无需同时调整 URL、模型或全局目录。
+以[续写大纲](../../backend-rs/src/api/story/outlines.rs)为例。先覆盖空结果、非法 JSON、首次成功、重试成功和重试仍失败。将两种失败原因保留为不同的提示，共用一次流式请求、收集和清洗。对比调用次数、进度顺序、终态与写入结果。提取[基础参数](../../backend-rs/src/services/story/outline_expansion_generation.rs)时，保留[分段扩写](../../backend-rs/src/api/story/outlines/plot_expansion_owner.rs)独有的前文及起止位置。无需同时调整 URL、模型或全局目录。
 
 ## 度量与验证
 

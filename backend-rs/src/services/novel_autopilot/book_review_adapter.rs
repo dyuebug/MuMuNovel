@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 use crate::{
     models::novel_autopilot_run,
-    services::cooperative_cancellation_service::CooperativeCancellationToken,
+    services::workflows::cooperative_cancellation::CooperativeCancellationToken,
     tasks::types::TaskRecord,
 };
 

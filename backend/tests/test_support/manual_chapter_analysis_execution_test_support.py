@@ -23,9 +23,9 @@ SOURCE_MAP_FREEZE_REASON = (
     "behind repointed analysis route shells."
 )
 SOURCE_MAP_RUST_OWNER = (
-    "backend-rs/src/services/chapter_analysis_runtime_service.rs; "
-    "backend-rs/src/services/chapter_analysis_runtime_service/trigger_runtime_owner.rs; "
-    "backend-rs/src/services/chapter_analysis_runtime_service/persistence_owner.rs"
+    "backend-rs/src/services/chapters/analysis/runtime.rs; "
+    "backend-rs/src/services/chapters/analysis/runtime/trigger_runtime_owner.rs; "
+    "backend-rs/src/services/chapters/analysis/runtime/persistence_owner.rs"
 )
 SOURCE_MAP_ROLLBACK_FLAG = "python_chapter_analysis_routes_fallback"
 SOURCE_MAP_PHYSICAL_CLOSEOUT_ACTION = "freeze"

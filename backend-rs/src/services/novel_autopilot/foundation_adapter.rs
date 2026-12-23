@@ -1,15 +1,16 @@
+use super::waiting::waiting_human_view;
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 
 use crate::{
     models::novel_autopilot_run,
     services::{
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        foundation_generation_service::{
+        projects::manage::ProjectService,
+        story::foundation_generation::{
             generate_foundation_for_project_with_guidance, FoundationGenerationError,
             GenerateFoundationForProject, GeneratedFoundation,
         },
-        project_service::ProjectService,
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };
@@ -96,26 +97,8 @@ pub(crate) async fn execute_foundation_step(
             );
             Ok(())
         },
-        {
-            let output_observer = output_observer.clone();
-            move |content| {
-                let output_observer = output_observer.clone();
-                async move {
-                    output_observer.content(content).await;
-                    Ok(())
-                }
-            }
-        },
-        {
-            let output_observer = output_observer.clone();
-            move |reasoning| {
-                let output_observer = output_observer.clone();
-                async move {
-                    output_observer.reasoning(reasoning).await;
-                    Ok(())
-                }
-            }
-        },
+        |text| output_observer.forward_content(text),
+        |text| output_observer.forward_reasoning(text),
     )
     .await
     {
@@ -259,25 +242,6 @@ async fn finish_waiting_human(
     })
 }
 
-fn waiting_human_view(
-    run: &novel_autopilot_run::Model,
-    terminal: &ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
-    reason_code: &str,
-) -> Value {
-    json!({
-        "run_id": run.id,
-        "run_status": run.status,
-        "run_epoch": run.epoch,
-        "run_version": run.version,
-        "dispatch_status": "waiting_human",
-        "reason_code": reason_code,
-        "step_id": terminal.step.id,
-        "step_type": step.step_type,
-        "step_status": terminal.step.status,
-    })
-}
-
 fn ensure_not_cancelled(
     cancellation_token: &CooperativeCancellationToken,
 ) -> Result<(), FoundationAdapterError> {
@@ -291,7 +255,7 @@ fn ensure_not_cancelled(
 #[cfg(test)]
 mod tests {
     use super::foundation_commit;
-    use crate::services::foundation_generation_service::GeneratedFoundation;
+    use crate::services::story::foundation_generation::GeneratedFoundation;
 
     #[test]
     fn complete_generated_foundation_maps_to_repository_commit() {

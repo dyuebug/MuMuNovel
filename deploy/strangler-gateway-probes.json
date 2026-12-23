@@ -271,7 +271,7 @@
                 "python_route_registration_status": "no_python_route_registration_active_entry_source_maps_only",
                 "python_route_wiring_import_status": "route_wiring_service_physically_deleted_after_source_map_closeout",
                 "python_compat_shell_import_status": "stream_background_entry_shells_deleted_after_test_seam_migration",
-                "rust_route_owner": "backend-rs/src/api/chapter_generation_routes.rs"
+                "rust_route_owner": "backend-rs/src/api/chapters/generation.rs"
               },
               "db_backed_business_smoke": {
                 "owner": "chapter_single_generation_runtime_restore_workflow_service",
@@ -473,7 +473,7 @@
                 "python_bootstrap_registration": "bootstrap_registration_deleted_no_route_wiring_loader_remains",
                 "python_route_module_import_status": "legacy_batch_route_module_deleted_after_route_wiring_repoint",
                 "python_route_registration_status": "no_python_route_registration_route_package_deleted_test_only_adapter_survives",
-                "rust_route_owner": "backend-rs/src/api/chapter_batch_generation.rs",
+                "rust_route_owner": "backend-rs/src/api/chapters/batch_generation.rs",
                 "routes_to_rust": [
                   "/api/chapters/project/{project_id}/batch-generate",
                   "/api/chapters/batch-generate/{batch_id}/status",

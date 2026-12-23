@@ -98,8 +98,8 @@ frontend/
 
 ### 项目内嵌套路由
 
-- `autopilot` → `NovelAutopilot.tsx`
-挂在 `/project/:projectId`：
+- `autopilot` → `NovelAutopilotPage.tsx`
+挂在 `/project/:projectId` 下。
 - `world-setting`
 - `careers`
 - `outline`
@@ -112,9 +112,8 @@ frontend/
 - `foreshadows`
 - `writing-styles`
 - `prompt-workshop`
-- `sponsor`
 
-说明：`src/pages/` 中还有 `BookImport.tsx`、`BookshelfPage.tsx` 等页面文件，但当前 `src/app/router/AppRouter.tsx` 未暴露对应路由。
+项目列表内嵌书架和拆书视图。赞助页保留源码，当前没有独立路由。详见[页面地图](src/pages/CLAUDE.md)。
 
 ---
 
@@ -172,7 +171,7 @@ frontend/
 
 ## 开发约定
 
-- 页面放 `src/pages/`，共享 UI 放 `src/components/`
+- 页面入口放 `src/pages/<page>/<Name>Page.tsx`，共享 UI 放 `src/components/`
 - 在 `src/app/router/AppRouter.tsx` 注册路由
 - 与项目页强相关的大型页面优先走懒加载，保持首屏体积可控
 - API 调用优先复用已有 `services` 封装，不要在页面中散落裸 `fetch`

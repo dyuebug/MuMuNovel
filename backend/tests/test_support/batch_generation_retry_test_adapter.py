@@ -25,8 +25,8 @@ SOURCE_MAP_FREEZE_REASON = (
     "test-only adapter keeps the retired Python retry seam available for tests."
 )
 SOURCE_MAP_RUST_OWNER = (
-    "backend-rs/src/services/chapter_batch_generation_runtime_state_service.rs; "
-    "backend-rs/src/services/chapter_batch_generation_resume_task_command_service.rs"
+    "backend-rs/src/services/chapters/batch_generation/runtime_state.rs; "
+    "backend-rs/src/services/chapters/batch_generation/resume_task_command.rs"
 )
 SOURCE_MAP_ROLLBACK_FLAG = "batch_generation_route_flag_retired_test_only_source_map"
 SOURCE_MAP_PHYSICAL_CLOSEOUT_ACTION = "delete_completed_test_seam_migration"

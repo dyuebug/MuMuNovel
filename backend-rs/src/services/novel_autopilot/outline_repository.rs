@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     models::{chapter, novel_autopilot_run, novel_autopilot_step_run, outline, project},
-    services::novel_workflow_service::resolve_internal_writing_transition,
+    services::projects::novel_workflow::resolve_internal_writing_transition,
 };
 
 use super::{

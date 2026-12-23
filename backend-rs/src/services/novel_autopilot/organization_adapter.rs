@@ -1,3 +1,4 @@
+use super::waiting::waiting_human_view;
 use std::collections::HashSet;
 
 use sea_orm::DatabaseConnection;
@@ -6,12 +7,12 @@ use serde_json::{json, Value};
 use crate::{
     models::novel_autopilot_run,
     services::{
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        organization_generation_service::{
+        cast::organization_generation::{
             generate_organization_plan_for_project_with_guidance,
             GenerateOrganizationPlanForProject, GeneratedOrganizationPlan,
             OrganizationGenerationError,
         },
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };
@@ -309,25 +310,6 @@ async fn finish_waiting_human(
     })
 }
 
-fn waiting_human_view(
-    run: &novel_autopilot_run::Model,
-    terminal: &ClaimedNovelAutopilotStep,
-    step: &AutopilotStepPlan,
-    reason_code: &str,
-) -> Value {
-    json!({
-        "run_id": run.id,
-        "run_status": run.status,
-        "run_epoch": run.epoch,
-        "run_version": run.version,
-        "dispatch_status": "waiting_human",
-        "reason_code": reason_code,
-        "step_id": terminal.step.id,
-        "step_type": step.step_type,
-        "step_status": terminal.step.status,
-    })
-}
-
 fn ensure_not_cancelled(
     cancellation_token: &CooperativeCancellationToken,
 ) -> Result<(), OrganizationAdapterError> {
@@ -342,11 +324,11 @@ fn ensure_not_cancelled(
 mod tests {
     use super::organization_commit;
     use crate::services::{
-        novel_autopilot::repository::NovelAutopilotOrganizationSnapshot,
-        organization_generation_service::{
+        cast::organization_generation::{
             GeneratedOrganizationInitialMember, GeneratedOrganizationPlan,
             GeneratedOrganizationRelationship,
         },
+        novel_autopilot::repository::NovelAutopilotOrganizationSnapshot,
     };
 
     #[test]

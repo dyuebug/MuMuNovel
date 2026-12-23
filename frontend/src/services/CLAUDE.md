@@ -42,9 +42,9 @@
 - 真实业务实现：`frontend/src/services/modules/*.ts`
 
 典型调用关系：
-- `ProjectDetail.tsx` / `ProjectList.tsx` → `projectApi`
-- `Outline.tsx` → `outlineApi` / `trackedBackgroundTaskApi` / `settingsApi`
-- `Chapters.tsx` → 章节纯 API + 对应 tracked task client / `projectApi`
+- `ProjectDetailPage.tsx` / `ProjectsPage.tsx` → `projectApi`
+- `OutlinePage.tsx` → `outlineApi` / `trackedBackgroundTaskApi` / `settingsApi`
+- `ChaptersPage.tsx` → 章节纯 API + 对应 tracked task client / `projectApi`
 - 后台任务中心 → `features/background-tasks/trackedClient.ts` 与章节 tracked clients
 - `AIProjectGenerator.tsx` → `trackedBackgroundTaskApi` / `trackedWizardStreamApi`
 

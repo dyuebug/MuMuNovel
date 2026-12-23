@@ -45,6 +45,7 @@ pub(crate) mod quality_diagnostic;
 pub(crate) mod repository;
 pub(crate) mod router;
 pub(crate) mod types;
+mod waiting;
 pub(crate) mod world_adapter;
 
 #[cfg(test)]

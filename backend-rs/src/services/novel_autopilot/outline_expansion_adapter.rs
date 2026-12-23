@@ -4,11 +4,11 @@ use serde_json::{json, Value};
 use crate::{
     models::novel_autopilot_run,
     services::{
-        cooperative_cancellation_service::CooperativeCancellationToken,
-        outline_expansion_generation_service::{
+        story::outline_expansion_generation::{
             generate_outline_expansion_for_autopilot, GenerateOutlineExpansion,
             GeneratedOutlineExpansion, OutlineExpansionGenerationError,
         },
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };
@@ -136,26 +136,8 @@ pub(crate) async fn execute_outline_expansion_step(
         },
         additional_guidance,
         Some(cancellation_token),
-        {
-            let output_observer = output_observer.clone();
-            move |content| {
-                let output_observer = output_observer.clone();
-                async move {
-                    output_observer.content(content).await;
-                    Ok(())
-                }
-            }
-        },
-        {
-            let output_observer = output_observer.clone();
-            move |reasoning| {
-                let output_observer = output_observer.clone();
-                async move {
-                    output_observer.reasoning(reasoning).await;
-                    Ok(())
-                }
-            }
-        },
+        |text| output_observer.forward_content(text),
+        |text| output_observer.forward_reasoning(text),
     )
     .await
     {

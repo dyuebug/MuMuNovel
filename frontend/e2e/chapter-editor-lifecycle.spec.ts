@@ -5,7 +5,7 @@ import {
   type ChapterEditorNotifications,
 } from '../src/features/chapters/editorSaveWorkflow';
 import type { Project } from '../src/types';
-import { deleteChapterWithRefreshWorkflow } from '../src/pages/chapterProjectCoordinationHelpers';
+import { deleteChapterWithRefreshWorkflow } from '../src/pages/chapters/helpers/projectCoordination';
 
 const createNotifications = (events: string[]): ChapterEditorNotifications => ({
   success: (text) => events.push(`success: ${text}`),

@@ -157,7 +157,7 @@ async fn run_release_readiness_preflight_command() -> i32 {
         Err(err) => {
             tracing::error!("Release readiness preflight configuration error: {}", err);
             let evaluation =
-                services::production_readiness_service::evaluate_production_readiness(None).await;
+                services::system::production_readiness::evaluate_production_readiness(None).await;
             return print_release_readiness_preflight(evaluation);
         }
     };
@@ -170,18 +170,18 @@ async fn run_release_readiness_preflight_command() -> i32 {
                 err
             );
             let evaluation =
-                services::production_readiness_service::evaluate_production_readiness(None).await;
+                services::system::production_readiness::evaluate_production_readiness(None).await;
             return print_release_readiness_preflight(evaluation);
         }
     };
 
     let evaluation =
-        services::production_readiness_service::evaluate_production_readiness(Some(&db)).await;
+        services::system::production_readiness::evaluate_production_readiness(Some(&db)).await;
     print_release_readiness_preflight(evaluation)
 }
 
 fn print_release_readiness_preflight(
-    evaluation: services::production_readiness_service::ProductionReadinessEvaluation,
+    evaluation: services::system::production_readiness::ProductionReadinessEvaluation,
 ) -> i32 {
     let exit_code = evaluation.release_exit_code();
     match serde_json::to_string_pretty(&evaluation.release_payload()) {
@@ -217,7 +217,7 @@ async fn run_migration_noop_executor_smoke_command() -> i32 {
         }
     };
 
-    let report = services::schema_migration_metadata_service::run_rust_migration_executor_shell(
+    let report = services::system::migrations::run_rust_migration_executor_shell(
         &db,
         cfg.rust_migration_noop_executor_smoke_enabled,
     )
@@ -287,13 +287,10 @@ async fn run_migration_needed_executor_smoke_command() -> i32 {
         }
     };
 
-    let report =
-        services::schema_migration_metadata_service::run_rust_migration_executor_shell_with_tail_gate(
-            &scoped_db,
-            true,
-            true,
-        )
-        .await;
+    let report = services::system::migrations::run_rust_migration_executor_shell_with_tail_gate(
+        &scoped_db, true, true,
+    )
+    .await;
 
     match serde_json::to_string_pretty(&report.to_json()) {
         Ok(payload) => println!("{payload}"),
@@ -331,13 +328,10 @@ async fn run_migration_executor_command() -> i32 {
         }
     };
 
-    let report =
-        services::schema_migration_metadata_service::run_rust_migration_executor_shell_with_tail_gate(
-            &db,
-            true,
-            true,
-        )
-        .await;
+    let report = services::system::migrations::run_rust_migration_executor_shell_with_tail_gate(
+        &db, true, true,
+    )
+    .await;
 
     match serde_json::to_string_pretty(&report.to_json()) {
         Ok(payload) => println!("{payload}"),

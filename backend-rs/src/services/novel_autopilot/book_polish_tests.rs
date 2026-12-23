@@ -10,7 +10,7 @@ use crate::{
         career, chapter, character, generation_history, novel_autopilot_run,
         novel_autopilot_step_run, organization, outline, plot_analysis, project,
     },
-    services::chapter_content_digest_service::chapter_content_digest,
+    services::chapters::content_digest::chapter_content_digest,
 };
 
 use super::{

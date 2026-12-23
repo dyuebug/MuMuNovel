@@ -31,15 +31,15 @@ interface NetworkInformationLike {
   saveData?: boolean;
 }
 
-export const loadNovelAutopilotPage = withChunkLoadRecovery(() => import('../pages/NovelAutopilot'));
-export const loadOutlinePage = withChunkLoadRecovery(() => import('../pages/Outline'));
-export const loadCharactersPage = withChunkLoadRecovery(() => import('../pages/Characters'));
-export const loadChaptersPage = withChunkLoadRecovery(() => import('../pages/Chapters'));
-export const loadOrganizationsPage = withChunkLoadRecovery(() => import('../pages/Organizations'));
-export const loadCareersPage = withChunkLoadRecovery(() => import('../pages/Careers'));
-export const loadRelationshipsPage = withChunkLoadRecovery(() => import('../pages/Relationships'));
-export const loadChapterAnalysisPage = withChunkLoadRecovery(() => import('../pages/ChapterAnalysis'));
-export const loadForeshadowsPage = withChunkLoadRecovery(() => import('../pages/Foreshadows'));
+export const loadNovelAutopilotPage = withChunkLoadRecovery(() => import('../pages/novel-autopilot/NovelAutopilotPage'));
+export const loadOutlinePage = withChunkLoadRecovery(() => import('../pages/outline/OutlinePage'));
+export const loadCharactersPage = withChunkLoadRecovery(() => import('../pages/characters/CharactersPage'));
+export const loadChaptersPage = withChunkLoadRecovery(() => import('../pages/chapters/ChaptersPage'));
+export const loadOrganizationsPage = withChunkLoadRecovery(() => import('../pages/organizations/OrganizationsPage'));
+export const loadCareersPage = withChunkLoadRecovery(() => import('../pages/careers/CareersPage'));
+export const loadRelationshipsPage = withChunkLoadRecovery(() => import('../pages/relationships/RelationshipsPage'));
+export const loadChapterAnalysisPage = withChunkLoadRecovery(() => import('../pages/chapter-analysis/ChapterAnalysisPage'));
+export const loadForeshadowsPage = withChunkLoadRecovery(() => import('../pages/foreshadows/ForeshadowsPage'));
 
 const projectPageLoaders: Record<ProjectNavigationPageKey, () => Promise<unknown>> = {
   autopilot: loadNovelAutopilotPage,

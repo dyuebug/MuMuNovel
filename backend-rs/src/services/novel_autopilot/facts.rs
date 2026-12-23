@@ -6,8 +6,8 @@ use crate::{
         outline, plot_analysis, project,
     },
     services::{
-        chapter_content_digest_service::chapter_content_digest,
-        project_export_service::{
+        chapters::content_digest::chapter_content_digest,
+        projects::export::{
             project_export_descriptor_matches_current_artifact, ProjectExportArtifactDescriptorV1,
             ProjectExportServiceError,
         },
@@ -334,7 +334,7 @@ mod tests {
 
     use crate::{
         models::{career, chapter, character, organization, outline, plot_analysis, project},
-        services::chapter_content_digest_service::chapter_content_digest,
+        services::chapters::content_digest::chapter_content_digest,
     };
 
     use super::{

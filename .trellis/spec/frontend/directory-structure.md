@@ -57,13 +57,13 @@ frontend/
 
 ### Pages
 
-- Route-level components go in `src/pages/`.
+- Route entries live in `src/pages/<kebab-case>/<Name>Page.tsx`. Keep private components and hooks beside their page. Only shared UI belongs in `src/components/`.
 - Pages are not always thin, but they should still own page composition rather
   than duplicating service/store internals in many places.
 - Before adding a page, decide whether it is:
   - a top-level route
   - a nested project route
-  - an internal host-view inside an existing page such as `ProjectList.tsx`
+  - an internal host-view inside an existing page such as `ProjectsPage.tsx`
 
 ### Components
 
@@ -96,7 +96,7 @@ frontend/
 ## Naming Conventions
 
 - Use PascalCase for React component/page filenames:
-  `ProjectDetail.tsx`, `GenerationExecutionSettings.tsx`.
+  `ProjectDetailPage.tsx`, `GenerationExecutionSettings.tsx`.
 - Use camelCase or descriptive utility names for non-component TS files:
   `projectPageLoaders.ts`, `chunkLoadRecovery.ts`, `sidebarState.ts`.
 - Keep folder names lowercase and domain-oriented:
@@ -112,7 +112,7 @@ frontend/
   `frontend/src/App.tsx`,
   `frontend/src/app/router/AppRouter.tsx`
 - Nested page composition:
-  `frontend/src/pages/ProjectDetail.tsx`
+  `frontend/src/pages/project-detail/ProjectDetailPage.tsx`
 - Domain feature split:
   `frontend/src/features/chapters/`,
   `frontend/src/features/projects/`

@@ -4,12 +4,12 @@ use serde_json::{json, Value};
 use crate::{
     models::{chapter, novel_autopilot_run},
     services::{
-        chapter_analysis_generation_service::{
+        chapters::analysis::generation::{
             generate_chapter_analysis_candidate_for_autopilot, ChapterAnalysisCandidate,
             ChapterAnalysisGenerationError,
         },
-        chapter_analysis_runtime_service::analysis_payload_owner::rebuild_analysis_memory_vector_index,
-        cooperative_cancellation_service::CooperativeCancellationToken,
+        chapters::analysis::runtime::analysis_payload_owner::rebuild_analysis_memory_vector_index,
+        workflows::cooperative_cancellation::CooperativeCancellationToken,
     },
     tasks::types::TaskRecord,
 };

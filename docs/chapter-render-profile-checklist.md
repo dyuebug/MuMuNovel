@@ -107,7 +107,7 @@ window.disableNovelRenderDebug()
 完成一轮修复后，至少执行以下检查：
 
 ```powershell
-npm exec eslint src/pages/Chapters.tsx src/components/ChapterEditorModalContent.tsx src/components/ChapterEditorAiSection.tsx src/components/ChapterBatchGenerateModal.tsx src/components/PartialRegenerateModal.tsx src/App.tsx
+npm exec eslint src/pages/chapters/ChaptersPage.tsx src/pages/chapters/editor/ChapterEditorModalContent.tsx src/pages/chapters/editor/ChapterEditorAiSection.tsx src/pages/chapters/generation/ChapterBatchGenerateModal.tsx src/pages/chapters/editor/PartialRegenerateModal.tsx src/App.tsx
 npm exec tsc -b
 npm run build:analyze
 ```

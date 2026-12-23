@@ -18,7 +18,7 @@ SOURCE_MAP_FREEZE_REASON = (
     "module is kept only as frozen rollback/source-map material after "
     "route-shell closeout promotion."
 )
-SOURCE_MAP_RUST_OWNER = "backend-rs/src/api/chapter_regeneration_routes.rs"
+SOURCE_MAP_RUST_OWNER = "backend-rs/src/api/chapters/regeneration.rs"
 SOURCE_MAP_ROLLBACK_FLAG = "legacy_chapter_regeneration_python_routes_enabled"
 SOURCE_MAP_PHYSICAL_CLOSEOUT_ACTION = "freeze"
 

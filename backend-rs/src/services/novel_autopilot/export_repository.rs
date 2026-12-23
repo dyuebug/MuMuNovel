@@ -6,7 +6,7 @@ use sea_orm::{
 
 use crate::{
     models::{novel_autopilot_run, novel_autopilot_step_run},
-    services::project_export_service::{
+    services::projects::export::{
         ProjectExportArtifactDescriptorV1, PROJECT_EXPORT_DESCRIPTOR_SCHEMA_VERSION,
     },
 };

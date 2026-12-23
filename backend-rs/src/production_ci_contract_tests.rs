@@ -5,7 +5,7 @@ const BACKGROUND_TASK_RECOVERY_SOURCE: &str = include_str!("tasks/recovery.rs");
 const FRONTEND_BACKGROUND_TASK_TYPES_SOURCE: &str =
     include_str!("../../frontend/src/services/modules/backgroundTaskTypes.ts");
 const PRODUCTION_READINESS_SERVICE_SOURCE: &str =
-    include_str!("services/production_readiness_service.rs");
+    include_str!("services/system/production_readiness.rs");
 
 fn assert_occurs_at_least(document: &str, fragment: &str, expected: usize) {
     let actual = document.matches(fragment).count();

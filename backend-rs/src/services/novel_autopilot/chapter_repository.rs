@@ -10,18 +10,20 @@ use uuid::Uuid;
 use crate::{
     models::{chapter, chapter_draft_attempt, novel_autopilot_run, novel_autopilot_step_run},
     services::{
-        chapter_content_digest_service::chapter_content_digest,
-        chapter_draft_history_service::{
+        chapters::content_digest::chapter_content_digest,
+        chapters::draft::history::{
             candidate_draft_apply_history_model, candidate_draft_generated_content_payload,
         },
-        chapter_draft_source_service::extract_candidate_draft_full_content,
-        chapter_generation_history_persistence_service::{
+        chapters::draft::source::extract_candidate_draft_full_content,
+        chapters::generation::generate::{
+            CHAPTER_GENERATE_RETRY_SOURCE, CHAPTER_GENERATE_RETRY_STATE,
+        },
+        chapters::generation::history_persistence::{
             build_applied_chapter_generation_history_active_model, persist_applied_chapter_content,
             AppliedChapterGenerationHistoryContext, AppliedChapterPersistenceContext,
             AppliedChapterPersistenceError,
         },
-        chapter_generation_service::{CHAPTER_GENERATE_RETRY_SOURCE, CHAPTER_GENERATE_RETRY_STATE},
-        chapter_narrative_cleaner_service::{
+        chapters::narrative_cleaner::{
             contains_chapter_workflow_meta_text, sanitize_generated_narrative_text,
         },
     },
