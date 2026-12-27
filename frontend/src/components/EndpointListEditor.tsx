@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import React from 'react';
 import { Input, Button, Space, Badge, Tooltip, Typography, theme } from 'antd';
 import { PlusOutlined, DeleteOutlined, CheckCircleOutlined, CloseCircleOutlined, LoadingOutlined, QuestionCircleOutlined } from '@ant-design/icons';
@@ -30,7 +31,6 @@ const EndpointListEditor: React.FC<EndpointListEditorProps> = ({
   disabled = false,
 }) => {
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
 
   const handleAdd = () => {
     const newEndpoint: Endpoint = {

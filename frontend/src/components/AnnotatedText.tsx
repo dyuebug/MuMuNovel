@@ -1,5 +1,6 @@
-import React, { useMemo, useEffect, useRef, type CSSProperties } from 'react';
+import React, { useMemo, useEffect, useRef } from 'react';
 import { theme } from 'antd';
+import { alphaColor } from '../theme/alphaColor';
 
 // 标注数据类型
 export interface MemoryAnnotation {
@@ -44,29 +45,6 @@ const TYPE_LABELS: Record<MemoryAnnotation['type'], string> = {
   character_event: '角色',
 };
 
-const createAlphaColor = (color: string, alpha: number) =>
-  `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
-
-const readerFrameStyle: CSSProperties = {
-  position: 'relative',
-  overflow: 'hidden',
-  borderRadius: 28,
-  border: '1px solid rgba(148, 163, 184, 0.18)',
-  background: 'linear-gradient(180deg, rgba(255,255,255,0.96) 0%, rgba(248, 250, 252, 0.98) 100%)',
-  boxShadow: '0 24px 60px rgba(15, 23, 42, 0.08)',
-  padding: 20,
-};
-
-const readerGlowStyle: CSSProperties = {
-  position: 'absolute',
-  inset: '-14% -8% auto auto',
-  width: 220,
-  height: 220,
-  borderRadius: '50%',
-  background: 'radial-gradient(circle, rgba(14, 165, 233, 0.12) 0%, rgba(14, 165, 233, 0) 72%)',
-  pointerEvents: 'none',
-};
-
 /**
  * 带标注的文本组件
  * 将记忆标注可视化地展示在章节文本中
@@ -82,7 +60,6 @@ const AnnotatedText: React.FC<AnnotatedTextProps> = ({
   const annotationRefs = useRef<Record<string, HTMLSpanElement | null>>({});
 
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => createAlphaColor(color, alpha);
   const typeColors: Record<MemoryAnnotation['type'], string> = {
     hook: token.colorError,
     foreshadow: token.colorInfo,
@@ -239,10 +216,6 @@ const AnnotatedText: React.FC<AnnotatedTextProps> = ({
     const accentLabel = annotations && annotations.length > 1
       ? `${annotations.length} 条`
       : TYPE_LABELS[annotation.type];
-    const borderColor = alphaColor(color, isActive ? 0.28 : 0.2);
-    const baseBackground = alphaColor(color, isActive ? 0.18 : 0.1);
-
-    // 简化工具提示内容，不再使用复杂的React元素，改为纯文本或移除Tooltip
     const tooltipText = annotations && annotations.length > 1
       ? `此处有 ${annotations.length} 个标注`
       : `${annotation.title}: ${annotation.content.slice(0, 100)}${annotation.content.length > 100 ? '...' : ''}`;
@@ -251,66 +224,39 @@ const AnnotatedText: React.FC<AnnotatedTextProps> = ({
       <span
         key={index}
         title={tooltipText}
-        ref={(el) => {
-          if (annotation) {
-            annotationRefs.current[annotation.id] = el;
+        ref={(el) => { annotationRefs.current[annotation.id] = el; }}
+        data-annotation-id={annotation.id}
+        role={onAnnotationClick ? 'button' : undefined}
+        tabIndex={onAnnotationClick ? 0 : undefined}
+        aria-pressed={onAnnotationClick ? isActive : undefined}
+        onClick={() => onAnnotationClick?.(annotation)}
+        onKeyDown={(event) => {
+          if (onAnnotationClick && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
+            onAnnotationClick(annotation);
           }
         }}
-        data-annotation-id={annotation?.id}
         className={`annotated-text ${isActive ? 'active' : ''}`}
         style={{
-          position: 'relative',
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 6,
-          margin: '0 1px',
-          padding: '3px 6px',
-          borderRadius: 12,
-          border: `1px solid ${borderColor}`,
-          cursor: 'pointer',
-          background: `linear-gradient(135deg, ${baseBackground} 0%, ${alphaColor(token.colorBgContainer, 0.9)} 100%)`,
-          boxShadow: isActive
-            ? `0 14px 28px ${alphaColor(color, 0.16)}`
-            : `inset 0 -2px 0 ${alphaColor(color, 0.32)}`,
-          transition: 'all 0.2s ease',
-        }}
-        onClick={() => onAnnotationClick?.(annotation)}
-        onMouseEnter={(e) => {
-          e.currentTarget.style.background = `linear-gradient(135deg, ${alphaColor(color, 0.18)} 0%, ${alphaColor(token.colorBgContainer, 0.94)} 100%)`;
-          e.currentTarget.style.boxShadow = `0 14px 28px ${alphaColor(color, 0.18)}`;
-          e.currentTarget.style.transform = 'translateY(-1px)';
-        }}
-        onMouseLeave={(e) => {
-          e.currentTarget.style.background = `linear-gradient(135deg, ${baseBackground} 0%, ${alphaColor(token.colorBgContainer, 0.9)} 100%)`;
-          e.currentTarget.style.boxShadow = isActive
-            ? `0 14px 28px ${alphaColor(color, 0.16)}`
-            : `inset 0 -2px 0 ${alphaColor(color, 0.32)}`;
-          e.currentTarget.style.transform = 'translateY(0)';
+          paddingBlock: 2,
+          borderRadius: 4,
+          cursor: onAnnotationClick ? 'pointer' : undefined,
+          background: alphaColor(color, isActive ? 0.25 : 0.1),
+          boxShadow: `inset 0 -2px ${isActive ? color : alphaColor(color, 0.4)}`,
+          transition: 'background 0.2s, box-shadow 0.2s',
         }}
       >
+        {segment.content}
         <span
           style={{
-            display: 'inline',
-            minWidth: 0,
-            color: token.colorText,
-          }}
-        >
-          {segment.content}
-        </span>
-        <span
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-            borderRadius: 999,
-            padding: '1px 7px',
+            whiteSpace: 'nowrap',
+            marginInline: 4,
+            borderRadius: 4,
+            padding: '1px 4px',
             background: alphaColor(color, 0.16),
-            color: color,
-            fontSize: 11,
-            fontWeight: 700,
-            letterSpacing: '0.04em',
-            pointerEvents: 'none',
+            color: token.colorText,
+            fontSize: 12,
+            fontWeight: 600,
           }}
         >
           {accentLabel}
@@ -319,100 +265,18 @@ const AnnotatedText: React.FC<AnnotatedTextProps> = ({
     );
   };
 
-  const activeAnnotation = activeAnnotationId
-    ? annotations.find((annotation) => annotation.id === activeAnnotationId) ?? null
-    : null;
-
   return (
     <div
       style={{
-        ...readerFrameStyle,
-        border: activeAnnotation
-          ? `1px solid ${alphaColor(typeColors[activeAnnotation.type], 0.2)}`
-          : readerFrameStyle.border,
+        lineHeight: 2,
+        fontSize: 16,
+        whiteSpace: 'pre-wrap',
+        overflowWrap: 'anywhere',
+        color: token.colorText,
+        ...style,
       }}
     >
-      <div style={readerGlowStyle} />
-      <div
-        style={{
-          position: 'relative',
-          zIndex: 1,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 16,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 10,
-          }}
-        >
-          <span
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              borderRadius: 999,
-              padding: '6px 12px',
-              background: alphaColor(token.colorTextBase, 0.05),
-              color: token.colorTextTertiary,
-              fontSize: 12,
-              fontWeight: 700,
-              letterSpacing: '0.12em',
-              textTransform: 'uppercase',
-            }}
-          >
-            Annotated Reader
-          </span>
-          {processedAnnotations.length > 0 ? (
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                borderRadius: 999,
-                padding: '6px 12px',
-                background: alphaColor(token.colorPrimary, 0.08),
-                color: token.colorPrimary,
-                fontSize: 12,
-                fontWeight: 600,
-              }}
-            >
-              {processedAnnotations.length} 条记忆标注
-            </span>
-          ) : null}
-          {activeAnnotation ? (
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                borderRadius: 999,
-                padding: '6px 12px',
-                background: alphaColor(typeColors[activeAnnotation.type], 0.14),
-                color: typeColors[activeAnnotation.type],
-                fontSize: 12,
-                fontWeight: 600,
-              }}
-            >
-              当前焦点：{activeAnnotation.title}
-            </span>
-          ) : null}
-        </div>
-
-        <div
-          style={{
-            lineHeight: 2,
-            fontSize: 16,
-            whiteSpace: 'pre-wrap',
-            wordBreak: 'break-word',
-            color: token.colorText,
-            ...style,
-          }}
-        >
-          {segments.map((segment, index) => renderAnnotatedSegment(segment, index))}
-        </div>
-      </div>
+      {segments.map(renderAnnotatedSegment)}
     </div>
   );
 };

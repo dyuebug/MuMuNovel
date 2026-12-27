@@ -206,11 +206,7 @@ async fn validate_batch_generation_business_checkpoint_for_resume(
     snapshot: Option<&batch_generation_snapshot::Model>,
 ) -> Result<(), ResumeBatchGenerationDomainError> {
     use crate::services::chapters::batch_generation::runtime_state::chapter_commit;
-    if let Some(commit) = snapshot
-        .and_then(|s| s.workflow_runtime_state.as_ref())
-        .and_then(|state| state.get(chapter_commit::KEY))
-        .filter(|v| !v.is_null())
-    {
+    if let Some(commit) = chapter_commit::pending_commit(snapshot) {
         let id = commit["chapter_id"]
             .as_str()
             .ok_or(ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint)?;

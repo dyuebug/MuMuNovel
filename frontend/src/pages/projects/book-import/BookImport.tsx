@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMobileLayout } from '../../../hooks/useMobileLayout';
 import { useNavigate } from 'react-router-dom';
 import {
   Button,
@@ -176,7 +177,7 @@ function isNotFoundError(error: unknown): boolean {
 export default function BookImport() {
   const navigate = useNavigate();
   const { token } = theme.useToken();
-  const isMobile = window.innerWidth <= 768;
+  const isMobile = useMobileLayout();
   const [file, setFile] = useState<File | null>(null);
 
   const [taskId, setTaskId] = useState<string | null>(null);

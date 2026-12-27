@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use tokio::time::{sleep, Duration};
 
 use crate::models::plot_analysis;
+use crate::services::chapters::analysis::runtime::trigger_runtime_owner::PreparedChapterAnalysisTriggerExecution;
 use crate::services::chapters::analysis::runtime::{
     analyze_generated_chapter_follow_up, prepare_chapter_analysis_execution,
 };
@@ -85,6 +86,12 @@ pub(crate) fn build_batch_generation_follow_up_analysis_owner_contract() -> Valu
     })
 }
 
+#[derive(Debug)]
+pub(super) enum FollowUpAnalysisError {
+    Analysis(String),
+    Checkpoint,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BatchGenerationAnalysisCompletionPersistencePlan {
     pub(crate) current_quality_snapshot: Option<Value>,
@@ -96,64 +103,64 @@ impl BatchGenerationAnalysisCompletionPersistencePlan {
         db: &DatabaseConnection,
         batch_task_id: &str,
         chapter_id: &str,
-    ) -> Option<Value> {
-        let latest_analysis = plot_analysis::Entity::find()
+    ) -> Result<Option<Value>, FollowUpAnalysisError> {
+        let Some(analysis) = plot_analysis::Entity::find()
             .filter(plot_analysis::Column::ChapterId.eq(chapter_id))
             .order_by_desc(plot_analysis::Column::CreatedAt)
             .one(db)
             .await
-            .ok()
-            .flatten()?;
-        let quality_summary =
-            build_current_chapter_quality_summary_from_plot_analysis(&latest_analysis)?;
-        let latest_quality_metrics =
-            build_current_chapter_latest_quality_metrics_from_plot_analysis(&latest_analysis);
-        let persisted_runtime_context = load_chapter_generation_snapshot(db, batch_task_id)
+            .map_err(|_| FollowUpAnalysisError::Checkpoint)?
+        else {
+            return Ok(None);
+        };
+        let Some(summary) = build_current_chapter_quality_summary_from_plot_analysis(&analysis)
+        else {
+            return Ok(None);
+        };
+        let metrics = build_current_chapter_latest_quality_metrics_from_plot_analysis(&analysis);
+        let snapshot = load_chapter_generation_snapshot(db, batch_task_id)
             .await
-            .ok()
-            .map(BatchGenerationPersistedRuntimeContext::from_snapshot)
-            .unwrap_or_default();
-
-        Some(
-            persisted_runtime_context.build_current_chapter_quality_runtime_snapshot(
-                &quality_summary,
-                latest_quality_metrics.as_ref(),
-            ),
-        )
+            .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
+        let context = BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot);
+        Ok(Some(
+            context.build_current_chapter_quality_runtime_snapshot(&summary, metrics.as_ref()),
+        ))
     }
 
-    pub(crate) async fn from_generated_result(
+    pub(super) async fn from_generated_result(
         db: &DatabaseConnection,
         batch_task_id: &str,
         generated: &GeneratedChapterResult,
         analysis_retry_count: i32,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, FollowUpAnalysisError> {
+        Ok(Self {
             current_quality_snapshot: Self::build_current_quality_snapshot(
                 db,
                 batch_task_id,
                 &generated.chapter_id,
             )
-            .await,
+            .await?,
             completed_snapshot: build_batch_generation_analysis_completed_snapshot(
                 generated,
                 analysis_retry_count,
             ),
-        }
+        })
     }
 
-    pub(crate) async fn persist(
+    pub(super) async fn persist(
         self,
         db: &DatabaseConnection,
         batch_task_id: &str,
-    ) -> Option<Value> {
-        if let Some(current_quality_snapshot) = self.current_quality_snapshot.as_ref() {
-            let _ =
-                persist_running_snapshot(db, batch_task_id, current_quality_snapshot.clone()).await;
-        }
-        let _ = persist_running_snapshot(db, batch_task_id, self.completed_snapshot).await;
-
-        self.current_quality_snapshot
+    ) -> Result<Option<Value>, FollowUpAnalysisError> {
+        // 同一事务发布质量指标和完成事件，保留原有的字段覆盖顺序。
+        let patch = super::merge_batch_generation_runtime_state(
+            self.current_quality_snapshot.clone(),
+            self.completed_snapshot,
+        );
+        persist_running_snapshot(db, batch_task_id, patch)
+            .await
+            .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
+        Ok(self.current_quality_snapshot)
     }
 }
 
@@ -177,8 +184,14 @@ impl BatchGenerationAnalysisStartedPersistencePlan {
         }
     }
 
-    pub(crate) async fn persist(self, db: &DatabaseConnection, batch_task_id: &str) {
-        let _ = persist_running_snapshot(db, batch_task_id, self.started_snapshot).await;
+    pub(super) async fn persist(
+        self,
+        db: &DatabaseConnection,
+        batch_task_id: &str,
+    ) -> Result<(), FollowUpAnalysisError> {
+        persist_running_snapshot(db, batch_task_id, self.started_snapshot)
+            .await
+            .map_err(|_| FollowUpAnalysisError::Checkpoint)
     }
 }
 
@@ -227,22 +240,26 @@ impl BatchGenerationAnalysisRoutingPlan {
         Self::Stop { error_message }
     }
 
-    pub(crate) async fn persist_and_resolve(
+    pub(super) async fn persist_and_resolve(
         self,
         db: &DatabaseConnection,
         batch_task_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), FollowUpAnalysisError> {
         match self {
             BatchGenerationAnalysisRoutingPlan::Retry {
                 retry_snapshot,
                 wait_seconds,
                 ..
             } => {
-                let _ = persist_running_snapshot(db, batch_task_id, retry_snapshot).await;
+                persist_running_snapshot(db, batch_task_id, retry_snapshot)
+                    .await
+                    .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
                 sleep(Duration::from_secs(wait_seconds)).await;
                 Ok(())
             }
-            BatchGenerationAnalysisRoutingPlan::Stop { error_message } => Err(error_message),
+            BatchGenerationAnalysisRoutingPlan::Stop { error_message } => {
+                Err(FollowUpAnalysisError::Analysis(error_message))
+            }
         }
     }
 }
@@ -279,37 +296,41 @@ impl BatchGenerationAnalysisAttemptPlan {
         }
     }
 
-    async fn persist_started(
+    pub(super) async fn persist_started(
         &self,
         db: &DatabaseConnection,
         batch_task_id: &str,
-        analysis_task_id: Option<&str>,
-    ) {
-        BatchGenerationAnalysisStartedPersistencePlan::from_generated_result(
-            analysis_task_id,
+        prepared: Option<PreparedChapterAnalysisTriggerExecution>,
+    ) -> Result<Option<PreparedChapterAnalysisTriggerExecution>, FollowUpAnalysisError> {
+        let task_id = prepared.as_ref().map(|item| item.task_id());
+        let started = BatchGenerationAnalysisStartedPersistencePlan::from_generated_result(
+            task_id,
             &self.generated_result,
             self.analysis_retry_count,
-        )
-        .persist(db, batch_task_id)
-        .await;
+        );
+        if let Err(error) = started.persist(db, batch_task_id).await {
+            if let Some(task) = prepared {
+                task.abort_before_execution(db).await;
+            }
+            return Err(error);
+        }
+        Ok(prepared)
     }
 
-    pub(crate) async fn execute(
+    pub(super) async fn execute(
         self,
         db: &DatabaseConnection,
         batch_task_id: &str,
         session: &BatchGenerationRuntimeSession,
-    ) -> Result<BatchGenerationAnalysisAttemptResolution, String> {
-        let prepared_analysis = prepare_chapter_analysis_execution(
+    ) -> Result<BatchGenerationAnalysisAttemptResolution, FollowUpAnalysisError> {
+        let prepared = prepare_chapter_analysis_execution(
             db,
             &self.generated_result.chapter_id,
             &session.user_id,
         )
         .await
         .ok();
-        let analysis_task_id = prepared_analysis.as_ref().map(|item| item.task_id());
-        self.persist_started(db, batch_task_id, analysis_task_id)
-            .await;
+        let prepared_analysis = self.persist_started(db, batch_task_id, prepared).await?;
 
         let generated_result = self.generated_result;
         let analysis_retry_count = self.analysis_retry_count;
@@ -332,13 +353,13 @@ impl BatchGenerationAnalysisAttemptPlan {
         .await
     }
 
-    pub(crate) async fn resolve_result(
+    pub(super) async fn resolve_result(
         db: &DatabaseConnection,
         batch_task_id: &str,
         generated_result: &GeneratedChapterResult,
         analysis_retry_count: i32,
         result: Result<Value, String>,
-    ) -> Result<BatchGenerationAnalysisAttemptResolution, String> {
+    ) -> Result<BatchGenerationAnalysisAttemptResolution, FollowUpAnalysisError> {
         match result {
             Ok(_) => {
                 let completion_plan =
@@ -348,23 +369,19 @@ impl BatchGenerationAnalysisAttemptPlan {
                         generated_result,
                         analysis_retry_count,
                     )
-                    .await;
-                Ok(BatchGenerationAnalysisAttemptResolution::Completed(
-                    completion_plan.persist(db, batch_task_id).await,
-                ))
+                    .await?;
+                let quality = completion_plan.persist(db, batch_task_id).await?;
+                Ok(BatchGenerationAnalysisAttemptResolution::Completed(quality))
             }
             Err(error_message) => {
-                match BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
+                BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
                     generated_result.chapter_number,
                     error_message,
                     analysis_retry_count,
                 )
                 .persist_and_resolve(db, batch_task_id)
-                .await
-                {
-                    Ok(()) => Ok(BatchGenerationAnalysisAttemptResolution::Retry),
-                    Err(error_message) => Err(error_message),
-                }
+                .await?;
+                Ok(BatchGenerationAnalysisAttemptResolution::Retry)
             }
         }
     }
@@ -382,12 +399,12 @@ impl BatchGenerationFollowUpAnalysisPlan {
         }
     }
 
-    pub(crate) async fn execute(
+    pub(super) async fn execute(
         self,
         db: &DatabaseConnection,
         batch_task_id: &str,
         session: &BatchGenerationRuntimeSession,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, FollowUpAnalysisError> {
         if !session.compat_options.enable_analysis() {
             return Ok(None);
         }
@@ -409,7 +426,7 @@ impl BatchGenerationFollowUpAnalysisPlan {
             }
         }
 
-        Err("章节分析失败".to_string())
+        Err(FollowUpAnalysisError::Analysis("章节分析失败".to_string()))
     }
 }
 

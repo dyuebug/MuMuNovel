@@ -1,4 +1,5 @@
 import { alphaColor } from '../../theme/alphaColor';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 import { Suspense, lazy, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -499,7 +500,7 @@ export default function UserManagement() {
     }
   };
 
-  const isMobile = window.innerWidth <= 768;
+  const isMobile = useMobileLayout();
   const currentUserActionPending = currentUser
     ? pendingUserIds.has(currentUser.user_id)
     : false;

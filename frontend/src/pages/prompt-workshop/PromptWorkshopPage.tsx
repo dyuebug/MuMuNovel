@@ -1,4 +1,5 @@
 import { alphaColor } from '../../theme/alphaColor';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Card,
@@ -163,7 +164,7 @@ export default function PromptWorkshop() {
   // 当前活动的 Tab
   const [activeTab, setActiveTab] = useState<string>('browse');
 
-  const isMobile = window.innerWidth <= 768;
+  const isMobile = useMobileLayout();
   const { token } = theme.useToken();
   const editorialInk = '#f7f1e8';
   const pageBackground = `linear-gradient(180deg, ${alphaColor(token.colorPrimary, 0.06)} 0%, ${token.colorBgLayout} 30%, ${token.colorBgLayout} 100%)`;

@@ -1,43 +1,23 @@
-import { alphaColor } from '../../../theme/alphaColor';
 import { Suspense, lazy, useState } from 'react';
-import { FloatButton, Grid, theme } from 'antd';
+import { Button, Tooltip } from 'antd';
 import { FileTextOutlined } from '@ant-design/icons';
 import WorkflowEntryFallback from '../../../components/WorkflowEntryFallback';
 const LazyChangelogModal = lazy(() => import('./ChangelogModal'));
 
-const { useBreakpoint } = Grid;
-
-export default function ChangelogFloatingButton() {
+export default function ChangelogButton() {
   const [showChangelog, setShowChangelog] = useState(false);
-  const screens = useBreakpoint();
-  const isMobile = !screens.md;
-  const { token } = theme.useToken();
 
   return (
     <>
-      <FloatButton
-        icon={<FileTextOutlined />}
-        type="primary"
-        shape={isMobile ? 'circle' : 'square'}
-        description={isMobile ? undefined : '更新日志'}
-        tooltip={showChangelog ? '更新日志窗口已打开' : '打开更新日志'}
-        style={{
-          right: 24,
-          bottom: 100,
-          background: `linear-gradient(135deg, ${token.colorPrimary} 0%, ${token.colorPrimaryHover} 100%)`,
-          boxShadow: `0 18px 36px ${alphaColor(token.colorPrimary, 0.28)}`,
-          border: `1px solid ${alphaColor(token.colorWhite, 0.28)}`,
-          ...(isMobile ? {} : {
-            width: 132,
-            height: 60,
-            borderRadius: 18,
-          }),
-          ...(isMobile ? {} : {
-            zIndex: 999,
-          }),
-        }}
-        onClick={() => setShowChangelog(true)}
-      />
+      <Tooltip title="更新日志">
+        <Button
+          type="text"
+          aria-label="更新日志"
+          icon={<FileTextOutlined />}
+          style={{ color: 'inherit', width: 40, padding: 0 }}
+          onClick={() => setShowChangelog(true)}
+        />
+      </Tooltip>
 
       {showChangelog ? (
         <Suspense

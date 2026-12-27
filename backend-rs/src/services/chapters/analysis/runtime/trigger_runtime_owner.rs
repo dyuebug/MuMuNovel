@@ -91,6 +91,16 @@ impl PreparedChapterAnalysisTriggerExecution {
         execute_prepared_chapter_analysis_trigger(db, user_id, &self.create_state).await
     }
 
+    /// 已创建分析记录，但批次未能提交启动检查点，不能留下无人执行的排队任务。
+    pub(crate) async fn abort_before_execution(self, db: &DatabaseConnection) {
+        if mark_analysis_task_failed(db, self.task_id(), "批量分析启动检查点未提交".into())
+            .await
+            .is_err()
+        {
+            tracing::warn!(task_id = self.task_id(), "更新未启动的分析任务失败");
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_create_state(create_state: ChapterAnalysisTaskCreateState) -> Self {
         Self::new(create_state)

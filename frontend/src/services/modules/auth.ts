@@ -1,18 +1,18 @@
 import type { AuthUrlResponse, User } from '../../types';
-import { api } from '../core/httpClient';
+import { api, silentRequestConfig } from '../core/httpClient';
 
 export const authApi = {
   getAuthConfig: () => api.get<unknown, { local_auth_enabled: boolean; linuxdo_enabled: boolean }>('/auth/config'),
 
   localLogin: (username: string, password: string) =>
-    api.post<unknown, { success: boolean; message: string; user: User }>('/auth/local/login', { username, password }),
+    api.post<unknown, { success: boolean; message: string; user: User }>('/auth/local/login', { username, password }, silentRequestConfig()),
 
   bindAccountLogin: (username: string, password: string) =>
     api.post<unknown, { success: boolean; message: string; user: User }>('/auth/bind/login', { username, password }),
 
   getLinuxDOAuthUrl: () => api.get<unknown, AuthUrlResponse>('/auth/linuxdo/url'),
 
-  getCurrentUser: () => api.get<unknown, User>('/auth/user'),
+  getCurrentUser: () => api.get<unknown, User>('/auth/user', silentRequestConfig()),
 
   getPasswordStatus: () => api.get<unknown, {
     has_password: boolean;

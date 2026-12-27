@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 /* eslint-disable react-refresh/only-export-components */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Card, Select, Space, Switch, Typography, theme } from 'antd';
@@ -144,7 +145,6 @@ const ExecutionFields = ({
   currentSettingsModel,
 }: Omit<GenerationExecutionSettingsPanelProps, 'title' | 'card'>) => {
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const panelStyle = {
     padding: '14px 14px',
     borderRadius: 16,

@@ -12,7 +12,7 @@ React 浏览器端
                                           ├─ 通用任务注册表 → 本地快照或 PostgreSQL 租约
                                           └─ 静态资源和 SPA 回退
 
-启动依赖  PostgreSQL 健康 → Rust db-migrator 成功退出 → Rust 后端健康 → Nginx
+启动依赖  PostgreSQL 健康 → Rust db-migrator 成功退出 → Rust 后端 /readyz 就绪 → Nginx
 ```
 
 生产部署由 [Compose](../../docker-compose.strangler.yml) 编排。后端和迁移程序共用 Rust 镜像，前端单独构建。Python 保存历史迁移映射、测试适配器和运维工具。当前仍有 SQL 初始化脚本和前端产物放在 `backend/` 下。详见 [Python 支撑边界](../../backend/CLAUDE.md)。
@@ -52,9 +52,30 @@ React 浏览器端
 
 [模型调用](../../backend-rs/src/services/generation/client.rs)封装配置、文本生成和 JSON 解析。[角色与组织](../../backend-rs/src/services/cast/cast_generation.rs)共用项目上下文和提示词渲染。向导世界观、职业、角色、大纲、基础设定与大纲展开共用[流收集](../../backend-rs/src/services/generation/stream.rs)，分离推理和正文，按正文字符更新进度。各用例决定部分输出是否可用、重试、审计与保存。[灵感服务](../../backend-rs/src/services/story/inspiration.rs)供 HTTP 和后台任务调用，流结束前任何错误都会使本次输出失效。研究结果以实际状态和素材为准。自动创作复用生成能力，继续独立管理运行版本、步骤、预算和人工决策。
 
+### 正文提交与版本边界
+
+| 写入入口 | 提交前必须满足的条件 |
+| --- | --- |
+| [手动编辑](../../backend-rs/src/services/chapters/crud/service_owner.rs)和整章重生成对比 | 新客户端将原始正文和版本一起保留。确认时传入原版本，服务端在行锁内比较版本。冲突保留待采纳内容，不能重新取最新版本后静默重试 |
+| [候选、自动修订草稿](../../backend-rs/src/services/chapters/draft/apply.rs) | 两种来源分别校验文本和准备历史，共用提交事务。允许旧草稿仅放宽草稿创建时间判断。条件更新始终匹配本次请求的章节快照，再写字数差和历史。相同快照的第二次写入发生冲突 |
+| [单章和批量生成](../../backend-rs/src/services/chapters/generation/history_persistence/persistence_owner.rs) | 后台执行者先在事务内复核执行权。只保留候选时同样校验章节快照，批次正文提交和凭据原子写入 |
+| [全书创作](../../backend-rs/src/services/novel_autopilot/chapter_repository.rs) | 保留独立的运行版本、执行轮次、步骤和章节业务快照检查，复用正文、项目字数、历史写入 |
+
+批量生成在正文提交和分析之间保留[正文凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。生成前用同一次快照读取决定复用正文或准备生成输入。有凭据时，章节成功和质量重试在各自事务内先锁任务、再锁章节，核对所属项目、当前章节、正文摘要和采纳标记。若正文已变化，保留凭据并尝试将当前批次标为失败。没有凭据的历史任务仍按原路径处理。该校验截至清除凭据的事务提交，不覆盖之后的用户编辑。
+
+[分析检查点](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)一次写入本章质量结果和分析完成事件。分析启动或重试检查点写入失败时停止推进。分析失败诊断随任务失败一同提交，下一章修复提示随本章成功一同提交。已写入的正文、独立分析任务与批次终态仍分属不同事务。如果数据库持续不可写，批次可能保留 running 状态，沿用下文的超时恢复规则。
+
+草稿快照保护覆盖一次读取到提交之间的竞争。用户刷新后主动再次强制应用会产生新的请求快照，不能用草稿 ID 当作永久去重键。导入新章节、单段润色的生成历史和正式章节更新也有不同的写入含义。
+
+[候选选择](../../backend-rs/src/services/chapters/candidate/rerank.rs)和定向修复种子按原排序键单次遍历取最优，完全同分保留首项。任何改变分值精度、门槛、索引优先级或回退顺序的变更都需要单独评审。
+
+单章回退和批量修复共用[近期质量查询](../../backend-rs/src/services/chapters/quality_metrics_query/query_owner.rs)。查询同项目目标章之前最近 3 章的 ID，每章按原创建时间倒序读取最多 30 条生成记录的结果字段，从中保留最近 20 条有效指标，按时间正序计算章内摘要。缺少指标不会向更早章节或记录补取。两条入口保留各自的汇总范围和提示词语义。
+
 ### 模型传输与编辑器回填
 
 [模型 SSE 读取器](../../backend-rs/src/ai/clients/sse.rs)按字节缓存数据，完整行到达后才解码 UTF-8。OpenAI、Anthropic、Gemini 各自解析业务字段。HTTP 200 之后的错误帧仍是失败，OpenAI 实时和缓冲响应共用错误判断与工具参数拼接。[模型服务](../../backend-rs/src/ai/service.rs)仅在主模型首包报告可回退错误时切换模型。调用方释放接收端后，转发任务停止等待首包、后续分片或备用模型，底层请求随接收端释放。
+
+[HTTP 客户端](../../frontend/src/services/core/httpClient.ts)统一解析 API 地址和凭据。章节订阅和 API 流式 POST 保留调用方取消信号。仅对同一任务重连，不能通过重建任务修复断流。单章进度在本轮内不倒退，服务端确认完成并核对章节和项目后才显示 100%。
 
 [单章生成工作流](../../frontend/src/features/chapters/workflows/generationRuntime.ts)从同一次详情读取中保留正文和版本。[编辑器回填](../../frontend/src/features/chapters/editorGeneration.ts)核对所属项目、章节、原版本、标题和正文。当前编辑会话未变且草稿仍与原始内容一致时，已保存结果同步更新表单与保存版本。候选内容仅写入草稿，保留原版本供提交时检查。
 
@@ -67,6 +88,12 @@ React 浏览器端
 | 通用后台任务 | 默认[本地快照](../../backend-rs/src/tasks/persistence.rs)，可选[共享任务表](../../backend-rs/src/tasks/shared.rs)和[跨实例订阅](../../backend-rs/src/api/workflows/background_tasks/shared.rs) | 分别验证本地损坏恢复、共享领取、取消、旧执行者拒写和重订阅 |
 | 单章后台与批量章节生成 | [任务表](../../backend-rs/src/models/batch_generation_task.rs)、[快照表](../../backend-rs/src/models/batch_generation_snapshot.rs)、[读取与恢复](../../backend-rs/src/services/chapters/batch_generation/read_context.rs) | 任务归属、取消与完成竞争、历史字段缺失、恢复后避免重复写章 |
 | 全书自动创作 | [运行表](../../backend-rs/src/models/novel_autopilot_run.rs)、[步骤表](../../backend-rs/src/models/novel_autopilot_step_run.rs)、[持久化](../../backend-rs/src/services/novel_autopilot/repository.rs) | 运行版本、步骤领取、用户决策、旧执行者提交、启动时对账 |
+
+### 排队中断与重启
+
+[排队扫描](../../backend-rs/src/services/chapters/batch_generation/read_context/task_recovery_owner.rs)在 HTTP 服务绑定成功且有数据库时启动。每轮最多查询 64 条创建超过 3 分钟的 pending 记录，用 ID 游标推进，轮次之间等待 60 秒。批量读取快照后，对疑似超时任务加锁，按最新状态和重新排队时间复核。超时任务转 failed，保留原检查点，由业务恢复入口继续。没有创建时间的历史数据仍走原查询路径。
+
+后台扫描不会自动重放模型请求。running 仍按原读取路径检查 15 分钟无活动超时。通用任务租约和全书步骤对账各自独立。服务启动、掉电和模型计费之间没有恰好一次执行保证。
 
 ### 任务边界与验证范围
 

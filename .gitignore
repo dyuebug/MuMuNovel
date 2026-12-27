@@ -144,3 +144,10 @@ backend-rs/data/runtime/
 .codex-targets/
 .cargo-target/
 backend/.migration-singleflight.lock
+
+test-results/
+.mindfs/
+embedding/
+/backups/
+*.txt
+*.svg

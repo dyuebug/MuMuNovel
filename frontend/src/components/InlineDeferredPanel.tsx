@@ -1,15 +1,12 @@
-import { Card, Spin, Typography, theme } from 'antd';
-import { LoadingOutlined } from '@ant-design/icons';
+import { Card, Spin, theme } from 'antd';
 
-const { Text } = Typography;
-
-type InlineDeferredPanelProps = {
+export interface InlineDeferredPanelProps {
   title: string;
-  message: string;
+  message?: string;
   eyebrow?: string;
   minHeight?: number | string;
   tags?: Array<{ label: string; color?: string }>;
-};
+}
 
 export default function InlineDeferredPanel({
   title,
@@ -19,18 +16,19 @@ export default function InlineDeferredPanel({
 
   return (
     <Card
+      role="status"
       bordered={false}
       style={{
         minHeight,
-        borderRadius: 10,
+        borderRadius: 12,
         background: token.colorBgContainer,
         border: `1px solid ${token.colorBorderSecondary}`,
       }}
       styles={{ body: { padding: 16, height: '100%' } }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 44 }}>
-        <Spin indicator={<LoadingOutlined spin style={{ fontSize: 18, color: token.colorPrimary }} />} />
-        <Text style={{ color: token.colorTextSecondary, fontSize: 13 }}>{title || '加载中'}</Text>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 40 }}>
+        <Spin size="small" />
+        <span style={{ color: token.colorTextSecondary, fontSize: 14 }}>{title || '正在加载…'}</span>
       </div>
     </Card>
   );

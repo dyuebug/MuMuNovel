@@ -1,10 +1,4 @@
-html,
-body,
-#root {
-  min-height: 100%;
-}
 :root {
-  font-family: "PingFang SC", "Microsoft YaHei", "Heiti SC", Inter, system-ui, sans-serif;
   line-height: 1.5715;
   font-weight: 400;
   font-synthesis: none;
@@ -17,7 +11,7 @@ body,
 
 body {
   margin: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
   touch-action: manipulation;
 }
 
@@ -148,9 +142,8 @@ body {
     height: 4px;
   }
 
-  button,
-  a,
-  [role='button'] {
+  /* 只扩大常规操作按钮，避免拉伸开关、分页器与行内链接。 */
+  .ant-btn:not(.ant-btn-sm, .ant-btn-icon-only, .ant-btn-link, .ant-btn-text) {
     min-height: 44px;
     min-width: 44px;
   }
@@ -237,6 +230,5 @@ body {
 
   .ant-tooltip .ant-tooltip-inner {
     padding: 8px 12px;
-    max-height: 50vh;
   }
 }

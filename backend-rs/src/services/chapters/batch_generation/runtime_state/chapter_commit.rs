@@ -1,10 +1,10 @@
 //! 批量正文提交与分析之间的恢复点。只记录标识和摘要，正文仍以章节表为准。
 use chrono::NaiveDateTime;
-use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde_json::json;
 
 use super::{load_chapter_generation_snapshot, upsert_batch_generation_runtime_snapshot};
-use crate::models::{batch_generation_task, chapter};
+use crate::models::{batch_generation_snapshot, batch_generation_task, chapter};
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 
@@ -41,7 +41,8 @@ impl ChapterAttempt<'_> {
         {
             return Err(STALE.into());
         }
-        if pending_commit(txn, self.task_id).await?.is_some() {
+        let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
+        if pending_commit(snapshot.as_ref()).is_some() {
             return Err(STALE.into());
         }
         Ok(())
@@ -72,26 +73,48 @@ impl ChapterAttempt<'_> {
     }
 }
 
-async fn pending_commit(
-    db: &impl ConnectionTrait,
-    task_id: &str,
-) -> Result<Option<serde_json::Value>, String> {
-    Ok(load_chapter_generation_snapshot(db, task_id)
-        .await?
-        .and_then(|s| s.workflow_runtime_state)
-        .and_then(|mut state| state.get_mut(KEY).map(serde_json::Value::take))
-        .filter(|value| !value.is_null()))
+pub(crate) fn pending_commit(
+    snapshot: Option<&batch_generation_snapshot::Model>,
+) -> Option<&serde_json::Value> {
+    snapshot?
+        .workflow_runtime_state
+        .as_ref()?
+        .get(KEY)
+        .filter(|value| !value.is_null())
 }
 
-pub(crate) async fn restore(
-    db: &impl ConnectionTrait,
-    task_id: &str,
+/// 调用方已锁定任务。只有在同一事务锁定并核对正文后，才能清除待分析凭据。
+pub(super) async fn verify_before_clear(
+    txn: &impl ConnectionTrait,
+    task: &batch_generation_task::Model,
+    chapter_id: Option<&str>,
+    snapshot: Option<&batch_generation_snapshot::Model>,
+) -> Result<(), String> {
+    let Some(commit) = pending_commit(snapshot) else {
+        return Ok(());
+    };
+    let id = chapter_id.ok_or(CHANGED)?;
+    if task.current_chapter_id.as_deref() != Some(id) {
+        return Err(STALE.into());
+    }
+    let current = chapter::Entity::find_by_id(id)
+        .filter(chapter::Column::ProjectId.eq(&task.project_id))
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or(CHANGED)?;
+    verify(commit, &current).map(|_| ())
+}
+
+pub(crate) fn restore(
+    snapshot: Option<&batch_generation_snapshot::Model>,
     chapter: &chapter::Model,
 ) -> Result<Option<GeneratedChapterResult>, String> {
-    let Some(commit) = pending_commit(db, task_id).await? else {
+    let Some(commit) = pending_commit(snapshot) else {
         return Ok(None);
     };
-    let applied = verify(&commit, chapter)?;
+    let applied = verify(commit, chapter)?;
     let content = chapter.content.as_deref().ok_or(CHANGED)?;
     Ok(Some(GeneratedChapterResult {
         chapter_id: chapter.id.clone(),

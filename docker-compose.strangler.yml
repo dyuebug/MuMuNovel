@@ -152,7 +152,7 @@ services:
       - ./backend-rs/data/runtime:/app/data/runtime
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8001/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -179,7 +179,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/readyz || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 3

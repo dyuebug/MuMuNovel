@@ -1,3 +1,4 @@
+import { fetchApi } from '../services/core/httpClient';
 export type { GenerationConfig } from '../features/projects/wizard/generationModel';
 import {
   WIZARD_STREAM_INACTIVITY_TIMEOUT_MS,
@@ -738,9 +739,7 @@ export const AIProjectGenerator: React.FC<AIProjectGeneratorProps> = ({
       setProjectId(projectIdParam);
 
       // 获取项目信息,判断当前完成到哪一步
-      const response = await fetch(`/api/projects/${projectIdParam}`, {
-        credentials: 'include'
-      });
+      const response = await fetchApi(`/projects/${projectIdParam}`);
       if (!isGenerationRunActive(runId)) {
         return;
       }

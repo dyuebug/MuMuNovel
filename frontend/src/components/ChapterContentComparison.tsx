@@ -1,3 +1,5 @@
+import { getAxiosErrorStatus, silentRequestConfig } from '../services/core/httpClient';
+import { chapterApi } from '../services/modules/chapters';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Button, Card, Statistic, Row, Col, message, theme, Tag, Space, Typography } from 'antd';
 import { CheckOutlined, CloseOutlined, SwapOutlined } from '@ant-design/icons';
@@ -15,6 +17,7 @@ interface ChapterContentComparisonProps {
   projectId?: string;
   chapterTitle: string;
   originalContent: string;
+  originalRevision?: string;
   newContent: string;
   wordCount: number;
   qualityHighlights?: ChapterCandidateDraftQualityHighlights | null;
@@ -109,6 +112,7 @@ const ChapterContentComparison: React.FC<ChapterContentComparisonProps> = ({
   projectId,
   chapterTitle,
   originalContent,
+  originalRevision,
   newContent,
   wordCount,
   qualityHighlights,
@@ -375,19 +379,11 @@ const ChapterContentComparison: React.FC<ChapterContentComparisonProps> = ({
         return;
       }
 
-      const response = await fetch(`/api/chapters/${chapterId}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          content: newContent,
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error('应用新内容失败');
-      }
+      // 使用比较时的版本，重新读取最新版本再提交会掩盖用户的并发编辑。
+      await chapterApi.updateChapter(chapterId, {
+        content: newContent,
+        expected_revision: originalRevision,
+      }, silentRequestConfig());
 
       if (!mountedRef.current || applyRequestIdRef.current !== requestId) {
         return;
@@ -425,8 +421,11 @@ const ChapterContentComparison: React.FC<ChapterContentComparisonProps> = ({
       if (!mountedRef.current || applyRequestIdRef.current !== requestId) {
         return;
       }
-      const err = error as Error;
-      message.error(err.message || '应用失败');
+      if (getAxiosErrorStatus(error) === 409) {
+        message.error('章节已被修改，请重新加载后再比较。');
+      } else {
+        message.error(error instanceof Error ? error.message : '应用失败');
+      }
     } finally {
       if (mountedRef.current && applyRequestIdRef.current === requestId) {
         setApplying(false);

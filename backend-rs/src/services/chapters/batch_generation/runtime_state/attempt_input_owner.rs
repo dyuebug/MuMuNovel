@@ -95,17 +95,6 @@ pub(crate) struct BatchGenerationAttemptInputPlan {
 }
 
 impl BatchGenerationAttemptInputPlan {
-    async fn load_persisted_runtime_context(
-        db: &DatabaseConnection,
-        task_id: &str,
-    ) -> BatchGenerationPersistedRuntimeContext {
-        load_chapter_generation_snapshot(db, task_id)
-            .await
-            .ok()
-            .map(BatchGenerationPersistedRuntimeContext::from_snapshot)
-            .unwrap_or_default()
-    }
-
     pub(crate) fn resolve_compat_options(
         base_compat_options: &SingleChapterGenerationCompatOptions,
         persisted_runtime_context: &BatchGenerationPersistedRuntimeContext,
@@ -118,11 +107,10 @@ impl BatchGenerationAttemptInputPlan {
 
     pub(crate) async fn prepare(
         db: &DatabaseConnection,
-        task_id: &str,
+        persisted_runtime_context: BatchGenerationPersistedRuntimeContext,
         session: &BatchGenerationRuntimeSession,
         chapter_model: &chapter::Model,
     ) -> Result<Self, String> {
-        let persisted_runtime_context = Self::load_persisted_runtime_context(db, task_id).await;
         let resolved_compat_options =
             Self::resolve_compat_options(&session.compat_options, &persisted_runtime_context);
         let generation_contract_snapshot = persisted_runtime_context
@@ -156,10 +144,13 @@ impl BatchGenerationAttemptInputPlan {
         chapter_model: &chapter::Model,
     ) -> Result<GeneratedChapterResult, String> {
         let task_id = attempt.task_id;
-        if let Some(result) = super::chapter_commit::restore(db, task_id, chapter_model).await? {
+        // 正文恢复与提示词构建必须使用同一版快照，读取失败不能退回空配置。
+        let snapshot = load_chapter_generation_snapshot(db, task_id).await?;
+        if let Some(result) = super::chapter_commit::restore(snapshot.as_ref(), chapter_model)? {
             return Ok(result);
         }
-        let attempt_input = Self::prepare(db, task_id, session, chapter_model).await?;
+        let context = BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot);
+        let attempt_input = Self::prepare(db, context, session, chapter_model).await?;
         let Self {
             provider_payload,
             prompt_overrides,

@@ -1,3 +1,4 @@
+import { alphaColor } from '../../../theme/alphaColor';
 import { Button, Typography, theme } from 'antd';
 import {
   CheckCircleOutlined,
@@ -39,7 +40,6 @@ export const TaskActionButtons = (props: {
 
   const active = task.status === 'running' || task.status === 'pending';
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const resumable = canResumeTask(task);
   const recoveryGuidance = getTaskRecoveryGuidance(task);
 

@@ -1,8 +1,8 @@
-import { alphaColor } from '../../theme/alphaColor';
+import ProjectStatsBar from '../../components/ProjectStatsBar';
 import { Suspense, lazy, useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Button, Drawer, Menu, Modal, message, Space, Tag, theme } from 'antd';
-import { EditOutlined, BookOutlined, CalendarOutlined, FileTextOutlined, TrophyOutlined, SettingOutlined, UploadOutlined, ApiOutlined, FileSearchOutlined, MenuUnfoldOutlined, MenuFoldOutlined, BulbOutlined, MoonOutlined, DesktopOutlined } from '@ant-design/icons';
+import { Button, Drawer, Menu, Modal, message, Layout, Tag, theme } from 'antd';
+import { CloseOutlined, EditOutlined, BookOutlined, CalendarOutlined, FileTextOutlined, TrophyOutlined, SettingOutlined, UploadOutlined, ApiOutlined, FileSearchOutlined, MenuUnfoldOutlined, MenuFoldOutlined, BulbOutlined, MoonOutlined, DesktopOutlined } from '@ant-design/icons';
 import { projectApi } from '../../services/modules/projects';
 import { useStore } from '../../store';
 import { useProjectCommands } from '../../features/projects/commands';
@@ -19,8 +19,9 @@ import { designDisplayFont } from '../../theme/themeConfig';
 import { getStoredSidebarCollapsed, setStoredSidebarCollapsed } from '../../utils/sidebarState';
 import { isProjectWizardIncomplete } from '../../utils/projectWizardState';
 import { VERSION_INFO } from '../../config/version';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 
-const LazyChangelogFloatingButton = lazy(() => import('./components/ChangelogFloatingButton'));
+const LazyChangelogButton = lazy(() => import('./components/ChangelogFloatingButton'));
 const LazySettingsPage = lazy(() => import('../settings/SettingsPage'));
 const LazyMCPPluginsPage = lazy(() => import('../mcp-plugins/McpPluginsPage'));
 const LazyPromptTemplates = lazy(() => import('../prompt-templates/PromptTemplatesPage'));
@@ -52,6 +53,31 @@ const formatWordCount = (count: number): string => {
 
 type ProjectListView = 'projects' | 'settings' | 'mcp' | 'prompts' | 'book-import';
 
+const ink = '#f7f1e8';
+const sidebar = '#1d1916';
+const iconStyle = { color: ink, width: 36, height: 36, padding: 0, flexShrink: 0 };
+const viewTitles: Record<ProjectListView, string> = {
+  projects: '我的书架',
+  'book-import': '拆书导入',
+  mcp: 'MCP 插件',
+  prompts: '提示词管理',
+  settings: 'API 设置',
+};
+const menuItem = (key: ProjectListView, icon: ReactNode) => ({ key, icon, label: viewTitles[key] });
+const bookshelf = menuItem('projects', <BookOutlined />);
+const tools = [
+  menuItem('book-import', <UploadOutlined />),
+  menuItem('mcp', <ApiOutlined />),
+  menuItem('prompts', <FileSearchOutlined />),
+];
+const settings = menuItem('settings', <SettingOutlined />);
+const groupedMenu = [
+  bookshelf,
+  { type: 'group' as const, label: '创作工具', children: tools },
+  { type: 'group' as const, label: '系统设置', children: [settings] },
+];
+const flatMenu = [bookshelf, ...tools, settings];
+
 const parseViewFromSearch = (search: string): ProjectListView => {
   const view = new URLSearchParams(search).get('view');
   if (view === 'settings' || view === 'mcp' || view === 'prompts' || view === 'book-import' || view === 'projects') {
@@ -61,9 +87,11 @@ const parseViewFromSearch = (search: string): ProjectListView => {
 };
 
 export default function ProjectList() {
+  const isMobile = useMobileLayout();
   const navigate = useNavigate();
   const location = useLocation();
-  const { projects, loading } = useStore();
+  const projects = useStore(state => state.projects);
+  const loading = useStore(state => state.loading);
   const updateProjectInStore = useStore((state) => state.updateProject);
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => getStoredSidebarCollapsed());
@@ -86,7 +114,7 @@ export default function ProjectList() {
   });
   const { refreshProjects } = useProjectQueries();
   const { deleteProject } = useProjectCommands();
-  const { mode, resolvedMode, setMode } = useThemeMode();
+  const { mode, setMode } = useThemeMode();
   const { token } = theme.useToken();
 
   const activeView = useMemo<ProjectListView>(() => parseViewFromSearch(location.search), [location.search]);
@@ -114,7 +142,10 @@ export default function ProjectList() {
     );
   }, [location.pathname, location.search, navigate]);
 
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!isMobile) setDrawerVisible(false);
+  }, [isMobile]);
+
   const mountedRef = useRef(true);
   const importRequestIdRef = useRef(0);
   const enterProjectRequestIdRef = useRef(0);
@@ -201,7 +232,6 @@ export default function ProjectList() {
   }, [collapsed]);
 
   const handleDelete = (id: string) => {
-    const isMobile = window.innerWidth <= 768;
     modal.confirm({
       title: '确认删除',
       content: '删除项目将同时删除所有相关数据，此操作不可恢复。确定要删除吗？',
@@ -309,32 +339,6 @@ export default function ProjectList() {
   const activeProjects = projects.filter(p => p.status === 'writing').length;
   // 已完结项目数只读取服务端权威 workflow 阶段。
   const completedProjects = projects.filter(p => p.status === 'completed').length;
-
-  const renderWorkspaceFallback = (
-    view: ProjectListView,
-    options: {
-      eyebrow: string;
-      title: string;
-      message: string;
-      tags: Array<{ label: string; color?: string }>;
-    },
-  ) => (
-    <div
-      style={{
-        padding: view === 'projects'
-          ? 0
-          : (isMobile ? '16px 16px 28px' : '24px 24px 36px'),
-      }}
-    >
-      <InlineDeferredPanel
-        eyebrow={options.eyebrow}
-        title={options.title}
-        message={options.message}
-        minHeight={view === 'projects' ? (isMobile ? 320 : 360) : 'calc(100vh - 220px)'}
-        tags={options.tags}
-      />
-    </div>
-  );
 
   const handleFileSelect = async (file: File) => {
     const requestId = beginImportRequest();
@@ -523,623 +527,154 @@ export default function ProjectList() {
     }
   };
 
-  const isMobile = window.innerWidth <= 768;
-  const headerHeight = isMobile ? 56 : 70;
-  const expandedSiderWidth = 220;
-  const collapsedSiderWidth = 60;
-  const desktopSiderWidth = collapsed ? collapsedSiderWidth : expandedSiderWidth;
-  const editorialInk = '#f7f1e8';
-  const editorialShellBackground = resolvedMode === 'dark'
-    ? 'radial-gradient(circle at top, rgba(204, 120, 92, 0.16) 0%, transparent 26%), linear-gradient(180deg, #0f0e0d 0%, #151311 100%)'
-    : 'radial-gradient(circle at top, rgba(204, 120, 92, 0.12) 0%, transparent 28%), linear-gradient(180deg, #f8f2e9 0%, #efe6da 100%)';
-  const editorialSidebarBackground = 'linear-gradient(180deg, #151311 0%, #1d1916 100%)';
-  const editorialHeaderBackground = 'linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 64%, #cc785c 36%) 100%)';
-  const editorialMenuFooterBackground = alphaColor('#ffffff', resolvedMode === 'dark' ? 0.04 : 0.06);
-  const editorialMutedInk = alphaColor(editorialInk, 0.66);
-
-  const currentViewTitle = activeView === 'projects'
-    ? '我的书架'
-    : activeView === 'prompts'
-      ? '提示词模板'
-      : activeView === 'book-import'
-        ? '拆书导入'
-        : activeView === 'mcp'
-          ? 'MCP 插件'
-          : 'API 设置';
-
-  const sideMenuItems = [
-    {
-      key: 'projects',
-      icon: <BookOutlined />,
-      label: '我的书架',
-    },
-    {
-      type: 'group' as const,
-      label: '创作工具',
-      children: [
-        {
-          key: 'book-import',
-          icon: <UploadOutlined />,
-          label: '拆书导入',
-        },
-        {
-          key: 'mcp',
-          icon: <ApiOutlined />,
-          label: 'MCP 插件',
-        },
-        {
-          key: 'prompts',
-          icon: <FileSearchOutlined />,
-          label: '提示词管理',
-        },
-      ],
-    },
-    {
-      type: 'group' as const,
-      label: '系统设置',
-      children: [
-        {
-          key: 'settings',
-          icon: <SettingOutlined />,
-          label: 'API 设置',
-        },
-      ],
-    },
-  ];
-
-  const sideMenuItemsCollapsed = [
-    {
-      key: 'projects',
-      icon: <BookOutlined />,
-      label: '我的书架',
-    },
-    {
-      key: 'book-import',
-      icon: <UploadOutlined />,
-      label: '拆书导入',
-    },
-    {
-      key: 'mcp',
-      icon: <ApiOutlined />,
-      label: 'MCP 插件',
-    },
-    {
-      key: 'prompts',
-      icon: <FileSearchOutlined />,
-      label: '提示词管理',
-    },
-    {
-      key: 'settings',
-      icon: <SettingOutlined />,
-      label: 'API 设置',
-    },
-  ];
+  const compact = !isMobile && collapsed;
+  const brand = (
+    <span style={{ display: 'flex', alignItems: 'center', gap: 10, color: ink, fontFamily: designDisplayFont, fontSize: 19 }}>
+      <BookOutlined />{VERSION_INFO.projectName}
+    </span>
+  );
+  const navigation = (
+    <>
+      <nav aria-label="工作台导航" style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+        <Menu
+          theme="dark"
+          mode="inline"
+          inlineCollapsed={compact}
+          selectedKeys={[activeView]}
+          items={compact ? flatMenu : groupedMenu}
+          style={{ background: 'transparent', padding: compact ? '8px 0' : 8, borderInlineEnd: 0, width: '100%' }}
+          onClick={({ key }) => {
+            changeView(key as ProjectListView);
+            setDrawerVisible(false);
+          }}
+        />
+      </nav>
+      <div style={{
+        display: 'flex', flexDirection: 'column', alignItems: compact ? 'center' : 'stretch',
+        gap: 10, padding: compact ? '12px 0' : 12, borderTop: '1px solid rgba(247,241,232,.12)',
+      }}>
+        {compact ? (
+          <Button
+            type="text"
+            icon={collapsedThemeIcon}
+            onClick={cycleThemeMode}
+            title={`切换主题（当前${mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '跟随系统'}）`}
+            style={iconStyle}
+          />
+        ) : <ThemeSwitch size="small" block />}
+        <UserMenu compact={compact} showFullInfo={isMobile} />
+      </div>
+    </>
+  );
 
   return (
-    <div style={{
-      height: '100vh',
-      display: 'flex',
-      flexDirection: 'column',
-      background: editorialShellBackground,
-      overflow: 'hidden',
-    }}>
+    <Layout hasSider={!isMobile} style={{ height: '100dvh', overflow: 'hidden' }}>
       {contextHolder}
-
-      {!isMobile && (
-        <div
-          style={{
-          width: desktopSiderWidth,
-          background: editorialSidebarBackground,
-          borderRight: `1px solid ${alphaColor(editorialInk, 0.08)}`,
-          display: 'flex',
-          flexDirection: 'column',
-          position: 'fixed',
-          left: 0,
-          top: 0,
-          bottom: 0,
-          height: '100vh',
-          overflow: 'hidden',
-          transition: 'width 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
-          boxShadow: `18px 0 36px ${alphaColor('#000000', 0.16)}`,
-          zIndex: 1000
-        }}>
-          <div style={{
-            height: 82,
-            display: 'flex',
-            alignItems: 'center',
-            padding: collapsed ? 0 : '0 12px',
-            background: editorialHeaderBackground,
-            flexShrink: 0,
-            justifyContent: collapsed ? 'center' : 'space-between',
-            gap: 8
-          }}>
-            {collapsed ? (
-              <Button
-                type="text"
-                icon={<MenuUnfoldOutlined />}
-                onClick={() => setCollapsed(false)}
-                style={{
-                  color: editorialInk,
-                  width: '100%',
-                  height: '100%',
-                  padding: 0,
-                  borderRadius: 0,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              />
-            ) : (
-              <>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, overflow: 'hidden' }}>
-                  <div style={{
-                    width: 30,
-                    height: 30,
-                    background: alphaColor(editorialInk, 0.16),
-                    borderRadius: 8,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: editorialInk,
-                    fontSize: 16,
-                    backdropFilter: 'blur(4px)'
-                  }}>
-                    <BookOutlined />
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                    <span style={{
-                      color: editorialMutedInk,
-                      fontSize: 10,
-                      letterSpacing: '0.18em',
-                      textTransform: 'uppercase',
-                    }}>
-                      Editorial Workspace
-                    </span>
-                    <span style={{
-                      color: editorialInk,
-                      fontWeight: 600,
-                      fontSize: 18,
-                      fontFamily: designDisplayFont,
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}>
-                      {VERSION_INFO.projectName}
-                    </span>
-                  </div>
-                </div>
-                <Button
-                  type="text"
-                  icon={<MenuFoldOutlined />}
-                  onClick={() => setCollapsed(true)}
-                  style={{
-                    color: editorialInk,
-                    width: 32,
-                    height: 32,
-                    padding: 0,
-                    flexShrink: 0
-                  }}
-                />
-              </>
-            )}
-          </div>
-
-          <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px 10px 10px' }}>
-            <Menu
-              theme="dark"
-              mode="inline"
-              inlineCollapsed={collapsed}
-              selectedKeys={[activeView]}
-              style={{
-                borderRight: 0,
-                width: '100%',
-                background: 'transparent',
-                color: editorialInk,
-                fontSize: 14,
-              }}
-              onClick={({ key }) => {
-                changeView(key as ProjectListView);
-              }}
-              items={collapsed ? sideMenuItemsCollapsed : sideMenuItems}
-            />
-          </div>
-
-          <div style={{
-            padding: collapsed ? '12px 8px' : 16,
-            borderTop: `1px solid ${alphaColor(editorialInk, 0.08)}`,
-            flexShrink: 0,
-            background: editorialMenuFooterBackground,
-          }}>
-            {collapsed ? (
-              <Space direction="vertical" style={{ width: '100%', alignItems: 'center' }} size={10}>
-                <Button
-                  type="text"
-                  icon={collapsedThemeIcon}
-                  onClick={cycleThemeMode}
-                  title={`主题模式：${mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '跟随系统'}（点击切换）`}
-                  style={{
-                    width: 40,
-                    height: 40,
-                    borderRadius: 20,
-                    background: alphaColor('#ffffff', 0.08),
-                    border: `1px solid ${alphaColor(editorialInk, 0.12)}`,
-                    color: editorialInk,
-                  }}
-                />
-                <UserMenu compact />
-              </Space>
-            ) : (
-              <Space direction="vertical" style={{ width: '100%' }} size={12}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: editorialMutedInk }}>
-                  <span>主题模式</span>
-                  <span>{mode === 'system' ? `跟随系统 · ${resolvedMode === 'dark' ? '深色' : '浅色'}` : resolvedMode === 'dark' ? '深色' : '浅色'}</span>
-                </div>
-                <ThemeSwitch block />
-                <UserMenu />
-              </Space>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div style={{
-        background: editorialHeaderBackground,
-        padding: isMobile ? '0 12px' : '0 24px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        position: 'fixed',
-        top: 0,
-        left: isMobile ? 0 : desktopSiderWidth,
-        right: 0,
-        zIndex: 1000,
-        boxShadow: `0 18px 32px ${alphaColor('#000000', 0.12)}`,
-        borderBottom: `1px solid ${alphaColor(editorialInk, 0.08)}`,
-        height: headerHeight,
-        flexShrink: 0,
-        transition: 'left 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
-        overflow: 'hidden'
-      }}>
-        {isMobile ? (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Button
-                type="text"
-                icon={<MenuUnfoldOutlined />}
-                onClick={() => setDrawerVisible(true)}
-                style={{
-                  fontSize: 18,
-                  color: editorialInk,
-                  width: 36,
-                  height: 36
-                }}
-              />
-            </div>
-
-            <h2 style={{
-              margin: 0,
-              color: editorialInk,
-              fontSize: 16,
-              fontWeight: 600,
-              fontFamily: designDisplayFont,
-              letterSpacing: '-0.02em',
-              flex: 1,
-              textAlign: 'center',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              paddingRight: 36
-            }}>
-              {currentViewTitle}
-            </h2>
-
-            <div style={{ width: 36, height: 36 }} />
-          </>
-        ) : (
-          <>
-            <div style={{ width: 160, zIndex: 1, display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <span style={{ color: editorialMutedInk, fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase' }}>
-                Workspace
-              </span>
-              <span style={{ color: editorialInk, fontSize: 13 }}>
-                Long-form writing hub
-              </span>
-            </div>
-
-            <div style={{
-              position: 'absolute',
-              left: '50%',
-              transform: 'translateX(-50%)',
-              maxWidth: '45%',
-              textAlign: 'center',
-            }}>
-              <div style={{ color: editorialMutedInk, fontSize: 11, letterSpacing: '0.2em', textTransform: 'uppercase', marginBottom: 6 }}>
-                {activeView === 'projects' ? 'Library Overview' : 'Creative Toolkit'}
-              </div>
-              <h2 style={{
-                margin: 0,
-                color: editorialInk,
-                fontSize: '30px',
-                fontWeight: 600,
-                fontFamily: designDisplayFont,
-                letterSpacing: '-0.03em',
-                whiteSpace: 'nowrap',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-              }}>
-                {currentViewTitle}
-              </h2>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, zIndex: 1 }}>
-              {activeView === 'projects' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 24 }}>
-                  {projects.length > 0 && (
-                    <div style={{ display: 'flex', gap: '16px' }}>
-                      {[
-                        { label: '创作中', value: activeProjects, unit: '本' },
-                        { label: '已完结', value: completedProjects, unit: '本' },
-                        { label: '总字数', value: totalWords, unit: '字' },
-                      ].map((item, index) => (
-                        <div
-                          key={index}
-                          style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            background: alphaColor('#ffffff', 0.08),
-                            border: `1px solid ${alphaColor(editorialInk, 0.1)}`,
-                            backdropFilter: 'blur(10px)',
-                            borderRadius: '22px',
-                            minWidth: '64px',
-                            height: '58px',
-                            padding: '0 14px',
-                            boxShadow: `0 16px 30px ${alphaColor('#000000', 0.12)}`,
-                            cursor: 'default',
-                            transition: 'transform 0.3s ease, box-shadow 0.3s ease',
-                          }}
-                          onMouseEnter={(e) => {
-                            e.currentTarget.style.transform = 'translateY(-3px) scale(1.02)';
-                            e.currentTarget.style.boxShadow = `0 20px 36px ${alphaColor('#000000', 0.18)}`;
-                            e.currentTarget.style.border = `1px solid ${alphaColor(editorialInk, 0.18)}`;
-                          }}
-                          onMouseLeave={(e) => {
-                            e.currentTarget.style.transform = 'translateY(0) scale(1)';
-                            e.currentTarget.style.boxShadow = `0 16px 30px ${alphaColor('#000000', 0.12)}`;
-                          }}
-                        >
-                          <span style={{ fontSize: '11px', color: editorialMutedInk, marginBottom: '4px', lineHeight: 1, letterSpacing: '0.12em', textTransform: 'uppercase' }}>
-                            {item.label}
-                          </span>
-                          <span style={{ fontSize: '16px', fontWeight: '600', color: editorialInk, lineHeight: 1, fontFamily: token.fontFamilyCode }}>
-                            {item.label === '总字数' ? formatWordCount(item.value) : item.value}
-                            {item.unit && <span style={{ fontSize: '10px', marginLeft: '2px', opacity: 0.8 }}>{item.unit}</span>}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
-
-      {isMobile && (
+      {isMobile ? (
         <Drawer
-          title={
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div style={{
-                width: 30,
-                height: 30,
-                background: editorialHeaderBackground,
-                borderRadius: 8,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: editorialInk,
-                fontSize: 16,
-              }}>
-                <BookOutlined />
-              </div>
-              <span style={{ fontWeight: 600, fontSize: 18, fontFamily: designDisplayFont, color: editorialInk }}>{VERSION_INFO.projectName}</span>
-            </div>
-          }
+          title={brand}
           placement="left"
+          closeIcon={<CloseOutlined style={{ color: ink }} />}
           onClose={() => setDrawerVisible(false)}
           open={drawerVisible}
           width={280}
           styles={{
-            header: {
-              background: editorialSidebarBackground,
-              borderBottom: `1px solid ${alphaColor(editorialInk, 0.08)}`,
-            },
-            body: {
-              padding: 0,
-              display: 'flex',
-              flexDirection: 'column',
-              background: editorialSidebarBackground,
-            },
+            header: { background: sidebar, borderBottom: '1px solid rgba(247,241,232,.12)' },
+            body: { padding: 0, display: 'flex', flexDirection: 'column', background: sidebar },
           }}
         >
-          <div style={{ flex: 1, overflowY: 'auto' }}>
-            <Menu
-              theme="dark"
-              mode="inline"
-              selectedKeys={[activeView]}
-              style={{ borderRight: 0, padding: '8px 10px 0', background: 'transparent' }}
-              onClick={({ key }) => {
-                changeView(key as ProjectListView);
-                setDrawerVisible(false);
-              }}
-              items={sideMenuItems}
-            />
-
-          </div>
-
-          <div style={{ padding: 16, borderTop: `1px solid ${alphaColor(editorialInk, 0.08)}`, background: editorialMenuFooterBackground }}>
-            <Space direction="vertical" style={{ width: '100%' }} size={12}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: editorialMutedInk }}>
-                <span>主题模式</span>
-                <span>{mode === 'system' ? `跟随系统 · ${resolvedMode === 'dark' ? '深色' : '浅色'}` : resolvedMode === 'dark' ? '深色' : '浅色'}</span>
-              </div>
-              <ThemeSwitch block />
-              <UserMenu showFullInfo />
-            </Space>
-          </div>
+          {navigation}
         </Drawer>
+      ) : (
+        <Layout.Sider collapsed={collapsed} trigger={null} width={208} collapsedWidth={64} style={{ background: sidebar }}>
+          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <div style={{
+              height: 60, flexShrink: 0, display: 'flex', alignItems: 'center', paddingInline: 12,
+              justifyContent: compact ? 'center' : 'space-between', background: '#201b18',
+              borderBottom: '1px solid rgba(247,241,232,.12)',
+            }}>
+              {!compact && brand}
+              <Button
+                type="text"
+                aria-label={compact ? '展开侧栏' : '收起侧栏'}
+                icon={compact ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+                onClick={() => setCollapsed(!collapsed)}
+                style={iconStyle}
+              />
+            </div>
+            {navigation}
+          </div>
+        </Layout.Sider>
       )}
-
-      <div style={{
-        flex: 1,
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
-        overflow: 'hidden',
-        marginLeft: isMobile ? 0 : desktopSiderWidth,
-        marginTop: headerHeight,
-        transition: 'margin-left 0.3s cubic-bezier(0.4, 0, 0.2, 1)'
-      }}>
-
-        {/* 内容显示区 */}
-        <div
-          ref={scrollContainerRef}
+      <Layout style={{ minWidth: 0 }}>
+        <header style={{
+          display: 'flex', alignItems: 'center', gap: 12, height: isMobile ? 52 : 60, flexShrink: 0,
+          background: 'linear-gradient(115deg, #201b18, #483028)', color: ink, paddingInline: isMobile ? 8 : 24,
+        }}>
+          {isMobile && (
+            <Button
+              type="text"
+              aria-label="打开导航"
+              icon={<MenuUnfoldOutlined />}
+              onClick={() => setDrawerVisible(true)}
+              style={iconStyle}
+            />
+          )}
+          <h1 style={{
+            margin: 0, flex: 1, fontSize: isMobile ? 18 : 22, fontFamily: designDisplayFont,
+            color: 'inherit', textAlign: isMobile ? 'center' : 'start',
+          }}>
+            {viewTitles[activeView]}
+          </h1>
+          {!isMobile && activeView === 'projects' && projects.length > 0 && (
+            <ProjectStatsBar projectStats={[
+              { label: '创作中', value: activeProjects, unit: '本' },
+              { label: '已完结', value: completedProjects, unit: '本' },
+              { label: '总字数', value: totalWords, unit: '字' },
+            ]} />
+          )}
+          <Suspense fallback={<span style={{ width: 40 }} />}>
+            <LazyChangelogButton />
+          </Suspense>
+        </header>
+        <main
+          key={activeView}
           style={{
-            flex: 1,
-            overflowY: 'auto',
-            padding: activeView === 'projects'
-              ? (isMobile ? '20px 16px 70px' : '28px 28px 78px')
-              : 0,
-            background: activeView === 'projects'
-              ? editorialShellBackground
-              : token.colorBgLayout,
+            flex: 1, minHeight: 0, overflow: 'auto',
+            padding: activeView === 'projects' ? (isMobile ? '16px 16px 104px' : 'clamp(20px, 2vw, 28px) clamp(20px, 2vw, 28px) 88px') : 0,
           }}
         >
-          {activeView === 'settings' ? (
-            <Suspense
-              fallback={renderWorkspaceFallback('settings', {
-                eyebrow: 'Workspace Settings',
-                title: '正在展开设置工作区',
-                message: '系统正在恢复模型提供商、研究参数与保存入口，原有设置读取、测试和提交流程保持不变。',
-                tags: [
-                  { label: '设置中心', color: 'processing' },
-                  { label: '模型与研究配置', color: 'gold' },
-                  { label: '保存逻辑保持原样', color: 'green' },
-                ],
-              })}
-            >
-              <LazySettingsPage />
-            </Suspense>
-          ) : null}
-          {activeView === 'mcp' ? (
-            <Suspense
-              fallback={renderWorkspaceFallback('mcp', {
-                eyebrow: 'MCP Plugins',
-                title: '正在展开 MCP 插件工作区',
-                message: '系统正在恢复插件列表、连接说明与管理入口，原有插件配置和安装逻辑保持不变。',
-                tags: [
-                  { label: 'MCP 插件中心', color: 'cyan' },
-                  { label: '插件工作区恢复中', color: 'processing' },
-                  { label: '管理逻辑保持原样', color: 'green' },
-                ],
-              })}
-            >
-              <LazyMCPPluginsPage />
-            </Suspense>
-          ) : null}
-          {activeView === 'prompts' ? (
-            <Suspense
-              fallback={renderWorkspaceFallback('prompts', {
-                eyebrow: 'Prompt Workshop',
-                title: '正在展开提示词工坊',
-                message: '系统正在恢复模板列表、编辑入口与发布视图，原有提示词配置与提交逻辑保持不变。',
-                tags: [
-                  { label: '提示词工坊', color: 'purple' },
-                  { label: '模板工作区恢复中', color: 'processing' },
-                  { label: '发布逻辑保持原样', color: 'green' },
-                ],
-              })}
-            >
-              <LazyPromptTemplates />
-            </Suspense>
-          ) : null}
-          
-          {activeView === 'book-import' ? (
-            <Suspense
-              fallback={renderWorkspaceFallback('book-import', {
-                eyebrow: 'Book Import',
-                title: '正在展开拆书导入工作台',
-                message: '系统正在恢复上传、任务进度与预览入口，原有导入步骤和任务状态流保持不变。',
-                tags: [
-                  { label: '拆书导入', color: 'volcano' },
-                  { label: '导入工作台恢复中', color: 'processing' },
-                  { label: '任务状态流保持原样', color: 'green' },
-                ],
-              })}
-            >
-              <LazyBookImport />
-            </Suspense>
-          ) : null}
-
-          {activeView === 'projects' ? (
-            <Suspense
-              fallback={renderWorkspaceFallback('projects', {
-                eyebrow: 'Project Library',
-                title: '正在整理项目书架与创作入口',
-                message: '系统正在恢复项目书架、快捷操作与导航入口，原有项目列表数据和进入项目逻辑保持不变。',
-                tags: [
-                  { label: '项目书架', color: 'blue' },
-                  { label: '创作入口恢复中', color: 'processing' },
-                  { label: '导航逻辑保持原样', color: 'green' },
-                ],
-              })}
-            >
-              <>
-                <LazyBookshelfPage
-                  isMobile={isMobile}
-                  loading={loading}
-                  projects={projects}
-                  showApiTip={showApiTip}
-                  setShowApiTip={setShowApiTip}
-                  exportableProjectsCount={exportableProjects.length}
-                  onOpenImportModal={() => setImportModalVisible(true)}
-                  onOpenExportModal={handleOpenExportModal}
-                  onGoSettings={() => changeView('settings')}
-                  onStartWizard={() => navigate('/wizard')}
-                  onOpenInspiration={() => navigate('/inspiration')}
-                  onEnterProject={handleEnterProject}
-                  onDeleteProject={handleDelete}
-                  formatWordCount={formatWordCount}
-                  getProgress={getProgress}
-                  getProgressColor={getProgressColor}
-                  getDisplayStatus={getDisplayStatus}
-                  getStatusTag={getStatusTag}
-                  formatDate={formatDate}
-                />
-              </>
-            </Suspense>
-          ) : null}
-        
-          <Suspense
-            fallback={(
-              <WorkflowEntryFallback
-                eyebrow="Release Notes"
-                title="正在接入更新日志入口"
-                message="系统正在恢复更新日志浮动入口与说明面板触发器，原有打开逻辑和页面工作区保持不变。"
-                tags={[
-                  { label: '更新日志入口', color: 'blue' },
-                  { label: '入口恢复中', color: 'processing' },
-                  { label: '交互逻辑保持原样', color: 'green' },
-                ]}
+          <Suspense fallback={<InlineDeferredPanel title={`正在加载${viewTitles[activeView]}…`} />}>
+            {activeView === 'settings' && <LazySettingsPage />}
+            {activeView === 'mcp' && <LazyMCPPluginsPage />}
+            {activeView === 'prompts' && <LazyPromptTemplates />}
+            {activeView === 'book-import' && <LazyBookImport />}
+            {activeView === 'projects' && (
+              <LazyBookshelfPage
+                isMobile={isMobile}
+                loading={loading}
+                projects={projects}
+                showApiTip={showApiTip}
+                setShowApiTip={setShowApiTip}
+                exportableProjectsCount={exportableProjects.length}
+                onOpenImportModal={() => setImportModalVisible(true)}
+                onOpenExportModal={handleOpenExportModal}
+                onGoSettings={() => changeView('settings')}
+                onStartWizard={() => navigate('/wizard')}
+                onOpenInspiration={() => navigate('/inspiration')}
+                onEnterProject={handleEnterProject}
+                onDeleteProject={handleDelete}
+                formatWordCount={formatWordCount}
+                getProgress={getProgress}
+                getProgressColor={getProgressColor}
+                getDisplayStatus={getDisplayStatus}
+                getStatusTag={getStatusTag}
+                formatDate={formatDate}
               />
             )}
-          >
-            <LazyChangelogFloatingButton />
           </Suspense>
-        </div>
-      </div>
+        </main>
+      </Layout>
 
       {importModalVisible ? (
         <Suspense
@@ -1213,6 +748,6 @@ export default function ProjectList() {
         </Suspense>
       ) : null}
 
-    </div>
+    </Layout>
   );
 }

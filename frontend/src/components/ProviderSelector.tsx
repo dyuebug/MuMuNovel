@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import React, { useMemo } from 'react';
 import { CheckCircleOutlined } from '@ant-design/icons';
 import { Select, Space, Tag, Typography, theme } from 'antd';
@@ -82,8 +83,6 @@ const getProviderTone = (option: ProviderOption, token: ReturnType<typeof theme.
   }
 };
 
-const alphaColor = (color: string, alpha: number) =>
-  `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
 
 const ProviderSelector: React.FC<ProviderSelectorProps> = ({
   value,

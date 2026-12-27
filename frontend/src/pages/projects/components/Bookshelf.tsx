@@ -1,16 +1,14 @@
-import { alphaColor } from '../../../theme/alphaColor';
-import { Card, Button, Space, Tag, Typography, Alert, Tooltip, theme } from 'antd';
-import { BookOutlined, RocketOutlined, BulbOutlined, UploadOutlined, DownloadOutlined, LoadingOutlined, CalendarOutlined, DeleteOutlined, CheckCircleOutlined, EditOutlined, PauseCircleOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Space, Tag, Tooltip, Typography, theme } from 'antd';
+import {
+  BulbOutlined, CalendarOutlined, DeleteOutlined, DownloadOutlined, RocketOutlined, UploadOutlined,
+} from '@ant-design/icons';
 import type { ReactNode } from 'react';
-import type { Project } from '../../../types';
-import { bookshelfCardStyles, bookshelfCardHoverHandlers } from '../../../components/CardStyles';
+import { bookshelfCardStyles } from '../../../components/CardStyles';
 import InlineDeferredPanel from '../../../components/InlineDeferredPanel';
-import { useThemeMode } from '../../../theme/useThemeMode';
+import { alphaColor } from '../../../theme/alphaColor';
 import { designDisplayFont } from '../../../theme/themeConfig';
-import { VERSION_INFO } from '../../../config/version';
+import type { Project } from '../../../types';
 import { isProjectWizardIncomplete } from '../../../utils/projectWizardState';
-
-const { Paragraph } = Typography;
 
 interface BookshelfPageProps {
   isMobile: boolean;
@@ -34,6 +32,34 @@ interface BookshelfPageProps {
   formatDate: (dateString: string) => string;
 }
 
+function BooksIllustration({ mobile }: { mobile: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 320 220"
+      aria-hidden="true"
+      style={{ width: mobile ? 158 : '34%', maxWidth: 320, flexShrink: 0 }}
+    >
+      <circle cx="160" cy="112" r="100" fill="currentColor" opacity=".08" />
+      <ellipse cx="160" cy="195" rx="128" ry="8" fill="currentColor" opacity=".13" />
+      <g stroke="#553d30" strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round">
+        <path d="M62 151h207v43H62c-25 0-25-43 0-43Z" fill="#53766b" />
+        <path d="M87 157h179q-6 15 0 31H87c-17 0-17-31 0-31Z" fill="#fff4d9" />
+        <path d="M95 166h153m-151 9h70m30 5h59" stroke="#d6ba91" strokeWidth="1.5" />
+        <path d="M62 157v31m7-31v31" stroke="#eac981" />
+        <path d="M68 114h173c24 0 24 37 0 37H68Z" fill="#b25740" />
+        <path d="M71 119h149c17 0 17 26 0 26H71q7-13 0-26Z" fill="#ffebc5" />
+        <path d="M84 127h111m-97 10h116" stroke="#d6ba91" strokeWidth="1.5" />
+        <path d="M110 127h17v39l-8-7-9 7Z" fill="#e8ac49" />
+        <path d="M45 40q70-9 112 29 42-38 112-29l-19 68q-55-11-93 12-44-23-94-12Z" fill="#b25740" />
+        <path d="M157 114q-40-29-88-13L48 32q61-12 109 34Z" fill="#ffefcf" />
+        <path d="M157 114q41-29 87-13l21-69q-60-12-108 34Z" fill="#fff8e8" />
+        <path d="M72 50q38 0 67 22M78 65q30 0 61 20m36-12q27-22 65-22m-65 35q27-19 46-18" stroke="#c7a47d" />
+      </g>
+      <path d="M35 79q1 12 11 13-10 1-11 13-2-12-12-13 10-1 12-13m246-72q1 15 15 16-14 2-15 16-2-14-15-16 13-1 15-16m-3 106q1 10 10 11-9 2-10 11-1-9-10-11 9-1 10-11" fill="#d89b41" />
+    </svg>
+  );
+}
+
 export default function BookshelfPage({
   isMobile,
   loading,
@@ -52,615 +78,197 @@ export default function BookshelfPage({
   getProgress,
   getProgressColor,
   getDisplayStatus,
+  getStatusTag,
   formatDate,
 }: BookshelfPageProps) {
   const { token } = theme.useToken();
-  const { resolvedMode } = useThemeMode();
-  const isDark = resolvedMode === 'dark';
-  const mobileBookHeight = 460;
-  const desktopBookHeight = 430;
-  const mobileSpineWidth = 32;
-  const heroBackground = isDark
-    ? 'linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 68%, #cc785c 32%) 100%)'
-    : 'linear-gradient(135deg, #1a1714 0%, color-mix(in srgb, #1a1714 70%, #cc785c 30%) 100%)';
-  const heroMutedInk = alphaColor('#f7f1e8', 0.76);
-  const shelfWorkspaceFocus = loading
-    ? {
-        title: '恢复项目书架与阅读入口',
-        note: '当前正在刷新项目目录、最近更新信息与书架陈列。先等待书本入口、导入导出和灵感跳转恢复，再决定本轮继续哪条创作路径。',
-      }
-    : projects.length === 0
-      ? {
-          title: '建立第一批书架项目',
-          note: '当前书架还是空的，适合先创建第一个项目，或者导入已有档案后再回到书架统一整理。',
-        }
-      : {
-          title: '从书架中挑选下一本要推进的作品',
-          note: '当前书架已经有可继续推进的项目，适合先按更新时间和状态筛出本轮重点，再进入正文创作或继续补全向导。',
-        };
-  const renderBookshelfWorkspaceFallback = () => (
-    <InlineDeferredPanel
-      eyebrow="Bookshelf Workspace"
-      title={shelfWorkspaceFocus.title}
-      message={`${shelfWorkspaceFocus.note} 原有项目进入、删除、导入导出与灵感模式跳转逻辑保持不变。`}
-      minHeight={isMobile ? mobileBookHeight + 60 : desktopBookHeight + 90}
-      tags={[
-        { label: `${projects.length} 本项目`, color: 'blue' },
-        { label: '书架目录刷新中', color: 'processing' },
-        { label: exportableProjectsCount > 0 ? `可导出 ${exportableProjectsCount} 本` : '等待导出清单', color: exportableProjectsCount > 0 ? 'success' : 'default' },
-      ]}
-    />
+  const empty = projects.length === 0 && !loading;
+  const gap = isMobile ? 12 : 18;
+  const spineColors = [token.colorPrimary, token.colorSuccess, token.colorWarning, token.colorInfo];
+  const actionGroupStyle = {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+    width: isMobile ? '100%' : undefined,
+    gap: 8,
+  };
+  const actions = (
+    <div
+      data-type="new-project"
+      data-card-style="bookshelf-book"
+      data-book-kind="new"
+      style={{
+        display: 'flex',
+        flexDirection: empty ? 'column' : 'row',
+        justifyContent: 'space-between',
+        alignItems: isMobile && empty ? 'center' : 'flex-start',
+        flexWrap: 'wrap',
+        gap: 10,
+      }}
+    >
+      {!loading && (
+        <div style={actionGroupStyle}>
+          <Button type="primary" icon={<RocketOutlined />} onClick={onStartWizard}>快速开始</Button>
+          <Button icon={<BulbOutlined />} onClick={onOpenInspiration}>灵感模式</Button>
+        </div>
+      )}
+      <div style={actionGroupStyle}>
+        <Button type={empty ? 'text' : 'default'} icon={<UploadOutlined />} onClick={onOpenImportModal}>
+          导入项目
+        </Button>
+        <Button
+          type={empty ? 'text' : 'default'}
+          icon={<DownloadOutlined />}
+          onClick={onOpenExportModal}
+          disabled={exportableProjectsCount === 0}
+        >
+          导出项目
+        </Button>
+      </div>
+    </div>
   );
 
-  const serialBookPalettes = [
-    {
-      spine: `linear-gradient(180deg, color-mix(in srgb, ${token.colorSuccess} ${isDark ? 58 : 42}%, ${token.colorBgContainer} ${isDark ? 42 : 58}%) 0%, color-mix(in srgb, ${token.colorSuccess} ${isDark ? 74 : 56}%, ${token.colorText} ${isDark ? 26 : 44}%) 100%)`,
-      spineBorder: `color-mix(in srgb, ${token.colorSuccess} ${isDark ? 66 : 52}%, ${token.colorBorder} ${isDark ? 34 : 48}%)`,
-      ribbon: `color-mix(in srgb, ${token.colorSuccess} ${isDark ? 70 : 82}%, ${token.colorPrimary} ${isDark ? 30 : 18}%)`,
-    },
-    {
-      spine: `linear-gradient(180deg, color-mix(in srgb, ${token.colorWarning} ${isDark ? 64 : 52}%, ${token.colorBgContainer} ${isDark ? 36 : 48}%) 0%, color-mix(in srgb, ${token.colorWarning} ${isDark ? 80 : 66}%, ${token.colorText} ${isDark ? 20 : 34}%) 100%)`,
-      spineBorder: `color-mix(in srgb, ${token.colorWarning} ${isDark ? 70 : 56}%, ${token.colorBorder} ${isDark ? 30 : 44}%)`,
-      ribbon: `color-mix(in srgb, ${token.colorWarning} ${isDark ? 72 : 82}%, ${token.colorPrimary} ${isDark ? 28 : 18}%)`,
-    },
-    {
-      spine: `linear-gradient(180deg, color-mix(in srgb, ${token.colorInfo} ${isDark ? 46 : 30}%, ${token.colorText} ${isDark ? 54 : 70}%) 0%, color-mix(in srgb, ${token.colorText} ${isDark ? 66 : 52}%, ${token.colorBgContainer} ${isDark ? 34 : 48}%) 100%)`,
-      spineBorder: `color-mix(in srgb, ${token.colorText} ${isDark ? 74 : 64}%, ${token.colorBorder} ${isDark ? 26 : 36}%)`,
-      ribbon: `color-mix(in srgb, ${token.colorInfo} ${isDark ? 68 : 76}%, ${token.colorPrimary} ${isDark ? 32 : 24}%)`,
-    },
-    {
-      spine: `linear-gradient(180deg, color-mix(in srgb, ${token.colorPrimary} ${isDark ? 62 : 50}%, ${token.colorBgContainer} ${isDark ? 38 : 50}%) 0%, color-mix(in srgb, ${token.colorPrimary} ${isDark ? 78 : 62}%, ${token.colorText} ${isDark ? 22 : 38}%) 100%)`,
-      spineBorder: `color-mix(in srgb, ${token.colorPrimary} ${isDark ? 70 : 58}%, ${token.colorBorder} ${isDark ? 30 : 42}%)`,
-      ribbon: `color-mix(in srgb, ${token.colorPrimary} ${isDark ? 74 : 86}%, ${token.colorInfo} ${isDark ? 26 : 14}%)`,
-    },
-  ];
-
-  const completedBookPalette = {
-    spine: `linear-gradient(180deg, color-mix(in srgb, ${token.colorPrimary} ${isDark ? 68 : 52}%, ${token.colorSuccess} ${isDark ? 32 : 48}%) 0%, color-mix(in srgb, ${token.colorPrimary} ${isDark ? 82 : 66}%, ${token.colorText} ${isDark ? 18 : 34}%) 100%)`,
-    spineBorder: `color-mix(in srgb, ${token.colorPrimary} ${isDark ? 76 : 62}%, ${token.colorBorder} ${isDark ? 24 : 38}%)`,
-    ribbon: `color-mix(in srgb, ${token.colorPrimary} ${isDark ? 62 : 48}%, ${token.colorError} ${isDark ? 38 : 52}%)`,
-  };
-
-  const getRibbonStatusIcon = (displayStatus: string, isWizardIncomplete: boolean, isCompleted: boolean) => {
-    const commonStyle = { color: token.colorWhite, fontSize: isMobile ? 12 : 14 };
-
-    if (isWizardIncomplete) {
-      return <LoadingOutlined spin style={commonStyle} />;
-    }
-    if (isCompleted) {
-      return <CheckCircleOutlined style={commonStyle} />;
-    }
-    if (displayStatus.includes('暂停') || displayStatus.includes('搁置')) {
-      return <PauseCircleOutlined style={commonStyle} />;
-    }
-    if (displayStatus.includes('筹备') || displayStatus.includes('准备') || displayStatus.includes('大纲')) {
-      return <BulbOutlined style={commonStyle} />;
-    }
-
-    return <EditOutlined style={commonStyle} />;
-  };
-
   return (
-    <div>
-      <Card
-        variant="borderless"
-        style={{
-          marginBottom: isMobile ? 12 : 16,
-          borderRadius: isMobile ? 18 : 24,
-          background: heroBackground,
-          boxShadow: `0 24px 42px ${alphaColor(token.colorText, isDark ? 0.24 : 0.16)}`,
-          border: `1px solid ${alphaColor('#f7f1e8', 0.1)}`,
-          position: 'relative',
-          overflow: 'hidden',
-        }}
-        styles={{ body: { padding: isMobile ? '16px 16px' : '20px 22px' } }}
-      >
-        <div style={{ position: 'absolute', top: -44, right: -44, width: 150, height: 150, borderRadius: '50%', background: '#f7f1e8', opacity: 0.08, pointerEvents: 'none' }} />
-        <div style={{ position: 'absolute', bottom: -36, left: '26%', width: 100, height: 100, borderRadius: '50%', background: '#f7f1e8', opacity: 0.05, pointerEvents: 'none' }} />
-        <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(90deg, rgba(255,255,255,0.04) 0%, transparent 22%, transparent 78%, rgba(255,255,255,0.03) 100%)', pointerEvents: 'none' }} />
-
-        <div
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap, maxWidth: empty ? 1040 : undefined, margin: '0 auto' }}>
+      {empty ? (
+        <section
           style={{
-            position: 'relative',
-            zIndex: 1,
             display: 'flex',
-            flexDirection: isMobile ? 'column' : 'row',
-            alignItems: isMobile ? 'stretch' : 'center',
-            justifyContent: 'space-between',
-            gap: isMobile ? 12 : 16,
+            flexDirection: isMobile ? 'column-reverse' : 'row',
+            alignItems: 'center',
+            justifyContent: isMobile ? 'center' : 'space-between',
+            gap: isMobile ? 12 : 24,
+            padding: isMobile ? '20px 12px' : 'clamp(28px, 5vw, 68px)',
+            marginTop: isMobile ? 0 : 'clamp(0px, 8vh - 40px, 60px)',
+            minHeight: isMobile ? undefined : 'clamp(300px, 44vh, 440px)',
+            borderRadius: 18,
+            border: `1px solid ${token.colorBorderSecondary}`,
+            background: `linear-gradient(115deg, ${token.colorBgContainer}, color-mix(in srgb, ${token.colorBgContainer} 90%, ${token.colorWarning}))`,
+            color: token.colorPrimary,
+            textAlign: isMobile ? 'center' : 'left',
           }}
         >
-          <div>
-            <div style={{
-              fontSize: 11,
-              letterSpacing: '0.18em',
-              textTransform: 'uppercase',
-              color: heroMutedInk,
-              marginBottom: 8,
-            }}>
-              Library
-            </div>
-            <div
-              style={{
-                fontSize: isMobile ? 22 : 30,
-                fontWeight: 600,
-                color: '#f7f1e8',
-                lineHeight: 1.3,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                fontFamily: designDisplayFont,
-                letterSpacing: '-0.03em',
-              }}
-            >
-              <BookOutlined style={{ opacity: 0.92 }} />
-              我的书架
-            </div>
-            <div
-              style={{
-                marginTop: 6,
-                fontSize: isMobile ? 12 : 14,
-                color: heroMutedInk,
-                maxWidth: 520,
-                lineHeight: 1.7,
-              }}
-            >
-              点击任意书本即可继续创作，也可以从这里统一查看进度、字数和最近更新时间。
-            </div>
+          <div style={{ minWidth: 0, width: isMobile ? '100%' : undefined }}>
+            <h2 style={{ margin: 0, fontFamily: designDisplayFont, fontSize: isMobile ? 23 : 'clamp(24px, 2.4vw, 34px)', color: token.colorText }}>
+              开始你的第一部作品
+            </h2>
+            <p style={{ margin: '10px 0 22px', color: token.colorTextSecondary, lineHeight: 1.8, fontSize: 14 }}>
+              从已有构思开始，或在灵感模式中探索新题材。
+            </p>
+            {actions}
           </div>
+          <BooksIllustration mobile={isMobile} />
+        </section>
+      ) : actions}
 
-          <Space size={8} wrap>
-            <Button
-              icon={<UploadOutlined />}
-              onClick={onOpenImportModal}
-              style={{
-                borderRadius: 999,
-                height: 40,
-                paddingInline: 18,
-                background: alphaColor('#ffffff', 0.08),
-                borderColor: alphaColor('#f7f1e8', 0.12),
-                color: '#f7f1e8',
-              }}
-            >
-              导入项目
-            </Button>
-            <Button
-              icon={<DownloadOutlined />}
-              onClick={onOpenExportModal}
-              disabled={exportableProjectsCount === 0}
-              style={{
-                borderRadius: 999,
-                height: 40,
-                paddingInline: 18,
-              }}
-            >
-              导出项目
-            </Button>
-          </Space>
-        </div>
-      </Card>
-
-      {showApiTip && projects.length === 0 && (
+      {showApiTip && empty && (
         <Alert
-          message={`欢迎使用 ${VERSION_INFO.projectName}`}
-          description={
-            <div style={{
-              display: 'flex',
-              flexDirection: isMobile ? 'column' : 'row',
-              alignItems: isMobile ? 'flex-start' : 'center',
-              gap: isMobile ? 12 : 16,
-              justifyContent: 'space-between'
-            }}>
-              <span style={{ fontSize: isMobile ? 12 : 14 }}>
-                在开始创作之前，请先配置您的AI接口（支持 OpenAI / Anthropic）。
-              </span>
-              <Button
-                size="small"
-                type="primary"
-                onClick={onGoSettings}
-                style={{ flexShrink: 0 }}
-              >
-                去配置
-              </Button>
-            </div>
-          }
+          message={isMobile ? '开始创作前，请先配置 AI 接口。' : '开始创作前，请先配置 AI 接口（支持 OpenAI / Anthropic）。'}
+          action={<Button type="link" onClick={onGoSettings}>去配置</Button>}
           type="info"
-          showIcon
+          showIcon={!isMobile}
           closable
           onClose={() => setShowApiTip(false)}
-          style={{
-            marginBottom: isMobile ? 16 : 24,
-            borderRadius: 18,
-            border: `1px solid ${alphaColor(token.colorPrimary, 0.12)}`,
-            boxShadow: `0 18px 32px ${alphaColor(token.colorText, isDark ? 0.14 : 0.06)}`,
-          }}
+          style={{ borderRadius: 12, padding: isMobile ? '8px 12px' : '8px 16px' }}
         />
       )}
 
       {loading ? (
-        renderBookshelfWorkspaceFallback()
-      ) : (
-        <div style={{
-          ...bookshelfCardStyles.container,
-          borderRadius: isMobile ? 18 : 28,
-          border: `1px solid ${isDark ? alphaColor(token.colorBorder, 0.42) : alphaColor(token.colorText, 0.08)}`,
-          background: isDark
-            ? `linear-gradient(180deg, ${alphaColor(token.colorBgContainer, 0.64)} 0%, ${alphaColor(token.colorBgLayout, 0.82)} 100%)`
-            : `linear-gradient(180deg, ${alphaColor(token.colorBgContainer, 0.84)} 0%, ${alphaColor(token.colorBgLayout, 0.92)} 100%)`,
-          backgroundImage: `radial-gradient(${alphaColor(token.colorText, isDark ? 0.16 : 0.08)} 1px, transparent 0)`,
-          backgroundSize: '18px 18px',
-          boxShadow: `inset 0 1px 0 ${alphaColor(token.colorWhite, isDark ? 0.08 : 0.45)}, 0 24px 48px ${alphaColor(token.colorText, isDark ? 0.12 : 0.06)}`,
-          padding: isMobile ? '14px' : '22px',
-          ...(isMobile && {
-            gridTemplateColumns: '1fr',
-            gap: '14px',
-          })
-        }}>
-          <div style={{ position: 'relative', width: '100%', minWidth: 0, minHeight: isMobile ? mobileBookHeight : desktopBookHeight }}>
-            <Card
-              hoverable
-              style={{ ...bookshelfCardStyles.newProjectCard, minHeight: isMobile ? mobileBookHeight : desktopBookHeight }}
-              styles={{ body: { padding: 0, flex: 1, display: 'flex', flexDirection: 'column' } }}
-              {...bookshelfCardHoverHandlers}
-              data-type="new-project"
-              data-card-style="bookshelf-book"
-              data-book-kind="new"
-            >
-              <div style={{
-                position: 'absolute',
-                inset: 0,
-                background: `linear-gradient(180deg, ${alphaColor(isDark ? token.colorBgContainer : token.colorWhite, isDark ? 0.14 : 0.42)} 0%, transparent 22%, transparent 78%, ${alphaColor(token.colorWarning, isDark ? 0.1 : 0.05)} 100%)`,
-                pointerEvents: 'none'
-              }} />
-              <div style={{
-                width: '100%',
-                minHeight: isMobile ? mobileBookHeight : desktopBookHeight,
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: isMobile ? 18 : 22,
-                padding: isMobile ? '24px 18px 64px' : '34px 28px 72px',
-                position: 'relative',
-                zIndex: 1,
-              }}>
-                <div style={{
-                  position: 'absolute',
-                  top: isMobile ? 18 : 22,
-                  left: isMobile ? 18 : 22,
-                  fontSize: 11,
-                  letterSpacing: '0.18em',
-                  textTransform: 'uppercase',
-                  color: token.colorTextTertiary,
-                }}>
-                  Entry Point
-                </div>
-                <div style={{
-                  width: isMobile ? 56 : 68,
-                  height: isMobile ? 56 : 68,
-                  borderRadius: '50%',
-                  display: 'grid',
-                  placeItems: 'center',
-                  background: `linear-gradient(180deg, ${alphaColor(token.colorPrimary, isDark ? 0.18 : 0.12)} 0%, ${alphaColor(token.colorPrimary, isDark ? 0.28 : 0.2)} 100%)`,
-                  color: token.colorPrimary,
-                  boxShadow: `inset 0 1px 0 ${alphaColor(token.colorWhite, isDark ? 0.18 : 0.75)}`,
-                }}>
-                  <BookOutlined style={{ fontSize: isMobile ? 24 : 28 }} />
-                </div>
-
-                <div style={{ width: '100%', maxWidth: 240, display: 'flex', flexDirection: 'column', gap: isMobile ? 10 : 14 }}>
-                  <Button
-                    type="primary"
-                    size={isMobile ? 'middle' : 'large'}
-                    icon={<RocketOutlined />}
-                    onClick={onStartWizard}
-                    style={{
-                      height: isMobile ? 42 : 52,
-                      fontSize: isMobile ? 14 : 16,
-                      borderRadius: 10,
-                      boxShadow: `0 10px 18px ${alphaColor(token.colorPrimary, isDark ? 0.14 : 0.22)}`,
-                    }}
-                    block
-                  >
-                    快速开始
-                  </Button>
-                  <Button
-                    size={isMobile ? 'middle' : 'large'}
-                    icon={<BulbOutlined />}
-                    onClick={onOpenInspiration}
-                    style={{
-                      height: isMobile ? 42 : 52,
-                      fontSize: isMobile ? '14px' : '16px',
-                      borderRadius: 10,
-                      borderColor: alphaColor(token.colorWarning, isDark ? 0.34 : 0.5),
-                      color: `color-mix(in srgb, ${token.colorWarning} ${isDark ? 78 : 72}%, ${token.colorText} ${isDark ? 22 : 28}%)`,
-                      background: `linear-gradient(180deg, ${alphaColor(token.colorWarning, isDark ? 0.12 : 0.12)} 0%, ${alphaColor(token.colorWarning, isDark ? 0.2 : 0.2)} 100%)`,
-                    }}
-                    block
-                  >
-                    灵感模式
-                  </Button>
-                </div>
-
-                <div style={{
-                  position: 'absolute',
-                  bottom: isMobile ? 24 : 28,
-                  left: 24,
-                  right: 24,
-                  textAlign: 'center',
-                  fontSize: isMobile ? 11 : 12,
-                  color: token.colorTextTertiary,
-                  letterSpacing: 0.5,
-                  textTransform: 'uppercase',
-                }}>
-                  开始一个新的创作旅程
-                </div>
-              </div>
-            </Card>
-          </div>
-
-          {Array.isArray(projects) && projects.map((project, index) => {
-            const progress = getProgress(project.current_words || 0, project.target_words || 0);
-            const progressColor = getProgressColor(progress);
-            const isWizardIncomplete = isProjectWizardIncomplete(project);
-            const displayStatus = getDisplayStatus(project.status);
-            const isCompleted = displayStatus === 'completed';
-            const palette = isCompleted ? completedBookPalette : serialBookPalettes[index % serialBookPalettes.length];
-            const tags = project.genre ? project.genre.split(/[,、，]/).map((t: string) => t.trim()).filter((t: string) => t) : [];
-
-            const ribbonStatusIcon = getRibbonStatusIcon(displayStatus, isWizardIncomplete, isCompleted);
+        <InlineDeferredPanel title="正在加载书架" message="正在读取项目列表" />
+      ) : !empty && (
+        <div style={bookshelfCardStyles.container}>
+          {projects.map((project, index) => {
+            const current = project.current_words || 0;
+            const target = project.target_words || 0;
+            const progress = getProgress(current, target);
+            const status = getDisplayStatus(project.status);
+            const incomplete = isProjectWizardIncomplete(project);
+            const tags = project.genre?.split(/[,、，]/).map(tag => tag.trim()).filter(Boolean) ?? [];
+            const spine = status === 'completed' ? token.colorSuccess : spineColors[index % spineColors.length];
 
             return (
-              <div key={project.id} style={{ position: 'relative', width: '100%', minWidth: 0, minHeight: isMobile ? mobileBookHeight : desktopBookHeight }}>
-                <Card
-                  hoverable
-                  style={{ ...bookshelfCardStyles.projectCard, minHeight: isMobile ? mobileBookHeight : desktopBookHeight }}
-                  styles={{ body: { padding: 0, flex: 1, display: 'flex', flexDirection: 'column' } }}
-                  {...bookshelfCardHoverHandlers}
-                  onClick={() => onEnterProject(project)}
-                  data-card-style="bookshelf-book"
-                  data-book-kind="project"
-                >
-                  <div style={{
-                    position: 'absolute',
-                    left: 0,
-                    top: 0,
-                    bottom: 0,
-                    width: isMobile ? mobileSpineWidth : 22,
-                    borderRadius: '3px 0 0 3px',
-                    background: palette.spine,
-                    borderRight: `1px solid ${palette.spineBorder}`,
-                    boxShadow: `inset -3px 0 6px ${alphaColor(token.colorText, isDark ? 0.42 : 0.25)}, inset 2px 0 4px ${alphaColor(token.colorWhite, isDark ? 0.08 : 0.14)}`,
-                    zIndex: 0,
-                    pointerEvents: 'none',
-                  }} />
-                  <div style={{
-                    position: 'absolute',
-                    top: 0,
-                    right: isMobile ? 16 : 24,
-                    width: isMobile ? 24 : 30,
-                    height: isMobile ? 42 : 52,
-                    clipPath: 'polygon(0 0, 100% 0, 100% 100%, 50% calc(100% - 7px), 0 100%)',
-                    background: palette.ribbon,
-                    boxShadow: `0 8px 16px ${alphaColor(token.colorText, isDark ? 0.26 : 0.14)}`,
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    justifyContent: 'center',
-                    paddingTop: isMobile ? 8 : 10,
-                    zIndex: 3,
-                    pointerEvents: 'none',
-                  }}>
-                    {ribbonStatusIcon}
-                  </div>
-
-                  <div style={{
-                    position: 'relative',
-                    zIndex: 2,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    minHeight: isMobile ? mobileBookHeight : desktopBookHeight,
-                    padding: isMobile ? '18px 16px 14px 38px' : '26px 24px 18px 42px',
-                  }}>
-                    <div style={{ marginBottom: isMobile ? 10 : 12, paddingRight: isMobile ? 18 : 30 }}>
-                      <div style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: 8,
-                        marginBottom: isMobile ? 8 : 10,
-                        minHeight: isMobile ? 50 : 58,
-                      }}>
-                        <BookOutlined style={{
-                          fontSize: isMobile ? 14 : 16,
-                          color: alphaColor(token.colorText, 0.4),
-                          marginTop: 2,
-                          flexShrink: 0,
-                        }} />
-                        <Tooltip title={project.title}>
-                          <div style={{
-                            fontSize: isMobile ? 18 : 22,
-                            fontWeight: 600,
-                            color: token.colorText,
-                            lineHeight: 1.3,
-                            display: '-webkit-box',
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: 'vertical',
-                            overflow: 'hidden',
-                            wordBreak: 'break-word',
-                            fontFamily: designDisplayFont,
-                            letterSpacing: '-0.02em',
-                          }}>
-                            {project.title}
-                          </div>
-                        </Tooltip>
-                      </div>
-
-                      <div style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        gap: 6,
-                        minHeight: isMobile ? 20 : 22,
-                        alignItems: 'flex-start',
-                      }}>
-                        {tags.length > 0 ? tags.slice(0, 3).map((tag: string, idx: number) => (
-                          <Tag key={idx} style={{
-                            margin: 0,
-                            padding: isMobile ? '0 7px' : '0 8px',
-                            borderRadius: 4,
-                            border: `1px solid ${alphaColor(token.colorSuccess, 0.18)}`,
-                            background: alphaColor(token.colorSuccess, 0.08),
-                            color: token.colorSuccess,
-                            fontSize: isMobile ? 10 : 11,
-                            lineHeight: isMobile ? '18px' : '20px',
-                            fontWeight: 500,
-                          }}>
-                            {tag}
-                          </Tag>
-                        )) : (
-                          <Tag style={{
-                            margin: 0,
-                            padding: isMobile ? '0 7px' : '0 8px',
-                            borderRadius: 4,
-                            border: `1px solid ${alphaColor(token.colorSuccess, 0.18)}`,
-                            background: alphaColor(token.colorSuccess, 0.08),
-                            color: token.colorSuccess,
-                            fontSize: isMobile ? 10 : 11,
-                            lineHeight: isMobile ? '18px' : '20px',
-                            fontWeight: 500,
-                          }}>
-                            未分类
-                          </Tag>
-                        )}
-                      </div>
-                    </div>
-
-                    <Paragraph
-                      ellipsis={{ rows: isMobile ? 3 : 3 }}
+              <Card
+                key={project.id}
+                hoverable
+                style={{ ...bookshelfCardStyles.projectCard, borderInlineStartColor: spine }}
+                styles={{ body: { display: 'flex', flexDirection: 'column', height: '100%', gap: 12, padding: isMobile ? 16 : 20 } }}
+                onClick={() => onEnterProject(project)}
+                data-card-style="bookshelf-book"
+                data-book-kind="project"
+              >
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', justifyContent: 'space-between' }}>
+                  <Tooltip title={project.title}>
+                    <button
+                      type="button"
                       style={{
-                        fontSize: isMobile ? 12 : 13,
-                        color: token.colorTextSecondary,
-                        marginBottom: isMobile ? 12 : 16,
-                        lineHeight: 1.7,
-                        flexGrow: 1,
+                        ...bookshelfCardStyles.title,
+                        fontFamily: designDisplayFont,
+                        minWidth: 0,
+                        border: 0,
+                        padding: 0,
+                        background: 'transparent',
+                        color: token.colorText,
+                        textAlign: 'left',
+                        cursor: 'pointer',
                       }}
                     >
-                      {project.description || '暂无描述...'}
-                    </Paragraph>
-
-                    <div style={{ marginBottom: isMobile ? 14 : 18 }}>
-                      <div style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        marginBottom: 6,
-                        fontSize: isMobile ? 11 : 12,
-                      }}>
-                        <span style={{ color: token.colorTextTertiary }}>完成进度</span>
-                        <span style={{ color: progressColor, fontWeight: 700 }}>{progress}%</span>
-                      </div>
-                      <div style={{
-                        height: 6,
-                        width: '100%',
-                        borderRadius: 999,
-                        overflow: 'hidden',
-                        background: alphaColor(token.colorText, 0.06),
-                      }}>
-                        <div style={{
-                          width: `${progress}%`,
-                          height: '100%',
-                          borderRadius: 999,
-                          background: progressColor,
-                          transition: 'width 0.3s ease',
-                        }} />
-                      </div>
-                    </div>
-
-                    <div style={{
-                      marginBottom: isMobile ? 12 : 16,
-                      padding: isMobile ? '12px 10px' : '14px 12px',
-                      background: `linear-gradient(180deg, ${alphaColor(token.colorBgContainer, 0.94)} 0%, ${alphaColor(token.colorFillSecondary, 0.78)} 100%)`,
-                      borderRadius: 10,
-                      border: `1px solid ${alphaColor(token.colorText, 0.06)}`,
-                      boxShadow: `inset 0 1px 2px ${alphaColor(token.colorText, 0.08)}`,
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'stretch', textAlign: 'center' }}>
-                        <div style={{ flex: 1 }}>
-                          <div style={{
-                            fontSize: isMobile ? 22 : 26,
-                            fontWeight: 600,
-                            color: token.colorText,
-                            lineHeight: 1.1,
-                            fontFamily: designDisplayFont,
-                            letterSpacing: '-0.03em',
-                          }}>
-                            {formatWordCount(project.current_words || 0)}
-                          </div>
-                          <div style={{
-                            fontSize: isMobile ? 10 : 11,
-                            color: token.colorTextTertiary,
-                            marginTop: 4,
-                          }}>
-                            已写字数
-                          </div>
-                        </div>
-                        <div style={{
-                          width: 1,
-                          margin: '0 12px',
-                          background: alphaColor(token.colorText, 0.1),
-                        }} />
-                        <div style={{ flex: 1 }}>
-                          <div style={{
-                            fontSize: isMobile ? 22 : 26,
-                            fontWeight: 600,
-                            color: progress >= 100 ? token.colorSuccess : progressColor,
-                            lineHeight: 1.1,
-                            fontFamily: designDisplayFont,
-                            letterSpacing: '-0.03em',
-                          }}>
-                            {formatWordCount(project.target_words || 0)}
-                          </div>
-                          <div style={{
-                            fontSize: isMobile ? 10 : 11,
-                            color: token.colorTextTertiary,
-                            marginTop: 4,
-                          }}>
-                            目标字数
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      paddingTop: isMobile ? 10 : 12,
-                      borderTop: `1px solid ${alphaColor(token.colorText, 0.06)}`,
-                      color: token.colorTextTertiary,
-                      marginTop: 'auto',
-                    }}>
-                      <Space size={4} style={{ fontSize: isMobile ? 11 : 12, color: token.colorTextTertiary }}>
-                        <CalendarOutlined style={{ fontSize: isMobile ? 10 : 12 }} />
-                        {formatDate(project.updated_at)}
-                      </Space>
-
-                      <Button
-                        type="text"
-                        size="small"
-                        danger
-                        icon={<DeleteOutlined style={{ fontSize: isMobile ? 12 : 14 }} />}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteProject(project.id);
-                        }}
-                        style={{
-                          padding: isMobile ? '2px 4px' : '4px 8px',
-                          borderRadius: 8,
-                        }}
-                      />
-                    </div>
+                      {project.title}
+                    </button>
+                  </Tooltip>
+                  {incomplete ? <Tag color="gold" style={{ margin: 0 }}>待完善</Tag> : getStatusTag(status)}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {(tags.length ? tags.slice(0, 3) : ['未分类']).map((tag, tagIndex) => (
+                    <Tag key={tagIndex} title={tag} style={{ margin: 0, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {tag}
+                    </Tag>
+                  ))}
+                </div>
+                <Typography.Paragraph
+                  ellipsis={{ rows: 3 }}
+                  style={{ color: token.colorTextSecondary, margin: 0, lineHeight: 1.7, overflowWrap: 'anywhere' }}
+                >
+                  {project.description || '暂无描述'}
+                </Typography.Paragraph>
+                <div style={{ marginTop: 'auto' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13, color: token.colorTextSecondary }}>
+                    <span>
+                      已写 <strong style={{ color: token.colorText }}>{formatWordCount(current)}</strong>
+                      {' / '}目标 {formatWordCount(target)} 字
+                    </span>
+                    <strong>{progress}%</strong>
                   </div>
-                </Card>
-              </div>
+                  <div
+                    role="progressbar"
+                    aria-label="完成进度"
+                    aria-valuenow={progress}
+                    style={{ marginTop: 8, borderRadius: 3, overflow: 'hidden', background: token.colorFillSecondary }}
+                  >
+                    <div style={{ width: `${progress}%`, height: 5, background: getProgressColor(progress) }} />
+                  </div>
+                </div>
+                <div style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  borderTop: `1px solid ${alphaColor(token.colorText, 0.08)}`,
+                  paddingTop: 8,
+                  color: token.colorTextSecondary,
+                  fontSize: 12,
+                }}>
+                  <Space size={6}><CalendarOutlined />{formatDate(project.updated_at)}更新</Space>
+                  <Button
+                    type="text"
+                    size="small"
+                    danger
+                    aria-label={`删除项目 ${project.title}`}
+                    icon={<DeleteOutlined />}
+                    onClick={event => {
+                      event.stopPropagation();
+                      onDeleteProject(project.id);
+                    }}
+                  />
+                </div>
+              </Card>
             );
           })}
         </div>

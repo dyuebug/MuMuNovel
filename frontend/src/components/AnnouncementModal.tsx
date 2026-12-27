@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { Modal, Button, Card, Space, Tag, Typography, theme } from 'antd';
 import { useEffect, useState } from 'react';
 import { designDisplayFont } from '../theme/themeConfig';
@@ -13,7 +14,6 @@ export default function AnnouncementModal({ visible, onClose, onDoNotShowToday, 
   const [qqImageError, setQqImageError] = useState(false);
   const [wxImageError, setWxImageError] = useState(false);
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const editorialInk = '#f7f1e8';
   const heroBackground = `linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 58%, ${token.colorPrimary} 42%) 100%)`;
   const quietPanelBackground = `linear-gradient(180deg, color-mix(in srgb, ${token.colorBgContainer} 95%, ${token.colorFillAlter} 5%) 0%, color-mix(in srgb, ${token.colorBgContainer} 87%, ${token.colorFillAlter} 13%) 100%)`;

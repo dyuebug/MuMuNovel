@@ -521,19 +521,15 @@ pub(crate) fn build_candidate_pool_summary(
 }
 
 pub(crate) fn select_best_generation_candidate(candidates: Vec<Value>) -> Option<Value> {
-    let mut normalized = candidates
+    // min_by_key 同分保留首项，Reverse 保持原来的降序优先级。
+    let mut pool_size = 0;
+    let mut winner = candidates
         .into_iter()
-        .filter_map(|candidate| candidate.as_object().cloned().map(Value::Object))
-        .collect::<Vec<_>>();
-    let pool_size = normalized.len() as i64;
-    normalized.sort_by(|left, right| {
-        candidate_rank_key(right)
-            .partial_cmp(&candidate_rank_key(left))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut winner = object_from_value(normalized.into_iter().next()?);
-    insert_i64(&mut winner, "rerank_pool_size", pool_size.max(1));
-    Some(Value::Object(winner))
+        .filter(Value::is_object)
+        .inspect(|_| pool_size += 1)
+        .min_by_key(|candidate| std::cmp::Reverse(candidate_rank_key(candidate)))?;
+    insert_i64(winner.as_object_mut()?, "rerank_pool_size", pool_size);
+    Some(winner)
 }
 
 pub(crate) fn should_apply_word_budget_repair(candidate: Value) -> bool {
@@ -978,40 +974,34 @@ pub(crate) fn select_targeted_final_repair_seed_candidate(
     candidates: Vec<Value>,
 ) -> Option<Value> {
     let selected = selected_candidate.as_object();
-    let mut eligible = Vec::<Value>::new();
-    if let Some(selected) = selected {
-        if can_seed_targeted_final_repair_candidate(selected, false)
-            || can_seed_targeted_final_repair_candidate(selected, true)
-        {
-            eligible.push(Value::Object(selected.clone()));
-        }
-    }
     let selected_index = selected
-        .map(|selected| map_i64(selected, "candidate_index"))
+        .map(|item| map_i64(item, "candidate_index"))
         .unwrap_or(0);
-    for candidate in candidates {
-        let Some(candidate_map) = candidate.as_object() else {
-            continue;
+    let selected_seed = selected
+        .filter(|item| {
+            can_seed_targeted_final_repair_candidate(item, false)
+                || can_seed_targeted_final_repair_candidate(item, true)
+        })
+        .map(|_| &selected_candidate);
+    let alternatives = candidates.iter().filter(|candidate| {
+        let Some(item) = candidate.as_object() else {
+            return false;
         };
-        if selected_index > 0 && map_i64(candidate_map, "candidate_index") == selected_index {
-            continue;
-        }
-        if can_seed_targeted_final_repair_candidate(candidate_map, true) {
-            eligible.push(Value::Object(candidate_map.clone()));
-        }
-    }
-    eligible.sort_by(|left, right| {
-        targeted_seed_rank_key(right)
-            .partial_cmp(&targeted_seed_rank_key(left))
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let duplicate = selected_index > 0 && map_i64(item, "candidate_index") == selected_index;
+        !duplicate && can_seed_targeted_final_repair_candidate(item, true)
     });
-    eligible.into_iter().next().or_else(|| {
-        selected_candidate
-            .as_object()
-            .filter(|candidate| can_fallback_seed_targeted_final_repair_candidate(candidate))
-            .cloned()
-            .map(Value::Object)
-    })
+
+    // 已选候选排在首位，同分时沿用它。仅在没有合格种子时尝试宽松回退。
+    selected_seed
+        .into_iter()
+        .chain(alternatives)
+        .min_by_key(|candidate| std::cmp::Reverse(targeted_seed_rank_key(candidate)))
+        .or_else(|| {
+            selected
+                .filter(|item| can_fallback_seed_targeted_final_repair_candidate(item))
+                .map(|_| &selected_candidate)
+        })
+        .cloned()
 }
 
 pub(crate) fn build_word_budget_repair_suffix(
@@ -2345,6 +2335,21 @@ mod tests {
         assert_eq!(metadata["generation_path"], "rerank_retry");
         assert_eq!(metadata["rerank_used"], true);
         assert_eq!(metrics["candidate_selection"]["candidate_index"], 2);
+    }
+
+    #[test]
+    fn selection_keeps_first_exact_tie_and_counts_only_objects() {
+        let candidates = vec![
+            json!(null),
+            json!("invalid"),
+            json!({"candidate_index": 2, "selection_score": 1.004}),
+            json!({"candidate_index": 1, "selection_score": 1.001, "text": "first"}),
+            json!({"candidate_index": 1, "selection_score": 1.004, "text": "later"}),
+        ];
+        let winner = select_best_generation_candidate(candidates).unwrap();
+        assert_eq!(winner["text"], "first");
+        assert_eq!(winner["rerank_pool_size"], 3);
+        assert!(select_best_generation_candidate(vec![json!(null)]).is_none());
     }
 
     #[test]

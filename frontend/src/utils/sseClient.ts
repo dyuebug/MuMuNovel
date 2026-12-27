@@ -1,3 +1,4 @@
+import { fetchApi } from '../services/core/httpClient';
 export type SSEResolvedValue<TResult = unknown> = TResult | { content: string } | true;
 
 type SSEPromiseResolve<TResult> = (value: SSEResolvedValue<TResult>) => void;
@@ -285,7 +286,8 @@ export class SSEPostClient<TResult = unknown, TPayload = unknown> {
         }
       }
 
-      const response = await fetch(this.url, {
+      const send = this.url.startsWith('/api/') ? fetchApi : fetch;
+      const response = await send(this.url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

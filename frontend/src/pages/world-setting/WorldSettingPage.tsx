@@ -1,4 +1,4 @@
-import { Card, Descriptions, Empty, Typography, Button, Modal, Form, Input, message, Flex, InputNumber, Select, Row, Col, Alert, theme } from 'antd';
+import { Card, Descriptions, Empty, Typography, Button, Modal, Form, Input, message, Flex, InputNumber, Select, Alert, theme } from 'antd';
 import { GlobalOutlined, EditOutlined, SyncOutlined, FormOutlined } from '@ant-design/icons';
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../../store';
@@ -343,22 +343,46 @@ export default function WorldSetting() {
 
   if (!currentProject) return null;
 
-  const editorialInk = token.colorText;
-  const heroBackground = `linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 68%, ${token.colorPrimary} 32%) 100%)`;
-  const panelBackground = `linear-gradient(180deg, color-mix(in srgb, ${token.colorBgContainer} 96%, ${token.colorPrimary} 4%) 0%, color-mix(in srgb, ${token.colorBgContainer} 92%, ${token.colorWarning} 8%) 100%)`;
-  const quietPanelBackground = `linear-gradient(180deg, color-mix(in srgb, ${token.colorBgContainer} 98%, ${token.colorBgLayout} 2%) 0%, color-mix(in srgb, ${token.colorBgContainer} 92%, ${token.colorBgLayout} 8%) 100%)`;
-  const panelBorder = `1px solid color-mix(in srgb, ${token.colorPrimary} 12%, ${token.colorBorder} 88%)`;
-  const outlineButtonStyle = {
-    borderRadius: 999,
-    background: 'color-mix(in srgb, var(--ant-color-bg-container) 14%, transparent)',
-    border: '1px solid color-mix(in srgb, var(--ant-color-bg-container) 20%, transparent)',
-    color: editorialInk,
-    boxShadow: `0 10px 18px color-mix(in srgb, ${token.colorText} 18%, transparent)`,
-    backdropFilter: 'blur(8px)',
+  const openWorldEditor = () => {
+    editForm.setFieldsValue({
+      world_time_period: currentProject.world_time_period || '',
+      world_location: currentProject.world_location || '',
+      world_atmosphere: currentProject.world_atmosphere || '',
+      world_rules: currentProject.world_rules || '',
+    });
+    setIsEditModalVisible(true);
+  };
+
+  const openProjectEditor = () => {
+    editProjectForm.setFieldsValue({
+      title: currentProject.title || '',
+      description: currentProject.description || '',
+      theme: currentProject.theme || '',
+      genre: currentProject.genre || '',
+      narrative_perspective: currentProject.narrative_perspective || '',
+      target_words: currentProject.target_words || 0,
+      default_creative_mode: currentProject.default_creative_mode,
+      default_story_focus: currentProject.default_story_focus,
+      default_plot_stage: currentProject.default_plot_stage,
+      default_story_creation_brief: currentProject.default_story_creation_brief || '',
+      default_quality_preset: currentProject.default_quality_preset,
+      default_quality_notes: currentProject.default_quality_notes || '',
+    });
+    setIsEditProjectModalVisible(true);
+  };
+
+  const panelStyle = {
+    minWidth: 0,
+    padding: 'clamp(14px, 1.4vw, 22px)',
+    borderRadius: token.borderRadiusLG,
+    border: `1px solid ${token.colorBorderSecondary}`,
+    background: token.colorBgContainer,
+    overflowWrap: 'anywhere',
   } as const;
+  const sectionTitleStyle = { margin: 0, fontFamily: designDisplayFont };
   const worldSections = [
     {
-      key: 'time',
+      key: 'time_period',
       title: '时间设定',
       color: token.colorPrimary,
       content: currentProject.world_time_period,
@@ -385,7 +409,8 @@ export default function WorldSetting() {
       content: currentProject.world_rules,
       summary: '约束力量体系、社会规则与冲突边界。',
     },
-  ].filter((item) => item.content);
+  ] as const;
+  const filledSections = worldSections.filter((section) => section.content);
 
   const projectSummaryItems = [
     {
@@ -420,305 +445,110 @@ export default function WorldSetting() {
       value: resolveOptionLabel(QUALITY_PRESET_OPTIONS, currentProject.default_quality_preset),
     },
   ];
-  const modalSurfaceStyles = {
-    content: {
-      borderRadius: 24,
-      border: `1px solid ${token.colorBorderSecondary}`,
-      background: `linear-gradient(180deg, ${token.colorBgContainer} 0%, color-mix(in srgb, ${token.colorFillQuaternary} 52%, ${token.colorBgContainer} 48%) 100%)`,
-      boxShadow: `0 28px 56px color-mix(in srgb, ${token.colorText} 12%, transparent)`,
-    },
-    header: {
-      background: 'transparent',
-      borderBottom: 'none',
-      paddingBottom: 0,
-    },
-    body: {
-      paddingTop: 16,
-    },
-  } as const;
-
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18, paddingBottom: 24 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingBottom: 16, color: token.colorText }}>
       {contextHolder}
-      <Card
-        variant="borderless"
-        style={{
-          background: heroBackground,
-          borderRadius: 28,
-          border: `1px solid color-mix(in srgb, ${token.colorBgContainer} 12%, transparent)`,
-          boxShadow: `0 26px 52px color-mix(in srgb, ${token.colorText} 20%, transparent)`,
-          overflow: 'hidden',
-          position: 'relative',
-        }}
-        styles={{ body: { padding: 24 } }}
-      >
-        <div style={{ position: 'absolute', top: -54, right: -44, width: 180, height: 180, borderRadius: '50%', background: 'rgba(255,255,255,0.08)', pointerEvents: 'none' }} />
-        <div style={{ position: 'absolute', bottom: -28, left: '28%', width: 110, height: 110, borderRadius: '50%', background: 'rgba(255,255,255,0.05)', pointerEvents: 'none' }} />
-        <Row gutter={[24, 18]} align="middle" style={{ position: 'relative', zIndex: 1 }}>
-          <Col xs={24} lg={15}>
-            <Flex vertical gap={10}>
-              <Typography.Text style={{ color: 'rgba(255,255,255,0.72)', fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase' }}>
-                Story Bible
-              </Typography.Text>
-              <Title level={2} style={{ margin: 0, color: editorialInk, fontFamily: designDisplayFont, letterSpacing: '-0.03em' }}>
-                <GlobalOutlined style={{ marginRight: 10, color: 'rgba(255,255,255,0.9)' }} />
-                世界设定
-              </Title>
-              <Paragraph style={{ margin: 0, color: 'rgba(255,255,255,0.82)', fontSize: 15, lineHeight: 1.8 }}>
-                这里不再只是字段展示，而是一份能被持续打磨的“项目世界观手册”。用更清晰的阅读节奏，统一项目设定、创作偏好与背景生成结果，让后续创作入口都能共享同一套底稿。
-              </Paragraph>
-            </Flex>
-          </Col>
-          <Col xs={24} lg={9}>
-            <Flex vertical gap={12}>
-              {projectSummaryItems.map((item) => (
-                <div
-                  key={item.label}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    padding: '12px 14px',
-                    borderRadius: 18,
-                    background: 'rgba(255,255,255,0.08)',
-                    border: '1px solid rgba(255,255,255,0.1)',
-                    backdropFilter: 'blur(10px)',
-                  }}
-                >
-                  <Typography.Text style={{ color: 'rgba(255,255,255,0.72)', fontSize: 12 }}>{item.label}</Typography.Text>
-                  <Typography.Text style={{ color: editorialInk, fontWeight: 600 }}>{item.value}</Typography.Text>
-                </div>
-              ))}
-            </Flex>
-          </Col>
-        </Row>
-        <Flex wrap gap={10} style={{ marginTop: 20, position: 'relative', zIndex: 1 }}>
+      <Flex align="center" justify="space-between" wrap gap={12} style={{ padding: '4px 2px' }}>
+        <Flex vertical gap={6} style={{ minWidth: 0 }}>
+          <Title level={3} style={sectionTitleStyle}>
+            <GlobalOutlined style={{ marginRight: 10, color: token.colorPrimary }} />
+            世界设定
+          </Title>
+          <Flex wrap gap="4px 18px" style={{ overflowWrap: 'anywhere' }}>
+            {projectSummaryItems.map(({ label, value }) => (
+              <span key={label}>
+                <Typography.Text type="secondary" style={{ marginRight: 6 }}>{label}</Typography.Text>
+                <Typography.Text strong>{value}</Typography.Text>
+              </span>
+            ))}
+          </Flex>
+        </Flex>
+        <Flex wrap gap={8}>
           <Button
             icon={<SyncOutlined />}
             onClick={handleRegenerateBackground}
             disabled={Boolean(isRegenerating || activeTrackedWorldTask)}
-            style={outlineButtonStyle}
           >
             智能重新生成
           </Button>
-          <Button
-            icon={<FormOutlined />}
-            onClick={() => {
-              editProjectForm.setFieldsValue({
-                title: currentProject.title || '',
-                description: currentProject.description || '',
-                theme: currentProject.theme || '',
-                genre: currentProject.genre || '',
-                narrative_perspective: currentProject.narrative_perspective || '',
-                target_words: currentProject.target_words || 0,
-                default_creative_mode: currentProject.default_creative_mode,
-                default_story_focus: currentProject.default_story_focus,
-                default_plot_stage: currentProject.default_plot_stage,
-                default_story_creation_brief: currentProject.default_story_creation_brief || '',
-                default_quality_preset: currentProject.default_quality_preset,
-                default_quality_notes: currentProject.default_quality_notes || '',
-              });
-              setIsEditProjectModalVisible(true);
-            }}
-            style={outlineButtonStyle}
-          >
-            编辑基础信息
-          </Button>
-          <Button
-            type="primary"
-            icon={<EditOutlined />}
-            onClick={() => {
-              editForm.setFieldsValue({
-                world_time_period: currentProject.world_time_period || '',
-                world_location: currentProject.world_location || '',
-                world_atmosphere: currentProject.world_atmosphere || '',
-                world_rules: currentProject.world_rules || '',
-              });
-              setIsEditModalVisible(true);
-            }}
-            style={{ borderRadius: 999, paddingInline: 18 }}
-          >
-            编辑世界观
-          </Button>
+          <Button icon={<FormOutlined />} onClick={openProjectEditor}>编辑基础信息</Button>
+          <Button type="primary" icon={<EditOutlined />} onClick={openWorldEditor}>编辑世界观</Button>
         </Flex>
-      </Card>
+      </Flex>
 
-      <Row gutter={[18, 18]}>
-        <Col xs={24} xl={9}>
-          <Flex vertical gap={18}>
-            <Card
-              variant="borderless"
-              style={{
-                borderRadius: 24,
-                background: panelBackground,
-                border: panelBorder,
-                boxShadow: `0 18px 36px color-mix(in srgb, ${token.colorText} 8%, transparent)`,
-              }}
-              styles={{ body: { padding: 20 } }}
-            >
-              <Flex vertical gap={16}>
-                <div>
-                  <Typography.Text style={{ fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-                    Project Profile
-                  </Typography.Text>
-                  <Title level={4} style={{ margin: '8px 0 0', fontFamily: designDisplayFont, letterSpacing: '-0.03em' }}>
-                    基础信息
-                  </Title>
-                </div>
-                <Descriptions bordered column={1} styles={{ label: { width: 124, fontWeight: 600 } }}>
-                  <Descriptions.Item label="小说名称">{currentProject.title}</Descriptions.Item>
-                  {currentProject.description && (
-                    <Descriptions.Item label="小说简介">{currentProject.description}</Descriptions.Item>
-                  )}
-                  <Descriptions.Item label="小说主题">{currentProject.theme || '未设定'}</Descriptions.Item>
-                  <Descriptions.Item label="默认创作总控摘要">
-                    <Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>
-                      {currentProject.default_story_creation_brief?.trim() || '未设定'}
-                    </Paragraph>
-                  </Descriptions.Item>
-                  <Descriptions.Item label="默认质量补充偏好">
-                    <Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>
-                      {currentProject.default_quality_notes?.trim() || '未设定'}
-                    </Paragraph>
-                  </Descriptions.Item>
-                </Descriptions>
-              </Flex>
-            </Card>
+      <Flex wrap gap={14} align="flex-start">
+        <section style={{ ...panelStyle, flex: '1.8 1 420px' }}>
+          <Title level={4} style={sectionTitleStyle}>小说世界观</Title>
+          {filledSections.length === 0 ? (
+            <Empty description="暂无世界设定信息" style={{ padding: '24px 0 12px' }}>
+              <Paragraph type="secondary" style={{ maxWidth: 420, margin: '8px auto 16px' }}>
+                填写故事的时间、地点、氛围和规则，为角色、组织和章节生成提供背景。
+              </Paragraph>
+              <Button type="primary" icon={<EditOutlined />} onClick={openWorldEditor}>
+                立即创建世界观
+              </Button>
+            </Empty>
+          ) : filledSections.map((section) => (
+            <section key={section.key} style={{ marginTop: 16, borderTop: `1px solid ${token.colorBorderSecondary}`, paddingTop: 16 }}>
+              <Title
+                level={5}
+                style={{ margin: '0 0 4px', borderInlineStart: `3px solid ${section.color}`, paddingInlineStart: 8 }}
+              >
+                {section.title}
+              </Title>
+              <Typography.Text type="secondary" style={{ fontSize: 13 }}>{section.summary}</Typography.Text>
+              <Paragraph style={{ margin: '8px 0 0', whiteSpace: 'pre-wrap', lineHeight: 1.85, fontSize: 15 }}>
+                {section.content}
+              </Paragraph>
+            </section>
+          ))}
+        </section>
 
-            <Card
-              variant="borderless"
-              style={{
-                borderRadius: 24,
-                background: quietPanelBackground,
-                border: panelBorder,
-                boxShadow: `0 18px 36px color-mix(in srgb, ${token.colorText} 8%, transparent)`,
+        <Flex vertical gap={14} style={{ flex: '1 1 310px', minWidth: 0 }}>
+          <section style={panelStyle}>
+            <Title level={4} style={sectionTitleStyle}>基础信息</Title>
+            <Descriptions
+              size="small"
+              column={1}
+              colon={false}
+              style={{ marginTop: 14 }}
+              styles={{
+                label: { width: 'clamp(84px, 8vw, 112px)', color: token.colorTextSecondary },
+                content: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
               }}
-              styles={{ body: { padding: 20 } }}
             >
-              <Flex vertical gap={16}>
-                <div>
-                  <Typography.Text style={{ fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-                    Writing Defaults
-                  </Typography.Text>
-                  <Title level={4} style={{ margin: '8px 0 0', fontFamily: designDisplayFont, letterSpacing: '-0.03em' }}>
-                    创作偏好速览
-                  </Title>
-                </div>
-                <Flex vertical gap={12}>
-                  {preferenceSummaryItems.map((item) => (
-                    <div
-                      key={item.label}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                        padding: '12px 14px',
-                        borderRadius: 16,
-                        background: 'color-mix(in srgb, var(--ant-color-bg-container) 74%, var(--ant-color-bg-layout) 26%)',
-                        border: `1px solid ${token.colorBorderSecondary}`,
-                      }}
-                    >
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>{item.label}</Typography.Text>
-                      <Typography.Text style={{ fontWeight: 600, textAlign: 'right' }}>{item.value}</Typography.Text>
-                    </div>
-                  ))}
-                </Flex>
-                <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: 1.7 }}>
-                  当前质量预设说明：{resolveOptionDescription(QUALITY_PRESET_OPTIONS, currentProject.default_quality_preset) || '未设置额外质量说明。'}
-                </Typography.Text>
+              <Descriptions.Item label="小说名称">{currentProject.title}</Descriptions.Item>
+              {currentProject.description && (
+                <Descriptions.Item label="小说简介">{currentProject.description}</Descriptions.Item>
+              )}
+              <Descriptions.Item label="小说主题">{currentProject.theme || '未设定'}</Descriptions.Item>
+              <Descriptions.Item label="默认创作总控摘要">
+                {currentProject.default_story_creation_brief?.trim() || '未设定'}
+              </Descriptions.Item>
+              <Descriptions.Item label="默认质量补充偏好">
+                {currentProject.default_quality_notes?.trim() || '未设定'}
+              </Descriptions.Item>
+            </Descriptions>
+          </section>
+
+          <Flex vertical gap={12} style={panelStyle}>
+            <Title level={4} style={sectionTitleStyle}>创作偏好速览</Title>
+            {preferenceSummaryItems.map(({ label, value }) => (
+              <Flex key={label} justify="space-between" gap={12}>
+                <Typography.Text type="secondary">{label}</Typography.Text>
+                <Typography.Text strong style={{ textAlign: 'right' }}>{value}</Typography.Text>
               </Flex>
-            </Card>
+            ))}
+            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+              当前质量预设说明：{resolveOptionDescription(QUALITY_PRESET_OPTIONS, currentProject.default_quality_preset) || '未设置额外质量说明。'}
+            </Typography.Text>
           </Flex>
-        </Col>
-
-        <Col xs={24} xl={15}>
-          <Card
-            variant="borderless"
-            style={{
-              borderRadius: 24,
-              background: quietPanelBackground,
-              border: panelBorder,
-              boxShadow: `0 18px 36px color-mix(in srgb, ${token.colorText} 8%, transparent)`,
-            }}
-            styles={{ body: { padding: 20 } }}
-          >
-            <Flex vertical gap={18}>
-              <div>
-                <Typography.Text style={{ fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-                  World Notes
-                </Typography.Text>
-                <Title level={3} style={{ margin: '8px 0 0', fontFamily: designDisplayFont, letterSpacing: '-0.03em' }}>
-                  小说世界观
-                </Title>
-              </div>
-              {worldSections.length === 0 ? (
-                <Empty description="暂无世界设定信息" style={{ padding: '48px 0 40px' }}>
-                  <Paragraph type="secondary" style={{ maxWidth: 520, margin: '8px auto 20px', lineHeight: 1.8 }}>
-                    世界设定信息会成为角色、组织与章节生成的共同背景。建议先补齐项目基础信息，然后使用智能重建或手动编辑，建立第一版可迭代的世界观母本。
-                  </Paragraph>
-                  <Button
-                    type="primary"
-                    icon={<EditOutlined />}
-                    onClick={() => {
-                      editForm.setFieldsValue({
-                        world_time_period: currentProject.world_time_period || '',
-                        world_location: currentProject.world_location || '',
-                        world_atmosphere: currentProject.world_atmosphere || '',
-                        world_rules: currentProject.world_rules || '',
-                      });
-                      setIsEditModalVisible(true);
-                    }}
-                  >
-                    立即创建世界观
-                  </Button>
-                </Empty>
-              ) : worldSections.map((section) => (
-                <Card
-                  key={section.key}
-                  variant="borderless"
-                  style={{
-                    borderRadius: 20,
-                    background: 'color-mix(in srgb, var(--ant-color-bg-container) 86%, var(--ant-color-bg-layout) 14%)',
-                    border: `1px solid color-mix(in srgb, ${section.color} 18%, ${token.colorBorder} 82%)`,
-                    boxShadow: `0 12px 28px color-mix(in srgb, ${token.colorText} 5%, transparent)`,
-                  }}
-                  styles={{ body: { padding: 18 } }}
-                >
-                  <Flex vertical gap={10}>
-                    <div>
-                      <Title level={5} style={{ margin: 0, color: section.color }}>
-                        {section.title}
-                      </Title>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        {section.summary}
-                      </Typography.Text>
-                    </div>
-                    <Paragraph style={{ marginBottom: 0, whiteSpace: 'pre-wrap', lineHeight: 1.85, fontSize: 15 }}>
-                      {section.content}
-                    </Paragraph>
-                  </Flex>
-                </Card>
-              ))}
-            </Flex>
-          </Card>
-        </Col>
-      </Row>
+        </Flex>
+      </Flex>
 
       {/* 编辑世界观模态框 */}
       <Modal
-        title={(
-          <div>
-            <Typography.Text style={{ display: 'block', marginBottom: 4, fontSize: 11, letterSpacing: '0.08em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-              World Editor
-            </Typography.Text>
-            <Typography.Text strong style={{ display: 'block', fontSize: 18 }}>
-              编辑世界观
-            </Typography.Text>
-            <Typography.Text type="secondary" style={{ display: 'block', marginTop: 4, lineHeight: 1.7 }}>
-              逐项校对四大维度，把世界观写成一份能长期复用的项目底稿。
-            </Typography.Text>
-          </div>
-        )}
+        title="编辑世界观"
         open={isEditModalVisible}
         centered
         onCancel={() => {
@@ -752,7 +582,6 @@ export default function WorldSetting() {
         width={800}
         okText="保存"
         cancelText="取消"
-        styles={modalSurfaceStyles}
       >
         <Alert
           type="info"
@@ -822,19 +651,7 @@ export default function WorldSetting() {
 
       {/* 编辑项目基础信息模态框 */}
       <Modal
-        title={(
-          <div>
-            <Typography.Text style={{ display: 'block', marginBottom: 4, fontSize: 11, letterSpacing: '0.08em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-              Project Profile
-            </Typography.Text>
-            <Typography.Text strong style={{ display: 'block', fontSize: 18 }}>
-              编辑项目基础信息
-            </Typography.Text>
-            <Typography.Text type="secondary" style={{ display: 'block', marginTop: 4, lineHeight: 1.7 }}>
-              这里维护的是世界观手册的前提信息，包括题材、主题、叙事视角与默认创作偏好。
-            </Typography.Text>
-          </div>
-        )}
+        title="编辑项目基础信息"
         open={isEditProjectModalVisible}
         centered
         onCancel={() => {
@@ -876,7 +693,6 @@ export default function WorldSetting() {
         width={800}
         okText="保存"
         cancelText="取消"
-        styles={modalSurfaceStyles}
       >
         <Alert
           type="info"
@@ -1181,16 +997,7 @@ export default function WorldSetting() {
 
       {/* 预览重新生成的内容模态框 */}
       <Modal
-        title={(
-          <div>
-            <Typography.Text style={{ display: 'block', marginBottom: 4, fontSize: 11, letterSpacing: '0.08em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-              Regenerated Draft
-            </Typography.Text>
-            <Typography.Text strong style={{ display: 'block', fontSize: 18 }}>
-              预览重新生成的世界观
-            </Typography.Text>
-          </div>
-        )}
+        title="预览重新生成的世界观"
         open={isPreviewModalVisible}
         centered
         width={900}
@@ -1200,80 +1007,29 @@ export default function WorldSetting() {
         okText="确认替换"
         cancelText="取消"
         okButtonProps={{ danger: true }}
-        styles={modalSurfaceStyles}
       >
         {newWorldData && (
-          <div style={{ maxHeight: '60vh', overflowY: 'auto' }}>
-            <div style={{ marginBottom: 24, padding: 16, background: 'var(--color-warning-bg)', border: '1px solid var(--color-warning-border)', borderRadius: 8 }}>
-              <Typography.Text type="warning" strong>
-                ⚠️ 注意：点击"确认替换"将会用新内容替换当前的世界观设定
-              </Typography.Text>
-            </div>
-
-            <div style={{ marginBottom: 24 }}>
-              <Title level={5} style={{ color: 'var(--color-primary)', marginBottom: 12 }}>
-                时间设定
-              </Title>
-              <Paragraph style={{
-                fontSize: 15,
-                lineHeight: 1.8,
-                padding: 16,
-                background: '#f5f5f5',
-                borderRadius: 8,
-                borderLeft: '4px solid #1890ff'
-              }}>
-                {newWorldData.time_period}
-              </Paragraph>
-            </div>
-
-            <div style={{ marginBottom: 24 }}>
-              <Title level={5} style={{ color: '#52c41a', marginBottom: 12 }}>
-                地点设定
-              </Title>
-              <Paragraph style={{
-                fontSize: 15,
-                lineHeight: 1.8,
-                padding: 16,
-                background: '#f5f5f5',
-                borderRadius: 8,
-                borderLeft: '4px solid #52c41a'
-              }}>
-                {newWorldData.location}
-              </Paragraph>
-            </div>
-
-            <div style={{ marginBottom: 24 }}>
-              <Title level={5} style={{ color: '#faad14', marginBottom: 12 }}>
-                氛围设定
-              </Title>
-              <Paragraph style={{
-                fontSize: 15,
-                lineHeight: 1.8,
-                padding: 16,
-                background: '#f5f5f5',
-                borderRadius: 8,
-                borderLeft: '4px solid #faad14'
-              }}>
-                {newWorldData.atmosphere}
-              </Paragraph>
-            </div>
-
-            <div style={{ marginBottom: 0 }}>
-              <Title level={5} style={{ color: '#f5222d', marginBottom: 12 }}>
-                规则设定
-              </Title>
-              <Paragraph style={{
-                fontSize: 15,
-                lineHeight: 1.8,
-                padding: 16,
-                background: '#f5f5f5',
-                borderRadius: 8,
-                borderLeft: '4px solid #f5222d'
-              }}>
-                {newWorldData.rules}
-              </Paragraph>
-            </div>
-          </div>
+          <Flex vertical gap={16} style={{ maxHeight: '60dvh', overflowY: 'auto' }}>
+            <Alert type="warning" showIcon message="确认替换后，新内容将覆盖当前世界观设定。" />
+            {worldSections.map(({ key, title, color }) => (
+              <section key={key}>
+                <Title level={5} style={{ margin: '0 0 8px' }}>{title}</Title>
+                <Paragraph style={{
+                  fontSize: 15,
+                  lineHeight: 1.8,
+                  margin: 0,
+                  padding: 14,
+                  background: token.colorFillAlter,
+                  borderRadius: token.borderRadius,
+                  borderInlineStart: `3px solid ${color}`,
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'anywhere',
+                }}>
+                  {newWorldData[key]}
+                </Paragraph>
+              </section>
+            ))}
+          </Flex>
         )}
       </Modal>
     </div>

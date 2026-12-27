@@ -419,6 +419,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_is_live_but_not_ready_without_a_database() {
+        let cfg = test_config(AppRuntimeMode::Development, "http://localhost");
+        let app = super::build(None, &cfg, crate::tasks::registry::TaskRegistry::new()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (path, expected) in [
+            ("health", 200),
+            ("livez", 200),
+            ("readyz", 503),
+            ("releasez", 503),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), expected, "{path}");
+            assert!(response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+                .is_object());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn static_index_reload_observes_frontend_rebuilds() {
         let temp_dir =
             std::env::temp_dir().join(format!("mumu-novel-router-index-{}", uuid::Uuid::new_v4()));

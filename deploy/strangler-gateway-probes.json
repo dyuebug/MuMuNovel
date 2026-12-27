@@ -64,13 +64,14 @@
       "expected_status": 200,
       "expected_json": {
         "status": "ok",
-        "session_stats": {
-          "active": 0,
-          "idle": 0,
-          "total": 0
-        },
+        "scope": "process_pool",
         "warning": null
-      }
+      },
+      "expected_json_nonnegative_integers": [
+        "session_stats.active",
+        "session_stats.idle",
+        "session_stats.total"
+      ]
     },
     {
       "name": "chapter-candidate-route-gateway-smoke-rust",

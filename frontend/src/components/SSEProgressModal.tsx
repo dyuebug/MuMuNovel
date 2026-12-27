@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import React from 'react';
 import { Modal, Spin, Button, Card, Space, Tag, Typography, theme } from 'antd';
 import { DownOutlined, LoadingOutlined, StopOutlined, UnorderedListOutlined, UpOutlined } from '@ant-design/icons';
@@ -38,7 +39,6 @@ export const SSEProgressModal: React.FC<SSEProgressModalProps> = ({
     blocking,
   });
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const { Paragraph, Text, Title } = Typography;
   const editorialInk = '#f7f1e8';
   const heroBackground = `linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 58%, ${token.colorPrimary} 42%) 100%)`;

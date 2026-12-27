@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { Button, Empty, List, Popconfirm, Space, Tag, Typography, theme } from 'antd';
 import { CheckCircleOutlined, CopyOutlined, DeleteOutlined, EditOutlined, PlusOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import type { APIKeyPreset } from '../types';
@@ -55,7 +56,6 @@ export default function SettingsPresetsTab({
   onDeletePreset,
 }: SettingsPresetsTabProps) {
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
 
   return (
     presetsLoading ? (

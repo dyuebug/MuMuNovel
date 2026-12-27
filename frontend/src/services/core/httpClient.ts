@@ -98,6 +98,12 @@ export const buildApiUrl = (path: string) => {
   return `${baseUrl}${normalizedPath}`;
 };
 
+// 流和普通请求共用 API 前缀与 Cookie 策略，超时和取消由各工作流控制。
+export const fetchApi = (path: string, init?: RequestInit) => {
+  const url = buildApiUrl(path.replace(/^\/api(?=\/)/, ''));
+  return fetch(url, { credentials: api.defaults.withCredentials ? 'include' : 'same-origin', ...init });
+};
+
 export const getAxiosErrorStatus = (error: unknown): number | null => {
   if (!axios.isAxiosError(error)) {
     return null;
@@ -135,14 +141,8 @@ export const isRequestCancelledError = (error: unknown): boolean => {
   );
 };
 
-api.interceptors.request.use(
-  (config) => {
-    return config;
-  },
-  (error) => {
-    return Promise.reject(error);
-  }
-);
+// 保留异步派发边界，让同一轮卸载清理先中止请求，避免 StrictMode 重复加载章节标注。
+api.interceptors.request.use(config => config);
 
 api.interceptors.response.use(
   (response) => {

@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { Card, Space, Tag, Typography, theme } from 'antd';
 import type { ExpansionPlanData } from '../types';
 import {
@@ -22,7 +23,6 @@ export default function ChapterExpansionPlanPreviewContent({
   planData,
 }: ChapterExpansionPlanPreviewContentProps) {
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const scenes = planData.scenes ?? [];
   const chapterExpansionGuideSteps = [
     '先确认这一章的目标、冲突和情绪基调，判断这份扩写规划是否真的服务于当前章节。',

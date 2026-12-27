@@ -6,6 +6,7 @@ use crate::services::chapters::generation::runtime::story_repair_quality_context
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::single_generation::prepare::check_chapter_generation_prerequisites;
 
+use super::follow_up_analysis_owner::FollowUpAnalysisError;
 use super::{
     build_batch_generation_selected_candidate_event_snapshot, load_chapter_generation_snapshot,
     persist_batch_generation_runtime_plan,
@@ -179,21 +180,11 @@ impl PreparedBatchGenerationStepExecution {
         chapter_id: &str,
         progress: &BatchGenerationStepProgress,
     ) -> Result<Self, BatchGenerationAttemptProgression> {
-        let Some(task_model) = batch_generation_task::Entity::find_by_id(task_id)
-            .one(db)
-            .await
-            .ok()
-            .flatten()
-        else {
+        let Some(task_model) = running_task(db, task_id).await else {
             return Err(BatchGenerationAttemptProgression::Driver(
                 BatchGenerationRuntimeDriverProgression::Stop,
             ));
         };
-        if task_model.status != "running" {
-            return Err(BatchGenerationAttemptProgression::Driver(
-                BatchGenerationRuntimeDriverProgression::Stop,
-            ));
-        }
 
         let chapter_model = match chapter::Entity::find_by_id(chapter_id).one(db).await {
             Ok(Some(chapter_model)) => chapter_model,
@@ -408,65 +399,45 @@ impl PreparedBatchGenerationStepExecution {
                         }
                     }
 
-                    match BatchGenerationFollowUpAnalysisPlan::from_generated_result(
+                    let analysis = BatchGenerationFollowUpAnalysisPlan::from_generated_result(
                         &generated_result,
                     )
                     .execute(db, task_id, session)
-                    .await
-                    {
-                        Ok(current_quality_runtime_state) => {
-                            match BatchGenerationPostAnalysisTerminalPlan::on_success(
-                                &chapter_model,
-                                progress,
-                                current_quality_runtime_state,
-                            )
-                            .execute(db, task_id)
-                            .await
-                            {
-                                BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                                    retry_count = next_retry_count;
-                                    continue;
-                                }
-                                BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                                    return driver_progression;
-                                }
-                            }
+                    .await;
+                    let terminal = match analysis {
+                        Ok(state) => BatchGenerationPostAnalysisTerminalPlan::on_success(
+                            &chapter_model,
+                            progress,
+                            state,
+                        ),
+                        Err(FollowUpAnalysisError::Checkpoint) => {
+                            tracing::warn!(task_id, "分析检查点未提交，停止推进");
+                            return BatchGenerationRuntimeDriverProgression::Stop;
                         }
-                        Err(analysis_error) => {
-                            match BatchGenerationPostAnalysisTerminalPlan::on_failure(
+                        Err(FollowUpAnalysisError::Analysis(error)) => {
+                            BatchGenerationPostAnalysisTerminalPlan::on_failure(
                                 &chapter_model,
                                 progress,
-                                analysis_error,
+                                error,
                             )
-                            .execute(db, task_id)
-                            .await
-                            {
-                                BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                                    retry_count = next_retry_count;
-                                    continue;
-                                }
-                                BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                                    return driver_progression;
-                                }
-                            }
+                        }
+                    };
+                    match terminal.execute(db, task_id).await {
+                        BatchGenerationAttemptProgression::Retry(next) => retry_count = next,
+                        BatchGenerationAttemptProgression::Driver(progression) => {
+                            return progression
                         }
                     }
                 }
                 Err(error) if error == super::chapter_commit::CHANGED => {
-                    let _ = BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                        BatchGenerationStepFailureContext::new(
-                            &chapter_model.id,
-                            Some(chapter_model.chapter_number),
-                            Some(&chapter_model.title),
-                            progress,
-                            retry_count,
-                            &error,
-                        ),
+                    let failed = BatchGenerationStepFailureContext::from_chapter(
+                        &chapter_model,
+                        progress,
                         retry_count,
-                        BatchGenerationFailureKind::GenerationError,
+                        &error,
                     )
-                    .persist_and_resolve(db, task_id)
-                    .await;
+                    .failure_plan(BatchGenerationFailureKind::GenerationError);
+                    persist_batch_generation_runtime_plan(db, task_id, failed).await;
                     return BatchGenerationRuntimeDriverProgression::Stop;
                 }
                 Err(error) if error == super::chapter_commit::STALE => {
@@ -570,7 +541,7 @@ pub(crate) fn build_non_applied_generated_result_quality_runtime_state(
     Value::Object(state)
 }
 
-async fn resolve_non_applied_generated_result_quality_gate_outcome(
+pub(super) async fn resolve_non_applied_generated_result_quality_gate_outcome(
     db: &DatabaseConnection,
     task_id: &str,
     chapter_model: &chapter::Model,
@@ -581,37 +552,53 @@ async fn resolve_non_applied_generated_result_quality_gate_outcome(
         return None;
     }
 
-    let task_retry_context = batch_generation_task::Entity::find_by_id(task_id)
+    let Some(task) = running_task(db, task_id).await else {
+        return Some(BatchGenerationAttemptProgression::Driver(
+            BatchGenerationRuntimeDriverProgression::Stop,
+        ));
+    };
+    let state = build_non_applied_generated_result_quality_runtime_state(generated_result);
+    let plan = quality_retry_plan(chapter_model, progress, &task, None, Some(&state))?;
+    Some(plan.persist_and_resolve(db, task_id).await)
+}
+
+// 缺少执行权或读取失败时停止，不能把未知预算解释成重试已耗尽。
+async fn running_task(
+    db: &DatabaseConnection,
+    task_id: &str,
+) -> Option<batch_generation_task::Model> {
+    match batch_generation_task::Entity::find_by_id(task_id)
         .one(db)
         .await
-        .ok()
-        .flatten();
-    let current_retry_count = task_retry_context
-        .as_ref()
-        .map(|task| task.current_retry_count.max(0))
-        .unwrap_or(0);
-    let max_retries = task_retry_context
-        .as_ref()
-        .map(|task| task.max_retries.max(0))
-        .unwrap_or(0);
-    let workflow_runtime_state =
-        build_non_applied_generated_result_quality_runtime_state(generated_result);
-    let terminal_semantics = resolve_batch_generation_quality_gate_terminal_semantics(
-        None,
-        Some(&workflow_runtime_state),
-        current_retry_count,
-        max_retries,
-    )?;
-    let routing_plan = BatchGenerationQualityGateRoutingPlan::from_terminal_semantics(
-        chapter_model,
-        progress,
-        Some(&workflow_runtime_state),
-        current_retry_count,
-        max_retries,
-        terminal_semantics,
-    )?;
+    {
+        Ok(Some(task))
+            if task.status == "running" && super::chapter_commit::matches_run(task.started_at) =>
+        {
+            Some(task)
+        }
+        Ok(_) => None,
+        Err(_) => {
+            tracing::warn!(task_id, "读取批量任务执行状态失败，停止推进");
+            None
+        }
+    }
+}
 
-    Some(routing_plan.persist_and_resolve(db, task_id).await)
+fn quality_retry_plan(
+    chapter: &chapter::Model,
+    progress: &BatchGenerationStepProgress,
+    task: &batch_generation_task::Model,
+    snapshot: Option<&batch_generation_snapshot::Model>,
+    current_state: Option<&Value>,
+) -> Option<BatchGenerationQualityGateRoutingPlan> {
+    let state = current_state.or_else(|| snapshot?.workflow_runtime_state.as_ref());
+    let count = task.current_retry_count.max(0);
+    let max = task.max_retries.max(0);
+    let semantics =
+        resolve_batch_generation_quality_gate_terminal_semantics(snapshot, state, count, max)?;
+    BatchGenerationQualityGateRoutingPlan::from_terminal_semantics(
+        chapter, progress, state, count, max, semantics,
+    )
 }
 
 pub(crate) struct BatchGenerationRuntimeLifecyclePlan {
@@ -798,210 +785,116 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         db: &DatabaseConnection,
         task_id: &str,
     ) -> BatchGenerationAttemptProgression {
-        let Self {
-            chapter_model,
-            progress,
-            outcome,
-        } = self;
-
-        match outcome {
+        let current_state = match &self.outcome {
             BatchGenerationPostAnalysisTerminalOutcome::Success {
                 current_quality_runtime_state,
-            } => {
-                Self {
-                    chapter_model,
-                    progress,
-                    outcome: BatchGenerationPostAnalysisTerminalOutcome::Success {
-                        current_quality_runtime_state: None,
-                    },
-                }
-                .resolve_analysis_success_outcome(db, task_id, current_quality_runtime_state)
-                .await
-            }
+            } => current_quality_runtime_state.as_ref(),
             BatchGenerationPostAnalysisTerminalOutcome::Failure { analysis_error } => {
-                Self {
-                    chapter_model,
-                    progress,
-                    outcome: BatchGenerationPostAnalysisTerminalOutcome::Failure {
-                        analysis_error: String::new(),
-                    },
-                }
-                .fail_after_analysis(db, task_id, analysis_error)
-                .await
+                return self.fail_after_analysis(db, task_id, analysis_error).await;
             }
-        }
-    }
-
-    async fn resolve_analysis_success_outcome(
-        self,
-        db: &DatabaseConnection,
-        task_id: &str,
-        current_quality_runtime_state: Option<Value>,
-    ) -> BatchGenerationAttemptProgression {
-        if let Some(quality_gate_outcome) = self
-            .resolve_quality_gate_outcome(db, task_id, current_quality_runtime_state.as_ref())
-            .await
-        {
-            return quality_gate_outcome;
-        }
-
-        let next_progress = self.progress.advance();
-        BatchGenerationAttemptProgression::Driver(
-            self.persist_post_generation_success(db, task_id, next_progress)
-                .await,
-        )
-    }
-
-    async fn resolve_quality_gate_outcome(
-        &self,
-        db: &DatabaseConnection,
-        task_id: &str,
-        current_quality_runtime_state: Option<&Value>,
-    ) -> Option<BatchGenerationAttemptProgression> {
-        let (snapshot, current_retry_count, max_retries) =
-            Self::load_quality_gate_retry_budget_context(db, task_id).await;
-        let persisted_workflow_runtime_state = snapshot
-            .as_ref()
-            .and_then(|item| item.workflow_runtime_state.as_ref());
-        let workflow_runtime_state =
-            current_quality_runtime_state.or(persisted_workflow_runtime_state);
-        let terminal_semantics = resolve_batch_generation_quality_gate_terminal_semantics(
-            snapshot.as_ref(),
-            workflow_runtime_state,
-            current_retry_count,
-            max_retries,
-        )?;
-
-        let routing_plan = BatchGenerationQualityGateRoutingPlan::from_terminal_semantics(
+        };
+        let stop = BatchGenerationAttemptProgression::Driver(
+            BatchGenerationRuntimeDriverProgression::Stop,
+        );
+        let Some(task) = running_task(db, task_id).await else {
+            return stop;
+        };
+        let Ok(snapshot) = load_chapter_generation_snapshot(db, task_id).await else {
+            tracing::warn!(task_id, "读取批量质量检查点失败，停止推进");
+            return stop;
+        };
+        if let Some(plan) = quality_retry_plan(
             &self.chapter_model,
             &self.progress,
-            workflow_runtime_state,
-            current_retry_count,
-            max_retries,
-            terminal_semantics,
-        )?;
+            &task,
+            snapshot.as_ref(),
+            current_state,
+        ) {
+            return plan.persist_and_resolve(db, task_id).await;
+        }
 
-        Some(routing_plan.persist_and_resolve(db, task_id).await)
-    }
-
-    async fn load_quality_gate_retry_budget_context(
-        db: &DatabaseConnection,
-        task_id: &str,
-    ) -> (Option<batch_generation_snapshot::Model>, i32, i32) {
-        let snapshot = load_chapter_generation_snapshot(db, task_id)
-            .await
-            .ok()
-            .flatten();
-        let task_retry_context = batch_generation_task::Entity::find_by_id(task_id)
-            .one(db)
-            .await
-            .ok()
-            .flatten();
-        let current_retry_count = task_retry_context
-            .as_ref()
-            .map(|task| task.current_retry_count.max(0))
-            .unwrap_or(0);
-        let max_retries = task_retry_context
-            .as_ref()
-            .map(|task| task.max_retries.max(0))
-            .unwrap_or(0);
-
-        (snapshot, current_retry_count, max_retries)
+        let context = BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot);
+        let next = self.progress.advance();
+        let mut success = BatchGenerationRuntimePersistencePlan::chapter_succeeded(
+            &self.chapter_model,
+            next.completed,
+            next.total_chapters,
+        );
+        success.runtime_patch = self.story_repair_patch(db, task_id, context).await;
+        match success.persist(db, task_id).await {
+            Ok(()) => BatchGenerationAttemptProgression::Driver(
+                BatchGenerationRuntimeDriverProgression::Continue(next),
+            ),
+            Err(error) if error == super::chapter_commit::CHANGED => {
+                let failed = BatchGenerationStepFailureContext::from_chapter(
+                    &self.chapter_model,
+                    &self.progress,
+                    task.current_retry_count,
+                    &error,
+                )
+                .failure_plan(BatchGenerationFailureKind::GenerationError);
+                persist_batch_generation_runtime_plan(db, task_id, failed).await;
+                stop
+            }
+            Err(_) => {
+                tracing::warn!(task_id, "章节成功检查点未提交，停止推进");
+                stop
+            }
+        }
     }
 
     async fn fail_after_analysis(
-        self,
+        &self,
         db: &DatabaseConnection,
         task_id: &str,
-        analysis_error: String,
+        analysis_error: &str,
     ) -> BatchGenerationAttemptProgression {
-        let _ = persist_running_snapshot(
-            db,
-            task_id,
-            json!({
-                "last_event": "analysis_failed",
-                "last_message": format!("第 {} 章分析失败，批量任务终止", self.chapter_model.chapter_number),
-                "progress": 100,
-                "phase": "failed",
-                "analysis_task_message": format!("第 {} 章分析失败，批量任务终止", self.chapter_model.chapter_number),
-                "analysis_task_progress": 100,
-                "analysis_last_error": analysis_error,
-                "analysis_retry_count": 3,
-                "analysis_max_retries": 3,
-            }),
-        )
-        .await;
-
-        persist_batch_generation_runtime_plan(
-            db,
-            task_id,
-            BatchGenerationRuntimePersistencePlan::failed(
-                BatchGenerationFailedChapterContext::new(
-                    Some(&self.chapter_model.id),
-                    Some(self.chapter_model.chapter_number),
-                    Some(&self.chapter_model.title),
-                    self.progress.clone(),
-                    3,
-                ),
-                BatchGenerationFailureKind::GenerationError,
-                format!("章节分析失败，已重试3次: {}", analysis_error),
-                format!(
-                    "第{}章分析失败，已重试3次: {}",
-                    self.chapter_model.chapter_number, analysis_error
-                ),
+        let mut failure = BatchGenerationRuntimePersistencePlan::failed(
+            BatchGenerationFailedChapterContext::new(
+                Some(&self.chapter_model.id),
+                Some(self.chapter_model.chapter_number),
+                Some(&self.chapter_model.title),
+                self.progress.clone(),
+                3,
             ),
-        )
-        .await;
-
+            BatchGenerationFailureKind::GenerationError,
+            format!("章节分析失败，已重试3次: {}", analysis_error),
+            format!(
+                "第{}章分析失败，已重试3次: {}",
+                self.chapter_model.chapter_number, analysis_error
+            ),
+        );
+        failure.runtime_patch = Some(json!({
+            "analysis_last_error": analysis_error,
+            "analysis_retry_count": 3,
+            "analysis_max_retries": 3,
+        }));
+        persist_batch_generation_runtime_plan(db, task_id, failure).await;
         BatchGenerationAttemptProgression::Driver(BatchGenerationRuntimeDriverProgression::Stop)
     }
 
-    async fn persist_post_generation_success(
-        self,
+    async fn story_repair_patch(
+        &self,
         db: &DatabaseConnection,
         task_id: &str,
-        next_progress: BatchGenerationStepProgress,
-    ) -> BatchGenerationRuntimeDriverProgression {
-        self.refresh_runtime_story_repair_state(db, task_id).await;
-        if BatchGenerationRuntimePersistencePlan::chapter_succeeded(
-            &self.chapter_model,
-            next_progress.completed,
-            next_progress.total_chapters,
-        )
-        .persist(db, task_id)
-        .await
-        .is_err()
-        {
-            tracing::warn!("章节成功检查点未提交，停止推进");
-            return BatchGenerationRuntimeDriverProgression::Stop;
-        }
-        BatchGenerationRuntimeDriverProgression::Continue(next_progress)
-    }
-
-    async fn refresh_runtime_story_repair_state(&self, db: &DatabaseConnection, task_id: &str) {
-        let persisted_runtime_context = load_chapter_generation_snapshot(db, task_id)
-            .await
-            .ok()
-            .map(BatchGenerationPersistedRuntimeContext::from_snapshot)
-            .unwrap_or_default();
+        persisted_runtime_context: BatchGenerationPersistedRuntimeContext,
+    ) -> Option<Value> {
         if !persisted_runtime_context.has_workflow_runtime_state() {
-            return;
+            return None;
         }
 
-        let quality_summary = load_recent_batch_story_repair_quality_summary(
+        let before = self.chapter_model.chapter_number.checked_add(1)?;
+        let Ok(quality_summary) = load_recent_batch_story_repair_quality_summary(
             db,
             &self.chapter_model.project_id,
-            self.chapter_model.chapter_number + 1,
+            before,
         )
         .await
-        .ok()
-        .flatten();
-        let Some(refreshed_runtime_state) = persisted_runtime_context
-            .build_refreshed_runtime_state_preserving_quality(quality_summary.as_ref())
         else {
-            return;
+            tracing::warn!(task_id, "读取历史质量摘要失败，保留现有修复上下文");
+            return None;
         };
-
-        let _ = persist_running_snapshot(db, task_id, refreshed_runtime_state).await;
+        persisted_runtime_context
+            .build_refreshed_runtime_state_preserving_quality(quality_summary.as_ref())
     }
 }

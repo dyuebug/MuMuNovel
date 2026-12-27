@@ -256,6 +256,30 @@ impl BatchGenerationRetryPersistencePlan {
         quality_patch: Option<Value>,
     ) -> Result<(), String> {
         let txn = db.begin().await.map_err(|e| e.to_string())?;
+        if quality_patch.is_some() {
+            use sea_orm::QuerySelect;
+            let task = batch_generation_task::Entity::find_by_id(task_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or(super::chapter_commit::STALE)?;
+            if task.status != "running"
+                || !super::chapter_commit::matches_run(task.started_at)
+                || task.completed_chapters != self.completed_chapters
+                || task.current_retry_count != self.next_retry_count.saturating_sub(1)
+            {
+                return Err(super::chapter_commit::STALE.into());
+            }
+            let snapshot = super::load_chapter_generation_snapshot(&txn, task_id).await?;
+            super::chapter_commit::verify_before_clear(
+                &txn,
+                &task,
+                Some(&self.current_chapter_id),
+                snapshot.as_ref(),
+            )
+            .await?;
+        }
         let mut active = batch_generation_task::ActiveModel::default();
         self.apply_to_active_model(&mut active);
         // 退避期间可能被取消，也可能已有另一个尝试推进了计数。
@@ -276,14 +300,12 @@ impl BatchGenerationRetryPersistencePlan {
             return Err("Batch generation retry rejected by task progress".into());
         }
         let mut waiting = self.build_waiting_snapshot();
-        if quality_patch.is_some() {
+        if let Some(patch) = quality_patch {
+            waiting = super::merge_batch_generation_runtime_state(Some(waiting), patch);
             // 只有质量门明确要求重新生成时，才允许下一次尝试替换已保存的正文。
             waiting[super::chapter_commit::KEY] = Value::Null;
         }
         upsert_batch_generation_runtime_snapshot(&txn, task_id, waiting).await?;
-        if let Some(patch) = quality_patch {
-            upsert_batch_generation_runtime_snapshot(&txn, task_id, patch).await?;
-        }
         txn.commit().await.map_err(|e| e.to_string())
     }
 
@@ -293,7 +315,21 @@ impl BatchGenerationRetryPersistencePlan {
         task_id: &str,
         quality_patch: Option<Value>,
     ) -> BatchGenerationAttemptProgression {
-        if self.persist(db, task_id, quality_patch).await.is_err() {
+        if let Err(error) = self.persist(db, task_id, quality_patch).await {
+            if error == super::chapter_commit::CHANGED {
+                let progress =
+                    BatchGenerationStepProgress::new(self.completed_chapters, self.total_chapters);
+                let failed = BatchGenerationStepFailureContext::new(
+                    &self.current_chapter_id,
+                    self.current_chapter_number,
+                    None,
+                    &progress,
+                    self.next_retry_count.saturating_sub(1),
+                    &error,
+                )
+                .failure_plan(BatchGenerationFailureKind::GenerationError);
+                persist_batch_generation_runtime_plan(db, task_id, failed).await;
+            }
             tracing::warn!("批量生成重试检查点未提交，停止推进");
             return BatchGenerationAttemptProgression::Driver(
                 BatchGenerationRuntimeDriverProgression::Stop,
@@ -334,7 +370,29 @@ impl<'a> BatchGenerationStepFailureContext<'a> {
         }
     }
 
-    fn from_chapter(
+    pub(super) fn failure_plan(
+        self,
+        kind: BatchGenerationFailureKind,
+    ) -> BatchGenerationRuntimePersistencePlan {
+        BatchGenerationRuntimePersistencePlan::failed(
+            BatchGenerationFailedChapterContext::new(
+                Some(self.chapter_id),
+                self.chapter_number,
+                self.chapter_title,
+                self.progress.clone(),
+                self.current_retry_count,
+            ),
+            kind,
+            self.error_message.to_string(),
+            build_batch_generation_failed_task_error_message(
+                self.chapter_number,
+                self.current_retry_count,
+                self.error_message,
+            ),
+        )
+    }
+
+    pub(super) fn from_chapter(
         chapter_model: &'a chapter::Model,
         progress: &'a BatchGenerationStepProgress,
         current_retry_count: i32,
@@ -396,22 +454,7 @@ impl BatchGenerationGenericFailureRoutingPlan {
             ));
         }
 
-        Self::Stop(BatchGenerationRuntimePersistencePlan::failed(
-            BatchGenerationFailedChapterContext::new(
-                Some(context.chapter_id),
-                context.chapter_number,
-                context.chapter_title,
-                context.progress.clone(),
-                next_retry_count - 1,
-            ),
-            failure_kind,
-            context.error_message.to_string(),
-            build_batch_generation_failed_task_error_message(
-                context.chapter_number,
-                next_retry_count - 1,
-                context.error_message,
-            ),
-        ))
+        Self::Stop(context.failure_plan(failure_kind))
     }
 
     pub(crate) async fn persist_and_resolve(

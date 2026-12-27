@@ -1,7 +1,6 @@
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 
-use crate::models::{chapter, generation_history};
 use crate::services::chapters::analysis::analyze::load_chapter_analysis_read_context;
 use crate::services::chapters::generation::execution_contract::{
     active_story_repair_payload_from_runtime_state, normalize_chapter_generation_target_word_count,
@@ -19,7 +18,7 @@ use crate::services::chapters::generation::runtime::story_repair_quality_context
     restore_story_repair_compat_options_from_active_snapshot,
 };
 use crate::services::chapters::quality_metrics_query::{
-    build_chapter_analysis_quality_fragments, build_chapter_quality_metrics_fragments,
+    build_chapter_quality_metrics_fragments, load_recent_chapter_quality_summaries,
     ChapterQualityMetricsFragments,
 };
 use crate::services::chapters::single_generation::background_launch::{
@@ -267,42 +266,9 @@ async fn load_recent_single_generation_story_repair_quality_summary(
     project_id: &str,
     before_chapter_number: i32,
 ) -> Result<Option<Value>, String> {
-    if before_chapter_number <= 1 {
-        return Ok(None);
-    }
-
-    let previous_chapters = chapter::Entity::find()
-        .filter(chapter::Column::ProjectId.eq(project_id))
-        .filter(chapter::Column::ChapterNumber.lt(before_chapter_number))
-        .order_by_desc(chapter::Column::ChapterNumber)
-        .limit(3)
-        .all(db)
-        .await
-        .map_err(|error| {
-            format!("load previous chapters for single story repair failed: {error}")
-        })?;
-
-    if previous_chapters.is_empty() {
-        return Ok(None);
-    }
-
-    let mut summaries = Vec::new();
-    for previous_chapter in previous_chapters {
-        let histories = generation_history::Entity::find()
-            .filter(generation_history::Column::ChapterId.eq(Some(previous_chapter.id.clone())))
-            .order_by_desc(generation_history::Column::CreatedAt)
-            .limit(30)
-            .all(db)
-            .await
-            .map_err(|error| {
-                format!("load generation histories for single story repair failed: {error}")
-            })?;
-        let quality_fragments = build_chapter_analysis_quality_fragments(&histories, None);
-        if let Some(summary) = quality_fragments.quality_metrics_summary {
-            summaries.push(summary);
-        }
-    }
-
+    let summaries =
+        load_recent_chapter_quality_summaries(db, project_id, before_chapter_number, "single")
+            .await?;
     Ok(aggregate_story_repair_quality_summaries(
         &summaries, "chapter",
     ))

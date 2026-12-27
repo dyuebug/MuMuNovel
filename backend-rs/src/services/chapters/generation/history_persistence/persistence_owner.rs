@@ -390,15 +390,15 @@ pub(crate) async fn persist_generation_attempt(
     let previous_word_count = chapter_model.word_count.max(0);
     let should_persist_content = result.content_applied || result.provisional_draft_saved;
 
-    let mut history = Some(build_generated_history_active_model(
+    let history = build_generated_history_active_model(
         chapter_model,
         prompt,
         &result,
         generation_contract_snapshot,
         generation_execution_audit,
         now,
-    )?);
-    if should_persist_content {
+    )?;
+    let deferred_history = if should_persist_content {
         persist_applied_chapter_content(
             &txn,
             AppliedChapterPersistenceContext {
@@ -410,7 +410,7 @@ pub(crate) async fn persist_generation_attempt(
                 status: &result.chapter_status,
                 updated_at: now,
                 snapshot_condition: chapter_snapshot_condition(chapter_model),
-                history: history.take().expect("applied history is available"),
+                history,
             },
         )
         .await
@@ -420,7 +420,10 @@ pub(crate) async fn persist_generation_attempt(
             }
             AppliedChapterPersistenceError::Database(error) => error.to_string(),
         })?;
+        result.saved_word_count = result.word_count;
+        None
     } else {
+        // 仅保留候选时也需要锁定原章节，确保历史和候选均基于同一快照。
         let chapter_update = chapter::Entity::update_many()
             .col_expr(
                 chapter::Column::UpdatedAt,
@@ -435,13 +438,9 @@ pub(crate) async fn persist_generation_attempt(
         if chapter_update.rows_affected != 1 {
             return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.to_string());
         }
-    }
-
-    if should_persist_content {
-        result.saved_word_count = result.word_count;
-    } else {
         result.saved_word_count = previous_word_count;
-    }
+        Some(history)
+    };
 
     if !result.content_applied {
         let draft_lifecycle_view = single_generation_candidate_draft_lifecycle_view(
@@ -458,7 +457,7 @@ pub(crate) async fn persist_generation_attempt(
         result.candidate_draft = Some(draft_lifecycle_view.candidate_draft_payload);
     }
 
-    if let Some(history) = history {
+    if let Some(history) = deferred_history {
         history
             .insert(&txn)
             .await

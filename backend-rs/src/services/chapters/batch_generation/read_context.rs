@@ -577,6 +577,104 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn monitor_reconciles_a_preexisting_pending_task_on_startup() {
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        use std::time::Duration;
+        let db = crate::services::chapters::test_support::task_db().await;
+        let mut lost = build_task("pending");
+        lost.created_at = Some(Utc::now().naive_utc() - ChronoDuration::minutes(4));
+        batch_generation_task::ActiveModel::from(lost)
+            .insert(&db)
+            .await
+            .unwrap();
+        let worker = tokio::spawn(super::task_recovery_owner::monitor_pending_chapters(
+            db.clone(),
+        ));
+        // 直接查表，不能经由自身会触发恢复的业务读取入口。
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = batch_generation_task::Entity::find_by_id("task-1")
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if row.status == "failed" {
+                    assert!(row.completed_at.is_some());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_scan_finds_unlaunched_tasks_without_client_reads() {
+        let db = crate::services::chapters::test_support::task_db().await;
+        assert_pending_scan(db).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_pending_scan_respects_requeue_and_terminal_states() {
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        assert_pending_scan(db).await;
+    }
+
+    async fn assert_pending_scan(db: sea_orm::DatabaseConnection) {
+        use super::task_recovery_owner::expire_pending_page;
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        let now = Utc::now().naive_utc();
+        for (id, status) in [
+            ("lost", "pending"),
+            ("task-1", "pending"),
+            ("active", "running"),
+            ("cancelled", "cancelled"),
+        ] {
+            let mut task = build_task(status);
+            task.id = id.into();
+            task.created_at = Some(now - ChronoDuration::minutes(10));
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        let mut snapshot = build_snapshot();
+        snapshot.updated_at = Some(now);
+        batch_generation_snapshot::ActiveModel::from(snapshot)
+            .insert(&db)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            expire_pending_page(&db, Some("lost")).await.unwrap(),
+            (None, 0)
+        );
+        assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 1));
+        assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 0));
+        for (id, expected) in [
+            ("lost", "failed"),
+            ("task-1", "pending"),
+            ("active", "running"),
+            ("cancelled", "cancelled"),
+        ] {
+            let task = batch_generation_task::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.status, expected);
+            assert_eq!(task.completed_at.is_some(), id == "lost");
+        }
+    }
+
     #[test]
     fn freshly_requeued_task_uses_new_snapshot_time() {
         let now = Utc::now().naive_utc();

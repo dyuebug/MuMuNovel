@@ -1,115 +1,34 @@
 ﻿import type { CSSProperties } from 'react';
 
-const bookshelfBaseShadow = `
-  0 18px 34px -24px color-mix(in srgb, var(--ant-color-text) 46%, transparent),
-  0 1px 0 color-mix(in srgb, var(--ant-color-bg-container) 82%, transparent) inset
-`;
-
-const bookshelfHoverShadow = `
-  0 26px 46px -24px color-mix(in srgb, var(--ant-color-text) 52%, transparent),
-  0 1px 0 color-mix(in srgb, var(--ant-color-bg-container) 88%, transparent) inset
-`;
-
-const bookshelfNewBaseShadow = `
-  0 18px 34px -22px color-mix(in srgb, var(--ant-color-warning) 28%, transparent),
-  0 1px 0 color-mix(in srgb, var(--ant-color-bg-container) 84%, transparent) inset
-`;
-
-const bookshelfNewHoverShadow = `
-  0 26px 46px -22px color-mix(in srgb, var(--ant-color-warning) 34%, transparent),
-  0 1px 0 color-mix(in srgb, var(--ant-color-bg-container) 90%, transparent) inset
-`;
-
 const promptTemplateBaseShadow = `
   0 18px 32px -24px color-mix(in srgb, var(--ant-color-text) 36%, transparent),
   0 1px 0 color-mix(in srgb, var(--ant-color-white) 42%, transparent) inset
 `;
 
-// BookshelfPage 样式（书架/书本卡片）
+// 书架只为现有项目分配网格位置，不拉伸最后一行的单本作品。
 export const bookshelfCardStyles = {
   container: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))',
-    gap: '20px 18px',
-    padding: '8px 0 16px',
-    alignItems: 'stretch',
-  } as CSSProperties,
-
+    gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 272px), 1fr))',
+    gap: 16,
+  },
   projectCard: {
-    height: '100%',
-    borderRadius: '18px 24px 24px 14px',
+    minWidth: 0,
+    borderRadius: 14,
     overflow: 'hidden',
-    background: `
-      linear-gradient(180deg,
-        color-mix(in srgb, var(--ant-color-bg-container) 95%, var(--ant-color-primary) 5%) 0%,
-        color-mix(in srgb, var(--ant-color-bg-container) 88%, var(--ant-color-text) 12%) 100%)
-    `,
-    boxShadow: bookshelfBaseShadow,
-    transition: 'transform 0.36s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.36s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.3s ease, background 0.3s ease',
-    border: '1px solid color-mix(in srgb, var(--ant-color-primary) 14%, var(--ant-color-border) 86%)',
-    display: 'flex',
-    flexDirection: 'column',
-    position: 'relative',
-    transformOrigin: 'center bottom',
-    transformStyle: 'preserve-3d',
-  } as CSSProperties,
-
-  newProjectCard: {
-    height: '100%',
-    borderRadius: 24,
+    borderInlineStartWidth: 5,
+  },
+  title: {
+    display: '-webkit-box',
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
-    background: `
-      linear-gradient(180deg,
-        color-mix(in srgb, var(--ant-color-bg-container) 92%, var(--ant-color-warning) 8%) 0%,
-        color-mix(in srgb, var(--ant-color-bg-container) 82%, var(--ant-color-warning) 18%) 100%)
-    `,
-    boxShadow: bookshelfNewBaseShadow,
-    border: '1px dashed color-mix(in srgb, var(--ant-color-warning) 48%, var(--ant-color-border) 52%)',
-    display: 'flex',
-    flexDirection: 'column',
-    justifyContent: 'center',
-    alignItems: 'center',
-    transition: 'transform 0.3s ease, box-shadow 0.3s ease, border-color 0.3s ease, background 0.3s ease',
-    position: 'relative',
-  } as CSSProperties,
-};
-
-export const bookshelfCardHoverHandlers = {
-  onMouseEnter: (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.currentTarget;
-    if (target.dataset.cardStyle !== 'bookshelf-book') {
-      return;
-    }
-
-    if (target.dataset.bookKind === 'new') {
-      target.style.transform = 'translateY(-6px)';
-      target.style.boxShadow = bookshelfNewHoverShadow;
-      target.style.borderColor = 'color-mix(in srgb, var(--ant-color-warning) 48%, var(--ant-color-border) 52%)';
-      target.style.background = 'linear-gradient(180deg, color-mix(in srgb, var(--ant-color-bg-container) 92%, var(--ant-color-warning) 8%) 0%, color-mix(in srgb, var(--ant-color-bg-container) 82%, var(--ant-color-warning) 18%) 100%)';
-      return;
-    }
-
-    target.style.transform = 'translateY(-8px) rotateX(2deg)';
-    target.style.boxShadow = bookshelfHoverShadow;
-    target.style.borderColor = 'color-mix(in srgb, var(--ant-color-primary) 28%, var(--ant-color-border) 72%)';
+    overflowWrap: 'anywhere',
+    lineHeight: 1.4,
+    fontSize: 20,
+    fontWeight: 600,
   },
-  onMouseLeave: (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.currentTarget;
-    if (target.dataset.cardStyle !== 'bookshelf-book') {
-      return;
-    }
-
-    const isNewBook = target.dataset.bookKind === 'new';
-    target.style.transform = 'translateY(0) rotateX(0)';
-    target.style.boxShadow = isNewBook ? bookshelfNewBaseShadow : bookshelfBaseShadow;
-    target.style.borderColor = isNewBook
-      ? 'color-mix(in srgb, var(--ant-color-warning) 40%, var(--ant-color-border) 60%)'
-      : 'color-mix(in srgb, var(--ant-color-text) 18%, transparent)';
-    if (isNewBook) {
-      target.style.background = 'linear-gradient(180deg, color-mix(in srgb, var(--ant-color-bg-container) 94%, var(--ant-color-warning) 6%) 0%, color-mix(in srgb, var(--ant-color-bg-container) 86%, var(--ant-color-warning) 14%) 100%)';
-    }
-  },
-};
+} satisfies Record<string, CSSProperties>;
 
 // PromptTemplates 页面卡片样式
 export const promptTemplateCardStyles = {

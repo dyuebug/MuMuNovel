@@ -115,18 +115,25 @@ async fn main() {
         }
     };
 
-    let addr: SocketAddr = format!("{}:{}", cfg.app_host, cfg.app_port)
-        .parse()
-        .expect("invalid bind address");
-
-    info!("MuMuNovel Rust backend starting on http://{}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-
-    api::system::runtime_metrics::start(sampler.0, sampler.1, addr.port());
-    axum::serve(listener, app.into_make_service())
+    let Ok(addr) = format!("{}:{}", cfg.app_host, cfg.app_port).parse::<SocketAddr>() else {
+        tracing::error!("Invalid server bind address");
+        exit(1);
+    };
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            tracing::error!(%addr, %error, "Server bind failed");
+            exit(1);
+        });
+    info!("MuMuNovel Rust backend starting on http://{}", addr);
+    if let Some(db) = sampler.0.clone() {
+        tokio::spawn(services::chapters::batch_generation::read_context::task_recovery_owner::monitor_pending_chapters(db));
+    }
+    api::system::runtime_metrics::start(sampler.0, sampler.1, addr.port());
+    if let Err(error) = axum::serve(listener, app.into_make_service()).await {
+        tracing::error!(%error, "HTTP server stopped unexpectedly");
+        exit(1);
+    }
 }
 
 fn init_tracing(log_to_stderr: bool) {

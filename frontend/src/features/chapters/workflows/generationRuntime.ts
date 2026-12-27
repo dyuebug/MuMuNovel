@@ -89,13 +89,25 @@ const formatQualityMessage = (metrics: {
   return `Score ${overall} | Conflict ${conflict}% | Grounding ${rule}%`;
 };
 
+type CandidateText = { content?: unknown; content_preview?: unknown };
+
+const candidateText = (draft: CandidateText | null) => {
+  const content = typeof draft?.content === 'string' ? draft.content.trim() : '';
+  const preview = typeof draft?.content_preview === 'string' ? draft.content_preview.trim() : '';
+  return content || preview;
+};
+
 const resolveCandidateDraftContent = async (
   chapterId: string,
-  latestCandidateDraftSummary: Record<string, unknown> | null,
+  projectId: string | undefined,
+  latestCandidateDraftSummary: CandidateText | null,
   port: ChapterGenerationRuntimePort,
 ): Promise<Pick<GenerateChapterContentCompletionResult, 'content' | 'content_source' | 'savedChapter'>> => {
   const savedChapter = await port.getChapter(chapterId);
   if (savedChapter.id !== chapterId) throw new Error('Unexpected chapter in generation result');
+  if (projectId && savedChapter.project_id !== projectId) {
+    throw new Error('Unexpected project in generation result');
+  }
   const latestContent = savedChapter.content ?? '';
 
   if (latestContent.trim()) {
@@ -105,47 +117,17 @@ const resolveCandidateDraftContent = async (
     };
   }
 
-  const rawCandidateFullContent = latestCandidateDraftSummary?.content;
-  const rawCandidatePreviewContent = latestCandidateDraftSummary?.content_preview;
-  const candidateFullContent = typeof rawCandidateFullContent === 'string'
-    ? rawCandidateFullContent.trim()
-    : '';
-  const candidatePreviewContent = typeof rawCandidatePreviewContent === 'string'
-    ? rawCandidatePreviewContent.trim()
-    : '';
-  const sseFallbackContent = candidateFullContent || candidatePreviewContent;
-
-  if (sseFallbackContent) {
-    return {
-      content: sseFallbackContent,
-      content_source: 'candidate_draft',
-    };
-  }
-
-  try {
-    const candidateDraft = await port.getCandidateDraftContent(chapterId);
-    const candidateDraftFullContent = typeof candidateDraft?.content === 'string'
-      ? candidateDraft.content.trim()
-      : '';
-    const candidateDraftPreviewContent = typeof candidateDraft?.content_preview === 'string'
-      ? candidateDraft.content_preview.trim()
-      : '';
-    const fallbackContent = candidateDraftFullContent || candidateDraftPreviewContent;
-
-    if (fallbackContent) {
-      return {
-        content: fallbackContent,
-        content_source: 'candidate_draft',
-      };
+  let draft = candidateText(latestCandidateDraftSummary);
+  if (!draft) {
+    try {
+      draft = candidateText(await port.getCandidateDraftContent(chapterId));
+    } catch {
+      console.warn('Failed to load candidate draft fallback.');
     }
-  } catch (candidateDraftError) {
-    console.warn('Failed to load candidate draft fallback:', candidateDraftError);
   }
-
-  return {
-    content: latestContent,
-    content_source: 'chapter', savedChapter,
-  };
+  return draft
+    ? { content: draft, content_source: 'candidate_draft' }
+    : { content: latestContent, content_source: 'chapter', savedChapter };
 };
 
 export async function startChapterGenerationWorkflow({
@@ -158,7 +140,7 @@ export async function startChapterGenerationWorkflow({
   onReasoningChunk,
   styleId,
   targetWordCount,
-  onProgressUpdate,
+  onProgressUpdate: publishProgress,
   model,
   narrativePerspective,
   creativeMode,
@@ -210,7 +192,14 @@ port: ChapterGenerationRuntimePort,
     if (cancellation) throw new Error(cancellation);
   };
 
-  onProgressUpdate?.(startResult.message || 'Generation task started.', 5);
+  // 轮询和重连可能带回较早的进度。只有读取并验证最终正文后才发布 100%。
+  let progress = 0;
+  const reportProgress = (message: string, percent: number) => {
+    if (!isSessionActive()) return;
+    if (Number.isFinite(percent)) progress = Math.max(progress, Math.min(99, percent));
+    publishProgress?.(message, progress);
+  };
+  reportProgress(startResult.message || 'Generation task started.', 5);
 
   const completion = (async (): Promise<GenerateChapterContentCompletionResult> => {
     let fullContent = '';
@@ -228,7 +217,8 @@ port: ChapterGenerationRuntimePort,
           signal: streamAbortController.signal,
         });
 
-        if (!streamResponse.ok || !streamResponse.body) {
+        if (!streamResponse.ok || !streamResponse.body || streamAbortController.signal.aborted) {
+          await streamResponse.body?.cancel();
           return;
         }
 
@@ -250,6 +240,7 @@ port: ChapterGenerationRuntimePort,
           buffer = lines.pop() || '';
 
           for (const line of lines) {
+            if (streamAbortController.signal.aborted || !isSessionActive()) return;
             if (line.trim() === '' || line.startsWith(':')) continue;
             const dataMatch = line.match(/^data: *(.+)$/m);
             if (!dataMatch) continue;
@@ -264,9 +255,9 @@ port: ChapterGenerationRuntimePort,
               } else if (message.type === 'reasoning_chunk' && typeof message.content === 'string' && message.content) {
                 onReasoningChunk?.(message.content);
               } else if (message.type === 'progress') {
-                onProgressUpdate?.(message.message || 'Generating chapter...', message.progress || 0);
+                reportProgress(message.message || 'Generating chapter...', message.progress || 0);
               } else if (message.type === 'chapter_start') {
-                onProgressUpdate?.(
+                reportProgress(
                   `Generating chapter ${message.chapter_number || ''}...`,
                   message.progress || 15,
                 );
@@ -274,14 +265,14 @@ port: ChapterGenerationRuntimePort,
                 if (typeof message.task_id === 'string' && message.task_id.trim()) {
                   latestAnalysisTaskId = message.task_id.trim();
                 }
-                onProgressUpdate?.(message.message || 'Starting quality analysis...', message.progress || 85);
+                reportProgress(message.message || 'Starting quality analysis...', message.progress || 85);
               } else if (message.type === 'quality_metrics') {
                 const qualityMessage = formatQualityMessage(message);
                 if (qualityMessage) {
-                  onProgressUpdate?.(qualityMessage, 92);
+                  reportProgress(qualityMessage, 92);
                 }
               } else if (message.type === 'quality_gate_retry' || message.type === 'quality_gate_blocked') {
-                onProgressUpdate?.(
+                reportProgress(
                   message.message
                     || (message.type === 'quality_gate_blocked'
                       ? 'Quality gate blocked the current draft.'
@@ -303,15 +294,14 @@ port: ChapterGenerationRuntimePort,
                 await reader.cancel();
                 return;
               }
-            } catch (parseError) {
-              console.error('Failed to parse chapter generation SSE message:', parseError);
+            } catch {
+              console.warn('Invalid chapter generation SSE event.');
             }
           }
         }
-      } catch (streamError) {
-        const error = streamError as Error;
-        if (error.name !== 'AbortError') {
-          console.warn('Chapter generation SSE stream ended unexpectedly:', error.message);
+      } catch {
+        if (!streamAbortController.signal.aborted) {
+          console.warn('Chapter generation SSE interrupted. Continuing status polling.');
         }
       } finally {
         streamEnded = true;
@@ -355,7 +345,7 @@ port: ChapterGenerationRuntimePort,
         const activeRepairStrategyLabel = formatActiveStoryRepairLabel(taskStatus.active_story_repair_payload);
 
         if (taskStatus.status === 'pending') {
-          onProgressUpdate?.(
+          reportProgress(
             `Waiting for chapter generation to start...${activeRepairStrategyLabel ? ` | ${activeRepairStrategyLabel}` : ''}`,
             resolveBatchProgressPercent(taskStatus),
           );
@@ -368,12 +358,12 @@ port: ChapterGenerationRuntimePort,
             : '';
           const qualityMessage = formatQualityMessage(taskStatus.latest_quality_metrics);
           if (qualityMessage) {
-            onProgressUpdate?.(
+            reportProgress(
               `${qualityMessage} | Quality review in progress${retrySuffix}${activeRepairStrategyLabel ? ` | ${activeRepairStrategyLabel}` : ''}`,
               resolveBatchProgressPercent(taskStatus),
             );
           } else {
-            onProgressUpdate?.(
+            reportProgress(
               `Generating content...${retrySuffix}${activeRepairStrategyLabel ? ` | ${activeRepairStrategyLabel}` : ''}`,
               resolveBatchProgressPercent(taskStatus),
             );
@@ -390,28 +380,29 @@ port: ChapterGenerationRuntimePort,
         }
 
         if (taskStatus.status === 'completed') {
-          onProgressUpdate?.('Finalizing chapter content...', 95);
+          reportProgress('Finalizing chapter content...', 95);
 
           streamAbortController.abort();
+          const result = await resolveCandidateDraftContent(
+            chapterId,
+            projectId,
+            latestCandidateDraftSummary,
+            port,
+          );
+
+          await assertTaskActive();
           port.scheduleRefresh(() => {
             if (!isSessionActive()) return;
             void refreshGenerationData().catch((refreshError) => {
               console.error('Failed to refresh project data after single chapter generation.', refreshError);
             });
           });
-          const result = await resolveCandidateDraftContent(
-            chapterId,
-            latestCandidateDraftSummary,
-            port,
-          );
-
-          await assertTaskActive();
           const { content: finalContent, content_source: contentSource } = result;
           if (onProgress && finalContent !== fullContent) {
             onProgress(finalContent);
           }
 
-          onProgressUpdate?.(
+          publishProgress?.(
             contentSource === 'candidate_draft'
               ? 'Generation completed. Candidate draft is ready for review.'
               : 'Generation completed.',

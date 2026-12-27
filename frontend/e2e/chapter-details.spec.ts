@@ -226,3 +226,35 @@ test('saves with the revision returned alongside generated chapter content', asy
   await page.getByRole('button', { name: '保存更改' }).click();
   await expect.poll(() => writes).toMatchObject([{ expected_revision: 'v2', content: '生成后编辑' }]);
 });
+
+for (const outcome of ['no revision', 'conflict', 'saved'] as const) {
+  test('comparison applies the displayed revision only - ' + outcome, async ({ page }) => {
+    const writes: unknown[] = [];
+    await installCompletedTaskProjectShellMocks(page, projectId);
+    await page.route('**/api/chapters/comparison-1', async route => {
+      expect(route.request().method()).toBe('PUT');
+      writes.push(route.request().postDataJSON());
+      await route.fulfill({ status: outcome === 'conflict' ? 409 : 200, json: {} });
+    });
+    await page.goto('/');
+    await page.evaluate(async revision => {
+      const path = '/e2e/fixtures/chapterComparison.tsx';
+      const fixture = await import(path);
+      fixture.mountComparison(revision);
+    }, outcome === 'no revision' ? undefined : 'original-revision');
+    const apply = page.getByRole('button', { name: '确认采纳测试正文' });
+    await apply.click();
+    if (outcome === 'saved') {
+      await expect(apply).toHaveCount(0);
+    } else {
+      await expect(page.getByText(outcome === 'conflict'
+        ? '章节已被修改，请重新加载后再比较。'
+        : '保存正文前需要读取章节版本。')).toBeVisible();
+      await expect(apply).toBeEnabled();
+      await expect(page.getByText('待采纳正文', { exact: false }).first()).toBeVisible();
+    }
+    expect(writes).toEqual(outcome === 'no revision' ? [] : [
+      { content: '待采纳正文', expected_revision: 'original-revision' },
+    ]);
+  });
+}

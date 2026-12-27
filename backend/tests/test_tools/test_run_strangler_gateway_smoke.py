@@ -2798,9 +2798,12 @@ def test_validate_manifest_accepts_health_db_sessions_probe():
                 'expected_status': 200,
                 'expected_json': {
                     'status': 'ok',
-                    'session_stats': {'active': 0, 'idle': 0, 'total': 0},
+                    'scope': 'process_pool',
                     'warning': None,
                 },
+                'expected_json_nonnegative_integers': [
+                    'session_stats.active', 'session_stats.idle', 'session_stats.total',
+                ],
             }
         ],
     }
@@ -2808,6 +2811,81 @@ def test_validate_manifest_accepts_health_db_sessions_probe():
     validated = smoke.validate_manifest(manifest, manifest_path=Path('deploy/strangler-gateway-probes.json'))
 
     assert validated['probes'][0]['path'] == '/health/db-sessions'
+    assert validated['probes'][0]['expected_json_nonnegative_integers'] == [
+        'session_stats.active', 'session_stats.idle', 'session_stats.total',
+    ]
+
+
+def load_db_sessions_probe(smoke):
+    manifest_path = MODULE_PATH.parents[2] / 'deploy' / 'strangler-gateway-probes.json'
+    manifest = smoke.validate_manifest(smoke.load_json_file(manifest_path), manifest_path=manifest_path)
+    return next(probe for probe in manifest['probes'] if probe['name'] == 'rust-health-db-sessions')
+
+
+@pytest.mark.parametrize('active,idle', [(0, 0), (0, 2), (3, 2)])
+def test_db_sessions_manifest_accepts_live_pool_counts(active, idle):
+    smoke = load_gateway_smoke_module()
+    smoke.ensure_probe_expectations(load_db_sessions_probe(smoke), {
+        'status_code': 200,
+        'body': {
+            'status': 'ok', 'scope': 'process_pool', 'warning': None,
+            'session_stats': {'active': active, 'idle': idle, 'total': active + idle},
+        },
+    })
+
+
+@pytest.mark.parametrize('field', ['active', 'idle', 'total'])
+@pytest.mark.parametrize('value', [-1, True, False, 1.5, '2', None])
+def test_db_sessions_manifest_rejects_invalid_pool_counts(field, value):
+    smoke = load_gateway_smoke_module()
+    stats = {'active': 0, 'idle': 2, 'total': 2}
+    stats[field] = value
+    with pytest.raises(smoke.SmokeFailure, match='nonnegative integer'):
+        smoke.ensure_probe_expectations(load_db_sessions_probe(smoke), {
+            'status_code': 200,
+            'body': {
+                'status': 'ok', 'scope': 'process_pool', 'warning': None,
+                'session_stats': stats,
+            },
+        })
+
+
+@pytest.mark.parametrize('field', ['active', 'idle', 'total'])
+def test_db_sessions_manifest_rejects_missing_pool_counts(field):
+    smoke = load_gateway_smoke_module()
+    stats = {'active': 0, 'idle': 2, 'total': 2}
+    del stats[field]
+    with pytest.raises(smoke.SmokeFailure, match='missing object field'):
+        smoke.ensure_probe_expectations(load_db_sessions_probe(smoke), {
+            'status_code': 200,
+            'body': {
+                'status': 'ok', 'scope': 'process_pool', 'warning': None,
+                'session_stats': stats,
+            },
+        })
+
+
+@pytest.mark.parametrize('override', [
+    {'status': 'unavailable'}, {'scope': 'other'}, {'warning': 'database unavailable'},
+    {'session_stats': None},
+])
+def test_db_sessions_manifest_rejects_unhealthy_or_unavailable_pool(override):
+    smoke = load_gateway_smoke_module()
+    body = {
+        'status': 'ok', 'scope': 'process_pool', 'warning': None,
+        'session_stats': {'active': 0, 'idle': 2, 'total': 2},
+    }
+    body.update(override)
+    with pytest.raises(smoke.SmokeFailure):
+        smoke.ensure_probe_expectations(load_db_sessions_probe(smoke), {'status_code': 200, 'body': body})
+
+
+@pytest.mark.parametrize('assertion', [[], '', [1], [''], [None], {}])
+def test_validate_manifest_rejects_invalid_nonnegative_integer_paths(assertion):
+    smoke = load_gateway_smoke_module()
+    probe = dict(load_db_sessions_probe(smoke), expected_json_nonnegative_integers=assertion)
+    with pytest.raises(smoke.SmokeFailure, match='expected_json_nonnegative_integers'):
+        smoke.validate_manifest({'manifest_version': 1, 'probes': [probe]}, manifest_path=Path('test.json'))
 
 
 def test_validate_manifest_accepts_livez_probe():

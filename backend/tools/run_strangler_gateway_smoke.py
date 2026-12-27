@@ -478,6 +478,13 @@ def validate_manifest(raw_manifest: Any, *, manifest_path: Path) -> Dict[str, An
                 label=f'manifest.probes[{index}].expected_json_has_keys',
             )
 
+        expected_json_nonnegative_integers = probe.get('expected_json_nonnegative_integers')
+        if expected_json_nonnegative_integers is not None:
+            probe['expected_json_nonnegative_integers'] = require_string_list(
+                expected_json_nonnegative_integers,
+                label=f'manifest.probes[{index}].expected_json_nonnegative_integers',
+            )
+
         headers = probe.get('headers')
         if headers is not None:
             probe['headers'] = require_string_mapping(headers, label=f'manifest.probes[{index}].headers')
@@ -1229,6 +1236,12 @@ def ensure_probe_expectations(probe: Mapping[str, Any], response: Mapping[str, A
                 f'missing={missing!r} body_preview={body_preview(actual_body)}'
             )
 
+    for json_path in probe.get('expected_json_nonnegative_integers') or []:
+        label = f'JSON nonnegative integer assertion failed for {probe["name"]} at {json_path}'
+        actual_value = extract_json_value(response.get('body'), json_path, label=label)
+        if type(actual_value) is not int or actual_value < 0:
+            raise SmokeFailure(f'{label}: expected a nonnegative integer, got {actual_value!r}')
+
     expected_content_types = probe.get('expected_content_type_contains') or []
     if expected_content_types:
         content_type = str(response.get('content_type') or '').lower()
@@ -1353,6 +1366,7 @@ def run_probes(
                 'assertions': {
                     'expected_json': resolved_probe.get('expected_json'),
                     'expected_json_has_keys': resolved_probe.get('expected_json_has_keys'),
+                    'expected_json_nonnegative_integers': resolved_probe.get('expected_json_nonnegative_integers'),
                     'expected_content_type_contains': resolved_probe.get('expected_content_type_contains'),
                     'expected_text_startswith': resolved_probe.get('expected_text_startswith'),
                     'expected_text_contains': resolved_probe.get('expected_text_contains'),

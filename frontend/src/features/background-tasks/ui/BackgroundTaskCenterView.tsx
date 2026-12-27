@@ -1,3 +1,4 @@
+import { alphaColor } from '../../../theme/alphaColor';
 import { Badge, Button, Drawer, FloatButton, Grid, Space, Tag, Typography, theme } from 'antd';
 import { UnorderedListOutlined } from '@ant-design/icons';
 import { TaskSummaryBar } from './TaskSummaryBar';
@@ -14,7 +15,6 @@ export const BackgroundTaskCenterView = (props: {
   const screens = useBreakpoint();
   const isMobile = !screens.md;
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const backgroundTaskWorkspaceFocus = controller.summary.failedTaskCount > 0
     ? {
         title: '优先处理失败与可恢复任务',

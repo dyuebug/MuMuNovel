@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { Button, Card, Col, Form, Input, InputNumber, Modal, Row, Select, Space, Tag, Typography, theme } from 'antd';
 import { InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { FormInstance } from 'antd';
@@ -55,7 +56,6 @@ export default function SettingsPresetModal({
   onModelReload,
 }: SettingsPresetModalProps) {
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const editorialInk = '#f7f1e8';
   const heroBackground = `linear-gradient(135deg, #171411 0%, color-mix(in srgb, #171411 58%, ${token.colorPrimary} 42%) 100%)`;
   const quietPanelBackground = `linear-gradient(180deg, color-mix(in srgb, ${token.colorBgContainer} 95%, ${token.colorFillAlter} 5%) 0%, color-mix(in srgb, ${token.colorBgContainer} 87%, ${token.colorFillAlter} 13%) 100%)`;

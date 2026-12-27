@@ -1,6 +1,5 @@
-import SummaryColumns from '../../components/SummaryColumns';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Card, List, Button, Space, Empty, Tag, Alert, Switch, Drawer, message, theme, Typography, Row, Col, Divider } from 'antd';
+import { Card, List, Button, Space, Empty, Tag, Alert, Switch, Drawer, message, theme, Typography } from 'antd';
 import {
   EyeOutlined,
   EyeInvisibleOutlined,
@@ -42,8 +41,9 @@ import {
 } from '../../utils/storyCreationQualitySummary';
 import { designDisplayFont } from '../../theme/themeConfig';
 import { getApiErrorMessage } from '../../utils/httpError';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 
-const { Title, Paragraph, Text } = Typography;
+const { Title, Text } = Typography;
 const ANALYSIS_AUTOPILOT_REFRESH_KEY_PREFIX = 'background-task-refresh:chapter-analysis-autopilot:';
 const ANALYSIS_AUTOPILOT_REFRESH_RETRY_DELAY_MS = 2_000;
 const analysisAutopilotRefreshRegistration = createCompletedTaskRefreshRegistration<TrackedBackgroundTask>(
@@ -213,7 +213,7 @@ const ChapterAnalysis: React.FC = () => {
   const [chapterListVisible, setChapterListVisible] = useState(false);
   const [scrollToContentAnnotation, setScrollToContentAnnotation] = useState<string | undefined>();
   const [scrollToSidebarAnnotation, setScrollToSidebarAnnotation] = useState<string | undefined>();
-  const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
+  const isMobile = useMobileLayout();
   const { token } = theme.useToken();
   const initialChapterRequestRef = useRef<string | null>(null);
   const selectedChapterIdRef = useRef<string | null>(null);
@@ -257,16 +257,6 @@ const ChapterAnalysis: React.FC = () => {
   const abortPendingChapterListLoad = useCallback(() => {
     chapterListAbortRef.current?.abort();
     chapterListAbortRef.current = null;
-  }, []);
-
-  // 监听窗口大小变化
-  useEffect(() => {
-    const handleResize = () => {
-      setIsMobile(window.innerWidth < 768);
-    };
-    
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
   }, []);
 
   useEffect(() => {
@@ -750,6 +740,7 @@ const ChapterAnalysis: React.FC = () => {
       }
     } else {
       // 从侧边栏点击，滚动到内容区
+      setShowAnnotations(true);
       setScrollToContentAnnotation(annotation.id);
       if (contentScrollResetTimerRef.current !== null) {
         window.clearTimeout(contentScrollResetTimerRef.current);
@@ -833,140 +824,53 @@ const ChapterAnalysis: React.FC = () => {
 
     return (
       <Card size="small" style={{ marginBottom: isMobile ? 8 : 16 }}>
-        {isMobile ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 8,
-              }}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flex: '1 1 340px', minWidth: 0, alignItems: 'center', gap: 8 }}>
+            <Button
+              icon={<LeftOutlined />}
+              aria-label="上一章"
+              onClick={handlePreviousChapter}
+              disabled={navigationLoading || !navigation?.previous}
+              title={navigation?.previous ? `上一章: ${navigation.previous.title}` : '已是第一章'}
             >
-              <Button
-                icon={<LeftOutlined />}
-                onClick={handlePreviousChapter}
-                disabled={navigationLoading || !navigation?.previous}
-                title={navigation?.previous ? `上一章: ${navigation.previous.title}` : '已是第一章'}
-                size="small"
-              />
-              <span
-                style={{
-                  fontSize: 14,
-                  fontWeight: 600,
-                  flex: 1,
-                  textAlign: 'center',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  padding: '0 8px',
-                }}
-              >
-                第{selectedChapter.chapter_number}章: {selectedChapter.title}
-              </span>
-              <Button
-                icon={<RightOutlined />}
-                onClick={handleNextChapter}
-                disabled={navigationLoading || !navigation?.next}
-                title={navigation?.next ? `下一章: ${navigation.next.title}` : '已是最后一章'}
-                size="small"
-              />
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 8,
-              }}
+              {!isMobile && '上一章'}
+            </Button>
+            <strong style={{ flex: 1, minWidth: 0, textAlign: 'center', overflowWrap: 'anywhere' }}>
+              第{selectedChapter.chapter_number}章: {selectedChapter.title}
+            </strong>
+            <Button
+              icon={<RightOutlined />}
+              aria-label="下一章"
+              onClick={handleNextChapter}
+              disabled={navigationLoading || !navigation?.next}
+              title={navigation?.next ? `下一章: ${navigation.next.title}` : '已是最后一章'}
             >
-              <Button
-                icon={<UnorderedListOutlined />}
-                onClick={() => setChapterListVisible(true)}
-                size="small"
-              >
-                章节
-              </Button>
-
-              {hasAnnotations && (
-                <>
-                  <Switch
-                    checked={showAnnotations}
-                    onChange={setShowAnnotations}
-                    checkedChildren={<EyeOutlined />}
-                    unCheckedChildren={<EyeInvisibleOutlined />}
-                    size="small"
-                    style={{
-                      flexShrink: 0,
-                      height: 16,
-                      minHeight: 16,
-                      lineHeight: '16px',
-                    }}
-                  />
-                  <Button
-                    icon={<MenuOutlined />}
-                    onClick={() => setSidebarVisible(true)}
-                    size="small"
-                  >
-                    分析
-                  </Button>
-                </>
-              )}
-            </div>
+              {!isMobile && '下一章'}
+            </Button>
           </div>
-        ) : (
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-            }}
-          >
-            <Space>
-              <Button
-                icon={<LeftOutlined />}
-                onClick={handlePreviousChapter}
-                disabled={navigationLoading || !navigation?.previous}
-                title={navigation?.previous ? `上一章: ${navigation.previous.title}` : '已是第一章'}
-              >
-                上一章
-              </Button>
-              <span style={{ fontSize: 16, fontWeight: 600 }}>
-                第{selectedChapter.chapter_number}章: {selectedChapter.title}
-              </span>
-              <Button
-                icon={<RightOutlined />}
-                onClick={handleNextChapter}
-                disabled={navigationLoading || !navigation?.next}
-                title={navigation?.next ? `下一章: ${navigation.next.title}` : '已是最后一章'}
-              >
-                下一章
-              </Button>
-            </Space>
-
-            <Space>
-              {hasAnnotations && (
-                <>
-                  <Switch
-                    checked={showAnnotations}
-                    onChange={setShowAnnotations}
-                    checkedChildren={<EyeOutlined />}
-                    unCheckedChildren={<EyeInvisibleOutlined />}
-                  />
-                  <span style={{ fontSize: 13, color: token.colorTextSecondary }}>显示标注</span>
-                </>
+          {hasAnnotations && (
+            <Space wrap>
+              <Switch
+                aria-label="显示标注"
+                checked={showAnnotations}
+                onChange={setShowAnnotations}
+                checkedChildren={<EyeOutlined />}
+                unCheckedChildren={<EyeInvisibleOutlined />}
+              />
+              <Text type="secondary">显示标注</Text>
+              {isMobile && (
+                <Button icon={<MenuOutlined />} onClick={() => setSidebarVisible(true)}>分析</Button>
               )}
             </Space>
-          </div>
-        )}
+          )}
+        </div>
 
         {annotationSummaryText && (
           <div
             style={{
               marginTop: 12,
-              fontSize: isMobile ? 11 : 12,
-              color: token.colorTextTertiary,
+              fontSize: 13,
+              color: token.colorTextSecondary,
               lineHeight: 1.5,
             }}
           >
@@ -986,7 +890,6 @@ const ChapterAnalysis: React.FC = () => {
     selectedChapter,
     showAnnotations,
     token.colorTextSecondary,
-    token.colorTextTertiary,
   ]);
 
   const qualityAcceptanceCardNode = useMemo(() => {
@@ -1386,15 +1289,15 @@ const ChapterAnalysis: React.FC = () => {
     return (
       <div
         style={{
-          flex: 1,
           display: 'flex',
-          gap: isMobile ? 0 : 16,
-          overflow: 'hidden',
+          flexWrap: 'wrap',
+          alignItems: 'flex-start',
+          gap: 12,
         }}
       >
         <Card
-          style={{ flex: 1, overflow: 'auto' }}
-          bodyStyle={{ padding: isMobile ? '12px' : '24px' }}
+          style={{ flex: '2 1 380px', minWidth: 0, maxHeight: '76dvh', overflow: 'auto' }}
+          styles={{ body: { padding: isMobile ? 14 : 22, maxWidth: '48rem', margin: '0 auto' } }}
           loading={contentLoading}
         >
           {!contentLoading && (
@@ -1431,7 +1334,7 @@ const ChapterAnalysis: React.FC = () => {
                     scrollToAnnotation={scrollToContentAnnotation}
                     style={{
                       lineHeight: isMobile ? 1.8 : 2,
-                      fontSize: isMobile ? 14 : 16,
+                      fontSize: 16,
                     }}
                   />
                 </Suspense>
@@ -1439,7 +1342,7 @@ const ChapterAnalysis: React.FC = () => {
                 <div
                   style={{
                     lineHeight: isMobile ? 1.8 : 2,
-                    fontSize: isMobile ? 14 : 16,
+                    fontSize: 16,
                     whiteSpace: 'pre-wrap',
                     wordBreak: 'break-word',
                   }}
@@ -1453,8 +1356,8 @@ const ChapterAnalysis: React.FC = () => {
 
         {hasAnnotations && annotationsData && !isMobile && (
           <Card
-            style={{ width: 400, overflow: 'auto' }}
-            bodyStyle={{ padding: 0 }}
+            style={{ flex: '1 1 250px', minWidth: 0, maxHeight: '76dvh', overflow: 'auto' }}
+            styles={{ body: { padding: 0 } }}
           >
             <Suspense
               fallback={renderAnalysisInlineFallback({
@@ -1495,7 +1398,7 @@ const ChapterAnalysis: React.FC = () => {
   ]);
 
   const annotationDrawerNode = useMemo(() => {
-    if (!hasAnnotations || !annotationsData) {
+    if (!isMobile || !hasAnnotations || !annotationsData) {
       return null;
     }
 
@@ -1505,7 +1408,8 @@ const ChapterAnalysis: React.FC = () => {
         placement="right"
         onClose={() => setSidebarVisible(false)}
         open={sidebarVisible}
-        width={isMobile ? '90%' : '80%'}
+        width="min(360px, calc(100vw - 24px))"
+        styles={{ body: { padding: 0 } }}
       >
         <Suspense
           fallback={renderAnalysisInlineFallback({
@@ -1586,7 +1490,7 @@ const ChapterAnalysis: React.FC = () => {
     return (
       <div
         style={{
-          minHeight: '100vh',
+          minHeight: '60dvh',
           padding: isMobile ? '24px 12px' : '32px 16px',
           background: `linear-gradient(180deg, ${token.colorBgLayout} 0%, color-mix(in srgb, ${token.colorPrimary} 6%, ${token.colorBgLayout} 94%) 100%)`,
           display: 'flex',
@@ -1611,216 +1515,124 @@ const ChapterAnalysis: React.FC = () => {
     );
   }
 
-  const heroBackground = `linear-gradient(135deg,
-    color-mix(in srgb, ${token.colorPrimary} 74%, #6f4638 26%) 0%,
-    color-mix(in srgb, ${token.colorInfo} 26%, #18242d 74%) 100%)`;
-  const editorialInk = '#fff9f0';
-  const panelBackground = `linear-gradient(180deg,
-    color-mix(in srgb, ${token.colorBgContainer} 95%, white 5%) 0%,
-    color-mix(in srgb, ${token.colorFillAlter} 44%, ${token.colorBgContainer} 56%) 100%)`;
-  const panelBorder = `1px solid color-mix(in srgb, ${token.colorBorderSecondary} 88%, white 12%)`;
-  const summaryItems: Array<{ label: string; value: number | string; accent: string; compact?: boolean }> = [
-    { label: '章节总数', value: chapters.length, accent: editorialInk },
-    { label: '当前章节', value: selectedChapter ? `第${selectedChapter.chapter_number}章` : '未选择', accent: token.colorSuccess, compact: true },
-    { label: '标注总数', value: annotationsData?.summary.total_annotations ?? 0, accent: token.colorInfo },
-    { label: '趋势数据', value: projectQualityTrend?.items?.length ?? 0, accent: editorialInk },
+  const summaryItems = [
+    { label: '章节总数', value: chapters.length },
+    { label: '当前章节', value: selectedChapter ? `第${selectedChapter.chapter_number}章` : '未选择' },
+    { label: '标注总数', value: annotationsData?.summary.total_annotations ?? 0 },
+    { label: '趋势数据', value: projectQualityTrend?.items?.length ?? 0 },
   ];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100%', gap: 16, overflow: 'visible', paddingBottom: 24 }}>
-      <Card
-        variant="borderless"
-        style={{
-          background: heroBackground,
-          borderRadius: 28,
-          border: `1px solid color-mix(in srgb, ${token.colorBgContainer} 12%, transparent)`,
-          boxShadow: `0 26px 52px color-mix(in srgb, ${token.colorText} 20%, transparent)`,
-          overflow: 'hidden',
-          position: 'relative',
-          flexShrink: 0,
-        }}
-        styles={{ body: { padding: isMobile ? 20 : 24 } }}
-      >
-        <div style={{ position: 'absolute', top: -56, right: -28, width: 170, height: 170, borderRadius: '50%', background: 'rgba(255,255,255,0.08)', pointerEvents: 'none' }} />
-        <div style={{ position: 'absolute', bottom: -30, left: isMobile ? '56%' : '28%', width: 120, height: 120, borderRadius: '50%', background: 'rgba(255,255,255,0.05)', pointerEvents: 'none' }} />
-        <Row gutter={[24, 18]} align="middle" style={{ position: 'relative', zIndex: 1 }}>
-          <Col xs={24} lg={14}>
-            <Space direction="vertical" size={8} style={{ width: '100%' }}>
-              <Text style={{ color: 'rgba(255,255,255,0.72)', fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase' }}>
-                Analysis Deck
-              </Text>
-              <Title level={2} style={{ margin: 0, color: editorialInk, fontFamily: designDisplayFont, letterSpacing: '-0.03em' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16, paddingBottom: 24 }}>
+      <Card styles={{ body: { padding: isMobile ? 14 : '16px 20px' } }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16 }}>
+          <div style={{ display: 'flex', gap: 12, flex: '1 1 240px', alignItems: 'center', minWidth: 0 }}>
+            <div style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+              <Title level={2} style={{ margin: 0, fontSize: isMobile ? 20 : 24, fontFamily: designDisplayFont }}>
                 剧情分析
               </Title>
-              <Paragraph style={{ margin: 0, color: 'rgba(255,255,255,0.82)', fontSize: 15, lineHeight: 1.8 }}>
-                查看章节质量、记忆标注、候选稿状态和趋势数据。
-              </Paragraph>
-              <Space wrap size={[10, 10]}>
-                <Tag style={{ borderRadius: 999, paddingInline: 12, border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.08)', color: editorialInk }}>
-                  {currentProject?.title ?? '当前项目'}
-                </Tag>
-                <Tag style={{ borderRadius: 999, paddingInline: 12, border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.08)', color: editorialInk }}>
-                  {selectedChapter ? `${selectedChapter.title}` : '等待选择章节'}
-                </Tag>
-                {isMobile && (
-                  <Button
-                    icon={<UnorderedListOutlined />}
-                    onClick={() => setChapterListVisible(true)}
-                    style={{
-                      borderRadius: 999,
-                      borderColor: 'rgba(255,255,255,0.18)',
-                      background: 'rgba(255,255,255,0.08)',
-                      color: editorialInk,
-                    }}
-                  >
-                    章节列表
-                  </Button>
-                )}
-              </Space>
-            </Space>
-          </Col>
-          <Col xs={24} lg={10}>
-            <Row gutter={[12, 12]}>
-              <SummaryColumns items={summaryItems} wrap />
-            </Row>
-          </Col>
-        </Row>
-      </Card>
-
-      <Card
-        variant="borderless"
-        style={{
-          flex: '1 0 auto',
-          overflow: 'hidden',
-          background: panelBackground,
-          borderRadius: 24,
-          border: panelBorder,
-          boxShadow: `0 18px 36px color-mix(in srgb, ${token.colorText} 8%, transparent)`,
-        }}
-        styles={{ body: { height: '100%', padding: isMobile ? 16 : 20 } }}
-      >
-        <Space direction="vertical" size={16} style={{ width: '100%', height: '100%' }}>
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: isMobile ? 'flex-start' : 'center',
-              gap: 12,
-              flexDirection: isMobile ? 'column' : 'row',
-            }}
-          >
-            <Space direction="vertical" size={4}>
-              <Text style={{ fontSize: 12, letterSpacing: '0.12em', textTransform: 'uppercase', color: token.colorTextTertiary }}>
-                Quality Workspace
-              </Text>
-              <Title level={4} style={{ margin: 0, fontFamily: designDisplayFont, color: token.colorTextBase }}>
-                章节分析工作区
-              </Title>
-              <Paragraph style={{ margin: 0, color: token.colorTextSecondary }}>
-                左侧维护章节上下文，右侧集中查看质量趋势、验收摘要、正文标注和候选稿对比。
-              </Paragraph>
-            </Space>
-            {!isMobile && (
-              <Tag color="blue" style={{ borderRadius: 999, paddingInline: 12 }}>
-                选择章节后开始查看分析细节
-              </Tag>
+              <Text type="secondary">{currentProject?.title ?? '当前项目'}</Text>
+            </div>
+            {isMobile && (
+              <Button icon={<UnorderedListOutlined />} onClick={() => setChapterListVisible(true)}>
+                章节列表
+              </Button>
             )}
           </div>
+          <div style={{
+            display: 'grid', flex: '1 1 360px', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+            gap: 6, textAlign: 'center', overflowWrap: 'anywhere',
+          }}>
+            {summaryItems.map(({ label, value }) => (
+              <div key={label}>
+                <Text type="secondary" style={{ display: 'block', fontSize: 12 }}>{label}</Text>
+                <Text strong style={{ fontSize: isMobile ? 15 : 17 }}>{value}</Text>
+              </div>
+            ))}
+          </div>
+        </div>
+      </Card>
 
-          <Divider style={{ margin: 0, borderColor: token.colorBorderSecondary }} />
-      
-      <div style={{
-        flex: 1,
-        display: 'flex',
-        gap: isMobile ? 0 : 16,
-        flexDirection: isMobile ? 'column' : 'row',
-        overflow: 'hidden'
-      }}>
-        {/* 左侧章节列表 - 桌面端 */}
-        {!isMobile && (
-        <Card
-          title="章节列表"
-          style={{ width: 280, height: '100%', overflow: 'hidden', borderRadius: 20, border: `1px solid ${token.colorBorderSecondary}` }}
-          bodyStyle={{ padding: 0, height: 'calc(100% - 57px)', overflow: 'auto' }}
-        >
-          {chapterListNode}
-        </Card>
-        )}
-
-        {/* 移动端章节列表抽屉 */}
-      {isMobile && (
-        <Drawer
-          title="章节列表"
-          placement="left"
-          onClose={() => setChapterListVisible(false)}
-          open={chapterListVisible}
-          width="85%"
-          styles={{ body: { padding: 0 } }}
-        >
-          {chapterListNode}
-        </Drawer>
-        )}
-
-        {/* 右侧内容区域 */}
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
-        {!selectedChapter ? (
-          <Card
-            variant="borderless"
-            style={{
-              height: '100%',
-              borderRadius: 22,
-              background: `linear-gradient(180deg, ${token.colorBgContainer} 0%, ${token.colorFillAlter} 100%)`,
-              border: `1px dashed ${token.colorBorder}`,
-            }}
+      <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+        {isMobile ? (
+          <Drawer
+            title="章节列表"
+            placement="left"
+            onClose={() => setChapterListVisible(false)}
+            open={chapterListVisible}
+            width="min(360px, 85vw)"
+            styles={{ body: { padding: 0 } }}
           >
-            <Empty description="请先选择一个章节，再查看对应的质量分析、标注和候选稿。" style={{ marginTop: 100 }}>
-              {isMobile ? (
-                <Button type="primary" icon={<UnorderedListOutlined />} onClick={() => setChapterListVisible(true)}>
-                  打开章节列表
-                </Button>
-              ) : null}
-            </Empty>
-          </Card>
+            {chapterListNode}
+          </Drawer>
         ) : (
-          <>
-            {toolbarNode}
-
-            <Suspense
-              fallback={(
-                <div style={{ marginBottom: 16 }}>
-                  {renderAnalysisInlineFallback({
-                    eyebrow: 'Quality Trend',
-                    title: '正在加载章节质量趋势',
-                    message: '系统正在恢复质量曲线、章节维度趋势与紧凑视图，原有趋势查询和展示逻辑保持不变。',
-                    minHeight: isMobile ? 220 : 240,
-                    tags: [
-                      { label: '质量趋势', color: 'processing' },
-                      { label: '趋势曲线恢复中', color: 'cyan' },
-                      { label: '查询逻辑保持原样', color: 'green' },
-                    ],
-                  })}
-                </div>
-              )}
-            >
-              <LazyProjectQualityTrendPanel
-                trendData={projectQualityTrend}
-                loading={loading || trendLoading}
-                compact={isMobile}
-              />
-            </Suspense>
-
-            {qualityAcceptanceCardNode}
-
-            {contentAreaNode}
-
-            {annotationDrawerNode}
-            {candidateComparisonNode}
-          </>
+          <Card
+            title="章节列表"
+            size="small"
+            style={{ flex: '0 0 clamp(174px, 22%, 260px)', position: 'sticky', top: 8, overflowWrap: 'anywhere' }}
+            styles={{ body: { padding: 0, maxHeight: '72dvh', overflowY: 'auto' } }}
+          >
+            {chapterListNode}
+          </Card>
         )}
+
+        <div style={{ flex: 1, minWidth: 0 }}>
+          {!selectedChapter ? (
+            <Card
+              variant="borderless"
+              style={{
+                height: '100%',
+                borderRadius: 22,
+                background: `linear-gradient(180deg, ${token.colorBgContainer} 0%, ${token.colorFillAlter} 100%)`,
+                border: `1px dashed ${token.colorBorder}`,
+              }}
+            >
+              <Empty description="请先选择一个章节，再查看对应的质量分析、标注和候选稿。" style={{ marginTop: 100 }}>
+                {isMobile ? (
+                  <Button type="primary" icon={<UnorderedListOutlined />} onClick={() => setChapterListVisible(true)}>
+                    打开章节列表
+                  </Button>
+                ) : null}
+              </Empty>
+            </Card>
+          ) : (
+            <>
+              {toolbarNode}
+
+              <Suspense
+                fallback={(
+                  <div style={{ marginBottom: 16 }}>
+                    {renderAnalysisInlineFallback({
+                      eyebrow: 'Quality Trend',
+                      title: '正在加载章节质量趋势',
+                      message: '系统正在恢复质量曲线、章节维度趋势与紧凑视图，原有趋势查询和展示逻辑保持不变。',
+                      minHeight: isMobile ? 220 : 240,
+                      tags: [
+                        { label: '质量趋势', color: 'processing' },
+                        { label: '趋势曲线恢复中', color: 'cyan' },
+                        { label: '查询逻辑保持原样', color: 'green' },
+                      ],
+                    })}
+                  </div>
+                )}
+              >
+                <LazyProjectQualityTrendPanel
+                  trendData={projectQualityTrend}
+                  loading={loading || trendLoading}
+                  compact={isMobile}
+                />
+              </Suspense>
+
+              {qualityAcceptanceCardNode}
+
+              {contentAreaNode}
+
+              {annotationDrawerNode}
+              {candidateComparisonNode}
+            </>
+          )}
         </div>
       </div>
-        </Space>
-      </Card>
     </div>
   );
 };

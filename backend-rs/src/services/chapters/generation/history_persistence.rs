@@ -280,7 +280,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let recovered = restore(&db, "batch", &saved).await.unwrap().unwrap();
+        let snapshot = crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot(&db, "batch").await.unwrap();
+        let recovered = restore(snapshot.as_ref(), &saved).unwrap().unwrap();
         assert_eq!(recovered.content, "新正文");
         assert_eq!(load_project_current_words(&db).await, 18);
         assert_eq!(
@@ -293,7 +294,7 @@ mod tests {
         );
         saved.content = Some("用户已编辑".into());
         assert_eq!(
-            restore(&db, "batch", &saved).await.unwrap_err(),
+            restore(snapshot.as_ref(), &saved).unwrap_err(),
             crate::services::chapters::batch_generation::runtime_state::chapter_commit::CHANGED
         );
     }

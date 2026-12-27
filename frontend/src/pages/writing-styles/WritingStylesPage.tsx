@@ -29,6 +29,7 @@ import { useStore } from '../../store';
 import { writingStyleApi } from '../../services/modules/writingStyles';
 import type { WritingStyle, WritingStyleCreate, WritingStyleUpdate } from '../../types';
 import { designDisplayFont } from '../../theme/themeConfig';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 
 const { TextArea } = Input;
 const { Text, Paragraph, Title } = Typography;
@@ -47,7 +48,7 @@ export default function WritingStyles() {
 
   const { token } = theme.useToken();
 
-  const isMobile = window.innerWidth <= 768;
+  const isMobile = useMobileLayout();
   
   // 卡片网格配置
   const gridConfig = {

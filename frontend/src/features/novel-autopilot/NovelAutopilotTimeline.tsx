@@ -54,7 +54,7 @@ const TIMELINE_COLUMNS: TableProps<NovelAutopilotTimelineRow>['columns'] = [
   {
     title: '事件',
     key: 'event',
-    width: 220,
+    // 事件列吸收剩余宽度，避免宽屏按比例拉伸次数、状态和时间列。
     render: (_, row) => {
       if (row.kind === 'human_decision') {
         const label = <Text strong>人工决定</Text>;

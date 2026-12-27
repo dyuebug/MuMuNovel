@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { InfoCircleOutlined } from '@ant-design/icons';
 import { Space, Tag } from 'antd';
 import type { CSSProperties, ReactNode } from 'react';
@@ -18,8 +19,6 @@ export type StoryControlHeaderOptions = {
   style?: CSSProperties;
 };
 
-const alphaColor = (color: string, alpha: number) =>
-  `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
 
 const baseEditorialSurface = (
   toneColor: string,

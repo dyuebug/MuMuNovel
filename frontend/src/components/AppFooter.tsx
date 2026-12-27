@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { useState, useEffect, useRef } from 'react';
 import { Typography, Space, Badge, Grid, theme } from 'antd';
 import { GithubOutlined, CopyrightOutlined, HeartFilled, ClockCircleOutlined } from '@ant-design/icons';
@@ -21,7 +22,6 @@ export default function AppFooter({ sidebarWidth = 0, floating = false }: AppFoo
   const [releaseUrl, setReleaseUrl] = useState('');
   const { token } = theme.useToken();
   const { resolvedMode } = useThemeMode();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
   const editorialSurface = resolvedMode === 'dark'

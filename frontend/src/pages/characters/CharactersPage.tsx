@@ -1,4 +1,5 @@
 import { Suspense, lazy, memo, useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 import { Button, Modal, Form, Input, Select, message, Row, Col, Empty, Tabs, Divider, Typography, Space, Checkbox, theme, Card } from 'antd';
 import { ThunderboltOutlined, UserOutlined, TeamOutlined, PlusOutlined, ExportOutlined, ImportOutlined, DownloadOutlined } from '@ant-design/icons';
 import { useShallow } from 'zustand/react/shallow';
@@ -1169,7 +1170,7 @@ export default function Characters() {
 
 
 
-  const isMobile = window.innerWidth <= 768;
+  const isMobile = useMobileLayout();
 
 
 

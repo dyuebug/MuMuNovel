@@ -586,6 +586,8 @@ pub(crate) struct BatchGenerationRuntimePersistencePlan {
     pub(crate) current_retry_count: Option<i32>,
     pub(crate) error_message: Option<String>,
     pub(crate) failed_chapter_entry: Option<Value>,
+    // 与本次状态迁移一起提交。阶段检查点始终覆盖同名字段。
+    pub(super) runtime_patch: Option<Value>,
 }
 
 impl BatchGenerationRuntimePersistencePlan {
@@ -600,6 +602,7 @@ impl BatchGenerationRuntimePersistencePlan {
             current_retry_count: Some(0),
             error_message: None,
             failed_chapter_entry: None,
+            runtime_patch: None,
         }
     }
 
@@ -615,6 +618,7 @@ impl BatchGenerationRuntimePersistencePlan {
             current_retry_count: None,
             error_message: None,
             failed_chapter_entry: None,
+            runtime_patch: None,
         }
     }
 
@@ -634,6 +638,7 @@ impl BatchGenerationRuntimePersistencePlan {
             current_retry_count: Some(retry_count.max(0)),
             error_message: None,
             failed_chapter_entry: None,
+            runtime_patch: None,
         }
     }
 
@@ -652,6 +657,7 @@ impl BatchGenerationRuntimePersistencePlan {
             current_retry_count: Some(0),
             error_message: None,
             failed_chapter_entry: None,
+            runtime_patch: None,
         }
     }
 
@@ -678,6 +684,7 @@ impl BatchGenerationRuntimePersistencePlan {
             current_retry_count: Some(context.retry_count.max(0)),
             error_message: Some(task_error_message),
             failed_chapter_entry,
+            runtime_patch: None,
         }
     }
 
@@ -709,6 +716,7 @@ impl BatchGenerationRuntimePersistencePlan {
             current_retry_count: Some(context.retry_count.max(0)),
             error_message: Some(task_error_message),
             failed_chapter_entry,
+            runtime_patch: None,
         }
     }
 
@@ -747,6 +755,13 @@ impl BatchGenerationRuntimePersistencePlan {
             self.total_chapters,
         );
         if matches!(self.task_stage, BatchGenerationTaskStage::ChapterSucceeded) {
+            super::chapter_commit::verify_before_clear(
+                &transaction,
+                &task_model,
+                self.current_chapter_id.as_deref(),
+                existing_snapshot.as_ref(),
+            )
+            .await?;
             runtime_checkpoint[super::chapter_commit::KEY] = Value::Null;
             runtime_checkpoint["batch_last_completed_chapter_id"] = json!(self.current_chapter_id);
             if let Some(workflow_runtime_state) = existing_snapshot
@@ -801,7 +816,9 @@ impl BatchGenerationRuntimePersistencePlan {
             );
         }
 
-        upsert_batch_generation_runtime_snapshot(&transaction, task_id, runtime_checkpoint).await?;
+        let snapshot =
+            super::merge_batch_generation_runtime_state(self.runtime_patch, runtime_checkpoint);
+        upsert_batch_generation_runtime_snapshot(&transaction, task_id, snapshot).await?;
         transaction
             .commit()
             .await

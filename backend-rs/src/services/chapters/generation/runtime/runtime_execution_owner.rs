@@ -41,7 +41,7 @@ use crate::services::generation::execution_audit::{
     build_generation_execution_audit, GenerationExecutionAuditV1,
 };
 use crate::services::projects::story_goal::build_project_long_term_goal;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -429,16 +429,18 @@ async fn load_previous_story_runtime_snapshot(
     };
 
     let histories = generation_history::Entity::find()
+        .select_only()
+        .column(generation_history::Column::GeneratedContent)
         .filter(generation_history::Column::ChapterId.eq(Some(previous_chapter.id.clone())))
         .order_by_desc(generation_history::Column::CreatedAt)
         .order_by_desc(generation_history::Column::Id)
+        .into_tuple::<Option<String>>()
         .all(db)
         .await
         .map_err(|error| LoadGenerationContextError::Internal(error.to_string()))?;
 
-    Ok(histories.iter().find_map(|history| {
-        history
-            .generated_content
+    Ok(histories.iter().find_map(|content| {
+        content
             .as_deref()
             .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
             .and_then(|payload| generated_history_runtime_snapshot_from_payload(&payload))

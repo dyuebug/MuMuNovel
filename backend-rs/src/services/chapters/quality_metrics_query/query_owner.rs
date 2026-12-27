@@ -1,5 +1,5 @@
 use chrono::NaiveDateTime;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -25,24 +25,17 @@ pub struct ChapterAnalysisQualityFragments {
 }
 
 impl ChapterAnalysisQualityFragments {
-    fn from_resolved_source(
-        resolved_source: ResolvedQualityMetricsSource,
-        quality_metrics_history: Vec<Value>,
-    ) -> Self {
-        let quality_metrics = resolved_source.metrics;
-        let quality_metrics_summary_state =
-            build_quality_metrics_summary_state_from_history(&quality_metrics_history, "batch");
-        let quality_metrics_summary = build_quality_metrics_summary_from_state(
-            quality_metrics_summary_state.as_ref(),
-            &quality_metrics_history,
-            "batch",
-        );
-
+    fn from_resolved_source(source: ResolvedQualityMetricsSource) -> Self {
         Self {
-            quality_metrics,
-            quality_metrics_summary,
+            quality_metrics: source.metrics,
+            quality_metrics_summary: analysis_summary(&source.history),
         }
     }
+}
+
+fn analysis_summary(history: &[Value]) -> Option<Value> {
+    let state = build_quality_metrics_summary_state_from_history(history, "batch");
+    build_quality_metrics_summary_from_state(state.as_ref(), history, "batch")
 }
 
 pub struct ChapterQualityMetricsFragments {
@@ -64,17 +57,15 @@ pub struct LatestQualityMetricRecord {
 }
 
 impl ChapterQualityMetricsFragments {
-    fn from_resolved_source(
-        resolved_source: ResolvedQualityMetricsSource,
-        quality_metrics_history: Vec<Value>,
-    ) -> Self {
+    fn from_resolved_source(resolved_source: ResolvedQualityMetricsSource) -> Self {
         let generated_at = resolved_source.formatted_generated_at();
+        let quality_metrics_history = resolved_source.history;
         let latest_quality_metrics = resolved_source.metrics;
         let history_id = resolved_source.source_history_id;
         let quality_metrics_summary_state =
             build_quality_metrics_summary_state_from_history(&quality_metrics_history, "chapter");
-        let quality_metrics_history_value = (!quality_metrics_history.is_empty())
-            .then_some(Value::Array(quality_metrics_history.clone()));
+        let quality_metrics_history_value =
+            (!quality_metrics_history.is_empty()).then_some(Value::Array(quality_metrics_history));
         let fallback_quality_summary = latest_quality_metrics
             .as_ref()
             .map(|metrics| ResolvedQualityMetricsSource::build_summary(metrics, true));
@@ -158,8 +149,9 @@ impl ChapterQualityMetricsFragments {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 struct ResolvedQualityMetricsSource {
+    history: Vec<Value>,
     metrics: Option<Value>,
     source_history_id: Option<String>,
     generated_at: Option<NaiveDateTime>,
@@ -183,76 +175,42 @@ impl ResolvedQualityMetricsSource {
         histories: &[generation_history::Model],
         candidate_attempt: Option<&chapter_draft_attempt::Model>,
     ) -> Self {
+        let mut source = Self::default();
+        // 输入按时间倒序。候选指标占最新一项，只有对象能成为当前指标来源。
         if let Some(attempt) = candidate_attempt {
-            if let Some(metrics) = attempt.quality_metrics.clone().filter(Value::is_object) {
-                return Self {
-                    metrics: Some(metrics),
-                    source_history_id: Some(attempt.id.clone()),
-                    generated_at: attempt.created_at,
-                };
+            if let Some(metrics) = &attempt.quality_metrics {
+                source.history.push(metrics.clone());
+                if metrics.is_object() {
+                    source.metrics = Some(metrics.clone());
+                    source.source_history_id = Some(attempt.id.clone());
+                    source.generated_at = attempt.created_at;
+                }
             }
         }
-
-        if let Some((history, metrics_record)) = Self::latest_history_metrics(histories) {
-            return Self {
-                metrics: Some(metrics_record.metrics),
-                source_history_id: Some(history.id.clone()),
-                generated_at: metrics_record.generated_at.or(history.created_at),
+        for row in histories {
+            let Some(record) = Self::history_metrics(row.generated_content.as_deref()) else {
+                continue;
             };
+            if source.metrics.is_none() {
+                source.metrics = Some(record.metrics.clone());
+                source.source_history_id = Some(row.id.clone());
+                source.generated_at = record.generated_at.or(row.created_at);
+            }
+            source.history.push(record.metrics);
+            if source.history.len() == MAX_CHAPTER_QUALITY_METRICS_HISTORY {
+                break;
+            }
         }
-
-        Self {
-            metrics: None,
-            source_history_id: None,
-            generated_at: None,
-        }
+        source.history.reverse();
+        source
     }
 
-    fn latest_history_metrics(
-        histories: &[generation_history::Model],
-    ) -> Option<(&generation_history::Model, HistoryQualityMetricsRecord)> {
-        histories.iter().find_map(|history| {
-            Self::history_metrics(history).map(|metrics_record| (history, metrics_record))
+    fn history_metrics(content: Option<&str>) -> Option<HistoryQualityMetricsRecord> {
+        let payload: Value = serde_json::from_str(content?).ok()?;
+        Some(HistoryQualityMetricsRecord {
+            metrics: normalize_generated_history_quality_metrics(&payload)?,
+            generated_at: parse_history_quality_generated_at(&payload),
         })
-    }
-
-    fn history_metrics(history: &generation_history::Model) -> Option<HistoryQualityMetricsRecord> {
-        history.generated_content.as_ref().and_then(|content| {
-            serde_json::from_str::<Value>(content)
-                .ok()
-                .and_then(|payload| {
-                    normalize_generated_history_quality_metrics(&payload).map(|metrics| {
-                        HistoryQualityMetricsRecord {
-                            metrics,
-                            generated_at: parse_history_quality_generated_at(&payload),
-                        }
-                    })
-                })
-        })
-    }
-
-    fn collect_quality_metrics_history(
-        histories: &[generation_history::Model],
-        candidate_attempt: Option<&chapter_draft_attempt::Model>,
-    ) -> Vec<Value> {
-        let mut quality_metrics_history = histories
-            .iter()
-            .rev()
-            .filter_map(|history| Self::history_metrics(history).map(|record| record.metrics))
-            .collect::<Vec<_>>();
-
-        if let Some(candidate_metrics) =
-            candidate_attempt.and_then(|attempt| attempt.quality_metrics.clone())
-        {
-            quality_metrics_history.push(candidate_metrics);
-        }
-
-        if quality_metrics_history.len() > MAX_CHAPTER_QUALITY_METRICS_HISTORY {
-            quality_metrics_history = quality_metrics_history
-                .split_off(quality_metrics_history.len() - MAX_CHAPTER_QUALITY_METRICS_HISTORY);
-        }
-
-        quality_metrics_history
     }
 
     fn build_summary(metrics: &Value, include_runtime_context: bool) -> Value {
@@ -298,23 +256,72 @@ pub fn build_chapter_analysis_quality_fragments(
     histories: &[generation_history::Model],
     candidate_attempt: Option<&chapter_draft_attempt::Model>,
 ) -> ChapterAnalysisQualityFragments {
-    let quality_metrics_history =
-        ResolvedQualityMetricsSource::collect_quality_metrics_history(histories, candidate_attempt);
-
-    ChapterAnalysisQualityFragments::from_resolved_source(
-        ResolvedQualityMetricsSource::resolve(histories, candidate_attempt),
-        quality_metrics_history,
-    )
+    ChapterAnalysisQualityFragments::from_resolved_source(ResolvedQualityMetricsSource::resolve(
+        histories,
+        candidate_attempt,
+    ))
 }
 
 pub fn build_chapter_quality_metrics_fragments(
     histories: &[generation_history::Model],
     candidate_attempt: Option<&chapter_draft_attempt::Model>,
 ) -> ChapterQualityMetricsFragments {
-    ChapterQualityMetricsFragments::from_resolved_source(
-        ResolvedQualityMetricsSource::resolve(histories, candidate_attempt),
-        ResolvedQualityMetricsSource::collect_quality_metrics_history(histories, candidate_attempt),
-    )
+    ChapterQualityMetricsFragments::from_resolved_source(ResolvedQualityMetricsSource::resolve(
+        histories,
+        candidate_attempt,
+    ))
+}
+
+/// 单章和批量使用相同的历史窗口，先按章节和记录数截断，再忽略没有指标的记录。
+pub(crate) async fn load_recent_chapter_quality_summaries(
+    db: &DatabaseConnection,
+    project_id: &str,
+    before_chapter_number: i32,
+    source: &str,
+) -> Result<Vec<Value>, String> {
+    if before_chapter_number <= 1 {
+        return Ok(Vec::new());
+    }
+    let ids = chapter::Entity::find()
+        .select_only()
+        .column(chapter::Column::Id)
+        .filter(chapter::Column::ProjectId.eq(project_id))
+        .filter(chapter::Column::ChapterNumber.lt(before_chapter_number))
+        .order_by_desc(chapter::Column::ChapterNumber)
+        .limit(3)
+        .into_tuple::<String>()
+        .all(db)
+        .await
+        .map_err(|error| {
+            format!("load previous chapters for {source} story repair failed: {error}")
+        })?;
+
+    let mut summaries = Vec::new();
+    for id in ids {
+        let contents = generation_history::Entity::find()
+            .select_only()
+            .column(generation_history::Column::GeneratedContent)
+            .filter(generation_history::Column::ChapterId.eq(id))
+            .order_by_desc(generation_history::Column::CreatedAt)
+            .limit(30)
+            .into_tuple::<Option<String>>()
+            .all(db)
+            .await
+            .map_err(|error| {
+                format!("load generation histories for {source} story repair failed: {error}")
+            })?;
+        let mut history = contents
+            .iter()
+            .filter_map(|content| ResolvedQualityMetricsSource::history_metrics(content.as_deref()))
+            .take(MAX_CHAPTER_QUALITY_METRICS_HISTORY)
+            .map(|record| record.metrics)
+            .collect::<Vec<_>>();
+        history.reverse();
+        if let Some(summary) = analysis_summary(&history) {
+            summaries.push(summary);
+        }
+    }
+    Ok(summaries)
 }
 
 pub async fn load_latest_quality_metric_records_for_chapter_ids(
@@ -330,23 +337,27 @@ pub async fn load_latest_quality_metric_records_for_chapter_ids(
         return Ok(HashMap::new());
     }
 
+    let chapter_count = normalized_ids.len();
     let histories = generation_history::Entity::find()
-        .filter(generation_history::Column::ChapterId.is_in(normalized_ids.clone()))
+        .select_only()
+        .column(generation_history::Column::ChapterId)
+        .column(generation_history::Column::Id)
+        .column(generation_history::Column::GeneratedContent)
+        .column(generation_history::Column::CreatedAt)
+        .filter(generation_history::Column::ChapterId.is_in(normalized_ids))
         .order_by_desc(generation_history::Column::CreatedAt)
         .order_by_desc(generation_history::Column::Id)
+        .into_tuple::<(String, String, Option<String>, Option<NaiveDateTime>)>()
         .all(db)
         .await
         .map_err(|error| error.to_string())?;
 
     let mut records_by_chapter = HashMap::new();
-    for history in histories {
-        let Some(chapter_id) = history.chapter_id.clone() else {
-            continue;
-        };
+    for (chapter_id, history_id, content, created_at) in histories {
         if records_by_chapter.contains_key(&chapter_id) {
             continue;
         }
-        let Some(record) = ResolvedQualityMetricsSource::history_metrics(&history) else {
+        let Some(record) = ResolvedQualityMetricsSource::history_metrics(content.as_deref()) else {
             continue;
         };
         records_by_chapter.insert(
@@ -354,15 +365,15 @@ pub async fn load_latest_quality_metric_records_for_chapter_ids(
             LatestQualityMetricRecord {
                 chapter_id,
                 latest_quality_metrics: record.metrics,
-                history_id: history.id,
+                history_id,
                 generated_at: record
                     .generated_at
-                    .or(history.created_at)
+                    .or(created_at)
                     .map(|value| value.format("%Y-%m-%dT%H:%M:%S").to_string()),
-                generated_at_dt: record.generated_at.or(history.created_at),
+                generated_at_dt: record.generated_at.or(created_at),
             },
         );
-        if records_by_chapter.len() >= normalized_ids.len() {
+        if records_by_chapter.len() >= chapter_count {
             break;
         }
     }
@@ -667,6 +678,82 @@ mod tests {
                     .expect("test datetime should parse"),
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn recent_repair_summary_limits_chapters_before_skipping_sparse_history() {
+        use crate::models::chapter;
+        use crate::services::chapters::generation::runtime::story_repair_quality_context_owner::load_recent_batch_story_repair_quality_summary as recent;
+        use crate::services::chapters::test_support::prerequisite_test_chapter;
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let backend = db.get_database_backend();
+        let schema = Schema::new(backend);
+        for table in [
+            schema.create_table_from_entity(chapter::Entity),
+            schema.create_table_from_entity(generation_history::Entity),
+        ] {
+            db.execute(backend.build(&table)).await.unwrap();
+        }
+        for number in 1..=5 {
+            let chapter = prerequisite_test_chapter(number, Some("正文"));
+            chapter::Entity::insert(chapter.clone().into_active_model())
+                .exec(&db)
+                .await
+                .unwrap();
+            let mut row = history(
+                &format!("history-{number}"),
+                Some(json!({"overall_score":60+number*5})),
+            );
+            row.chapter_id = Some(chapter.id);
+            generation_history::Entity::insert(row.into_active_model())
+                .exec(&db)
+                .await
+                .unwrap();
+        }
+        // 第 3 章唯一有效记录排在第 31 条，不能回填它，也不能改用第 1 章。
+        for i in 0..30 {
+            let mut row = history(&format!("sparse-{i}"), None);
+            row.chapter_id = Some("chapter-3".into());
+            row.created_at = row.created_at.map(|t| t + chrono::Duration::seconds(i + 1));
+            generation_history::Entity::insert(row.into_active_model())
+                .exec(&db)
+                .await
+                .unwrap();
+        }
+        assert!(recent(&db, "project-1", 1).await.unwrap().is_none());
+        assert!(recent(&db, "foreign", 5).await.unwrap().is_none());
+        let summary = recent(&db, "project-1", 5).await.unwrap().unwrap();
+        assert_eq!(summary["chapter_count"], 2);
+        assert_eq!(summary["overall_score"].as_f64(), Some(80.0));
+        assert_eq!(summary["overall_score_delta"].as_f64(), Some(10.0));
+    }
+
+    #[test]
+    fn quality_history_keeps_newest_valid_metrics_in_chronological_order_with_candidate_last() {
+        let mut rows = (1..=25)
+            .rev()
+            .map(|n| history(&format!("row-{n}"), Some(json!({"overall_score":n}))))
+            .collect::<Vec<_>>();
+        rows.insert(1, history("empty", None));
+        rows[2].generated_content = Some("{invalid".into());
+        let candidate = build_attempt(Some(json!({"overall_score":99})));
+        let fragments = build_chapter_quality_metrics_fragments(&rows, Some(&candidate));
+        let history = fragments.quality_metrics_history.unwrap();
+        let scores = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["overall_score"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(scores, (6..=23).chain([25, 99]).collect::<Vec<_>>());
+        assert_eq!(fragments.history_id.as_deref(), Some("attempt-1"));
+        let fallback = build_chapter_quality_metrics_fragments(&rows, None);
+        assert_eq!(fallback.history_id.as_deref(), Some("row-25"));
+        assert_eq!(
+            fallback.quality_metrics_history.unwrap()[0]["overall_score"],
+            5
+        );
     }
 
     fn quality_metrics() -> Value {

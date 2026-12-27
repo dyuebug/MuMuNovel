@@ -1,3 +1,4 @@
+import { fetchApi } from '../../../services/core/httpClient';
 import { useMobileLayout } from '../../../hooks/useMobileLayout';
 /**
  * 章节阅读器组件
@@ -101,26 +102,31 @@ export default function ChapterReader({
   // 移动端检测
   const isMobile = useMobileLayout();
 
-  // 响应式检测
-  // 获取章节导航信息
   useEffect(() => {
-    if (visible && chapter?.id) {
-      setLoading(true);
-      fetch(`/api/chapters/${chapter.id}/navigation`)
-        .then(res => {
-          if (!res.ok) throw new Error('获取导航失败');
-          return res.json();
-        })
-        .then(data => {
-          setNavigation(data);
-          setLoading(false);
-        })
-        .catch(err => {
-          console.error('获取导航信息失败:', err);
-          message.error('获取章节导航信息失败');
-          setLoading(false);
-        });
+    setNavigation(null);
+    if (!visible || !chapter?.id) {
+      setLoading(false);
+      return;
     }
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    fetchApi(`/chapters/${chapter.id}/navigation`, { signal })
+      .then(response => {
+        if (!response.ok) throw new Error('获取导航失败');
+        return response.json();
+      })
+      .then((data: NavigationInfo) => {
+        if (!signal.aborted) setNavigation(data);
+      })
+      .catch(() => {
+        if (!signal.aborted) message.error('获取章节导航信息失败');
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [visible, chapter?.id]);
 
   // 保存设置变更

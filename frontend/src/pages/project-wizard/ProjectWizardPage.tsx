@@ -1,3 +1,4 @@
+import { fetchApi } from '../../services/core/httpClient';
 import { alphaColor } from '../../theme/alphaColor';
 import { useMobileLayout } from '../../hooks/useMobileLayout';
 import { useState, useEffect, useRef, useCallback } from 'react';
@@ -146,8 +147,7 @@ export default function ProjectWizardNew() {
   const handleResumeGeneration = async (projectId: string, signal?: AbortSignal) => {
     const requestId = beginResumeRequest();
     try {
-      const response = await fetch(`/api/projects/${projectId}`, {
-        credentials: 'include',
+      const response = await fetchApi(`/projects/${projectId}`, {
         signal,
       });
       if (!isResumeRequestActive(requestId)) {

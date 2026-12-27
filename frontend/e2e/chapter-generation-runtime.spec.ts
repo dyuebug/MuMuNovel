@@ -118,6 +118,50 @@ test.describe('chapter generation runtime', () => {
     });
   }
 
+  test('a completed task cannot publish another project’s chapter', async () => {
+    const runtime = buildRuntimePort({ chapterContent: '旧项目', streamEvents: [] });
+    const contents: string[] = [];
+    const run = await startChapterGenerationWorkflow({
+      chapterId: 'chapter', projectId: 'project-2', onProgress: value => contents.push(value),
+      refreshGenerationData: async () => undefined,
+    }, runtime.port);
+    await expect(run.completion).rejects.toThrow('Unexpected project');
+    expect(contents).toEqual([]);
+    expect(runtime.getRefreshCount()).toBe(0);
+  });
+
+  test('late poll and reconnected stream cannot regress progress or announce completion early', async () => {
+    const { port } = buildRuntimePort({ chapterContent: '已保存', streamEvents: [] });
+    let polls = 0;
+    let released = 0;
+    let subscriptions = 0;
+    const progress: number[] = [];
+    port.fetchStream = async () => {
+      if (++subscriptions === 1) {
+        return new Response(new ReadableStream({ cancel: () => { released += 1; } }), { status: 503 });
+      }
+      return createSseResponse([
+        { type: 'progress', progress: 86 },
+        { type: 'progress', progress: 20 },
+        { type: 'progress', progress: 100 },
+      ]);
+    };
+    port.wait = () => new Promise(resolve => setTimeout(resolve, 5));
+    port.getTaskStatus = async () => ({
+      batch_id: 'task-1', status: ++polls < 3 ? 'running' : 'completed', total: 1, completed: 0,
+    });
+    const run = await startChapterGenerationWorkflow({
+      chapterId: 'chapter', refreshGenerationData: async () => undefined,
+      onProgressUpdate: (_, percent) => progress.push(percent),
+    }, port);
+    await expect(run.completion).resolves.toMatchObject({ content: '已保存' });
+    expect(released).toBe(1);
+    expect(progress).toContain(86);
+    expect(progress).toEqual([...progress].sort((a, b) => a - b));
+    expect(progress.filter(value => value === 100)).toHaveLength(1);
+    expect(progress.at(-1)).toBe(100);
+  });
+
   test('returns persisted chapter content and analysis task after terminal completion', async () => {
     const runtime = buildRuntimePort({
       chapterContent: '正式章节正文',
@@ -219,4 +263,29 @@ test('only an unchanged editor advances to the persisted generation revision', a
   expect(generatedEditorPatch({ ...base, id: 'other' }, draft, result)).toBeUndefined();
   expect(generatedEditorPatch(base, draft, { ...result, savedChapter: undefined })).toBeUndefined();
   expect(generatedEditorPatch(base, draft, { ...result, content_source: 'candidate_draft' })).toEqual({ content: '新正文' });
+});
+
+test('chapter GET and POST streams use the configured API origin and propagate cancellation', async ({ page }) => {
+  await page.goto('/src/services/core/httpClient.ts');
+  const requests = await page.evaluate(async () => {
+    const load = (path: string) => import(path);
+    const { api } = await load('/src/services/core/httpClient.ts');
+    const { defaultChapterGenerationRuntimePort: port } = await load('/src/features/chapters/workflows/generationRuntimeAdapter.ts');
+    const { ssePost } = await load('/src/utils/sseClient.ts');
+    api.defaults.baseURL = 'https://api.example.invalid/prefix/api/';
+    const calls: Request[] = [];
+    window.fetch = async (input, init) => {
+      calls.push(new Request(input, init));
+      return new Response('data: {"type":"done"}\n\n', { status: 200 });
+    };
+    const controller = new AbortController();
+    await port.fetchStream('/api/chapters/batch-generate/task-1/stream', { signal: controller.signal });
+    controller.abort();
+    await ssePost('/api/chapters/1/partial-regenerate-stream', {});
+    return calls.map(request => [request.url, request.credentials, request.method, request.signal.aborted]);
+  });
+  expect(requests).toEqual([
+    ['https://api.example.invalid/prefix/api/chapters/batch-generate/task-1/stream', 'include', 'GET', true],
+    ['https://api.example.invalid/prefix/api/chapters/1/partial-regenerate-stream', 'include', 'POST', true],
+  ]);
 });

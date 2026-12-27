@@ -1,4 +1,5 @@
 import { alphaColor } from '../../theme/alphaColor';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Card,
@@ -82,7 +83,7 @@ export default function PromptTemplates() {
     [],
   );
 
-  const isMobile = window.innerWidth <= 768;
+  const isMobile = useMobileLayout();
   const isDark = resolvedMode === 'dark';
   const editorialInk = '#f7f1e8';
   const pageBackground = `linear-gradient(180deg, ${alphaColor(token.colorPrimary, 0.05)} 0%, ${token.colorBgLayout} 32%, ${token.colorBgLayout} 100%)`;

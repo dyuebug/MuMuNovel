@@ -33,7 +33,7 @@ const sharedComponents: ThemeConfig['components'] = {
     contentFontSize: 14,
     contentFontSizeLG: 15,
     fontWeight: 600,
-    primaryShadow: '0 18px 32px color-mix(in srgb, #cc785c 34%, transparent)',
+    primaryShadow: '0 3px 8px color-mix(in srgb, #cc785c 18%, transparent)',
   },
   Card: {
     borderRadiusLG: 20,
@@ -66,6 +66,8 @@ const sharedComponents: ThemeConfig['components'] = {
   Menu: {
     itemBorderRadius: 14,
     itemHeight: 40,
+    darkItemSelectedBg: '#94462f',
+    darkGroupTitleColor: '#bcb2a8',
     itemSelectedBg: '#efe9de',
     itemSelectedColor: '#141413',
     itemHoverColor: '#141413',

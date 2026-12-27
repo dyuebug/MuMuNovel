@@ -1,15 +1,14 @@
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-use crate::models::{chapter, generation_history};
 use crate::services::chapters::generation::execution_contract::SingleChapterGenerationCompatOptions;
 use crate::services::chapters::generation::prompt::{
     resolve_adaptive_quality_gate_profile, resolve_metric_threshold_adjustments,
     resolve_quality_weight_profile,
 };
 use crate::services::chapters::generation::runtime::quality_runtime_context_owner::manual_review_label_from_quality_context;
-use crate::services::chapters::quality_metrics_query::build_chapter_analysis_quality_fragments;
+use crate::services::chapters::quality_metrics_query::load_recent_chapter_quality_summaries;
 
 const MANUAL_REQUEST_SOURCE: &str = "manual_request";
 const MANUAL_REQUEST_SOURCE_LABEL: &str = "Manual request";
@@ -88,23 +87,22 @@ pub(crate) fn restore_story_repair_payload_from_quality_context(
         latest_quality_metrics,
     );
 
-    let mut payload = serde_json::Map::new();
-    if let Some(summary) = guidance.get("summary").cloned() {
-        payload.insert("summary".to_string(), summary);
-    }
-    if let Some(repair_targets) = merged_guidance
-        .as_ref()
-        .and_then(|guidance| guidance.get("repair_targets").cloned())
-    {
-        payload.insert("repair_targets".to_string(), repair_targets);
-    }
-    if let Some(preserve_strengths) = merged_guidance
-        .as_ref()
-        .and_then(|guidance| guidance.get("preserve_strengths").cloned())
-    {
-        payload.insert("preserve_strengths".to_string(), preserve_strengths);
-    }
+    repair_payload(&guidance, merged_guidance.as_ref())
+}
 
+fn repair_payload(
+    guidance: &serde_json::Map<String, Value>,
+    merged: Option<&serde_json::Map<String, Value>>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut payload = serde_json::Map::new();
+    if let Some(summary) = guidance.get("summary") {
+        payload.insert("summary".into(), summary.clone());
+    }
+    for field in ["repair_targets", "preserve_strengths"] {
+        if let Some(value) = merged.and_then(|map| map.get(field)) {
+            payload.insert(field.into(), value.clone());
+        }
+    }
     (!payload.is_empty()).then_some(payload)
 }
 
@@ -113,42 +111,9 @@ pub(crate) async fn load_recent_batch_story_repair_quality_summary(
     project_id: &str,
     before_chapter_number: i32,
 ) -> Result<Option<Value>, String> {
-    if before_chapter_number <= 1 {
-        return Ok(None);
-    }
-
-    let previous_chapters = chapter::Entity::find()
-        .filter(chapter::Column::ProjectId.eq(project_id))
-        .filter(chapter::Column::ChapterNumber.lt(before_chapter_number))
-        .order_by_desc(chapter::Column::ChapterNumber)
-        .limit(3)
-        .all(db)
-        .await
-        .map_err(|error| {
-            format!("load previous chapters for batch story repair failed: {error}")
-        })?;
-
-    if previous_chapters.is_empty() {
-        return Ok(None);
-    }
-
-    let mut summaries = Vec::new();
-    for previous_chapter in previous_chapters {
-        let histories = generation_history::Entity::find()
-            .filter(generation_history::Column::ChapterId.eq(Some(previous_chapter.id.clone())))
-            .order_by_desc(generation_history::Column::CreatedAt)
-            .limit(30)
-            .all(db)
-            .await
-            .map_err(|error| {
-                format!("load generation histories for batch story repair failed: {error}")
-            })?;
-        let quality_fragments = build_chapter_analysis_quality_fragments(&histories, None);
-        if let Some(summary) = quality_fragments.quality_metrics_summary {
-            summaries.push(summary);
-        }
-    }
-
+    let summaries =
+        load_recent_chapter_quality_summaries(db, project_id, before_chapter_number, "batch")
+            .await?;
     Ok(aggregate_story_repair_quality_summaries(
         &summaries, "batch",
     ))
@@ -169,10 +134,7 @@ pub(crate) fn restore_active_story_repair_payload_from_quality_context(
         quality_metrics_summary,
         latest_quality_metrics,
     );
-    let payload = restore_story_repair_payload_from_quality_context(
-        quality_metrics_summary,
-        latest_quality_metrics,
-    )?;
+    let payload = repair_payload(&guidance, merged_guidance.as_ref())?;
     let quality_gate = reconciled_quality_gate_from_quality_context(
         quality_metrics_summary,
         latest_quality_metrics,

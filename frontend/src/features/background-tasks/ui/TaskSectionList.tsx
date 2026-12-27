@@ -1,3 +1,4 @@
+import { alphaColor } from '../../../theme/alphaColor';
 import { Empty, List, Progress, Space, Tag, Typography, theme } from 'antd';
 import type { TrackedBackgroundTask } from '../../../store/backgroundTasks';
 import type { BackgroundTaskSection } from '../model/selectors';
@@ -41,7 +42,6 @@ export const TaskSectionList = (props: {
     onRemove,
   } = props;
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
 
   const getSectionAccentStyles = (accent: BackgroundTaskSection['accent']) => {
     if (accent === 'current') {

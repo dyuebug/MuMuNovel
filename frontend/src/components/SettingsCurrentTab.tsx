@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Suspense } from 'react';
 import { Alert, Button, Card, Col, Form, Input, InputNumber, Radio, Row, Segmented, Select, Slider, Space, Switch, Tag, Typography, theme } from 'antd';
@@ -8,8 +9,6 @@ import { renderCompactSettingHint } from './storyCreationCommonUi';
 
 const { Text } = Typography;
 const { TextArea } = Input;
-const alphaColor = (color: string, alpha: number) =>
-  `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
 
 export default function SettingsCurrentTab(props: any) {
   const { token } = theme.useToken();

@@ -1,3 +1,4 @@
+import { fetchApi } from '../../../services/core/httpClient';
 import { chapterApi } from '../../../services/modules/chapters';
 import { claimBackgroundTaskPolling, releaseBackgroundTaskPolling } from '../../background-tasks/commands';
 import { getTrackedChapterTaskCancellationMessage } from '../../background-tasks/queries';
@@ -34,7 +35,7 @@ export const defaultChapterGenerationRuntimePort = createChapterGenerationRuntim
   ),
   getChapter: chapterApi.getChapter,
   getCandidateDraft: chapterApi.getCandidateDraft,
-  fetchStream: (url, init) => fetch(url, init),
+  fetchStream: fetchApi,
   wait: (milliseconds) => new Promise((resolve) => window.setTimeout(resolve, milliseconds)),
   getTrackedCancellationMessage: getTrackedChapterTaskCancellationMessage,
   scheduleRefresh: scheduleNonUrgentGenerationDataRefresh,

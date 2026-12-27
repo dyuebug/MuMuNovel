@@ -1,3 +1,4 @@
+import { alphaColor } from '../../../theme/alphaColor';
 import { Segmented, Space, Tag, Typography, theme } from 'antd';
 import type { TaskFilter } from '../model/selectors';
 import type { BackgroundTaskCenterSummary } from '../model/summary';
@@ -14,7 +15,6 @@ export const TaskSummaryBar = (props: {
 }) => {
   const { focusProjectId, taskFilter, filterOptions, onChangeFilter, summary, activeCount } = props;
   const { token } = theme.useToken();
-  const alphaColor = (color: string, alpha: number) => `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
   const summaryFocus = summary.failedTaskCount > 0
     ? {
         title: '先处理失败与可恢复任务',

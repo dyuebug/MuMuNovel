@@ -1,3 +1,4 @@
+import { alphaColor } from '../theme/alphaColor';
 import { useState, useEffect, useCallback } from 'react';
 import { Card, Button, Modal, Form, Select, InputNumber, Input, message, Progress, Tag, Space, Divider, Typography, theme } from 'antd';
 import { EditOutlined, PlusOutlined, DeleteOutlined, TrophyOutlined } from '@ant-design/icons';
@@ -45,8 +46,6 @@ export const CharacterCareerCard: React.FC<Props> = ({
     onUpdate
 }) => {
     const { token } = theme.useToken();
-    const alphaColor = (color: string, alpha: number) =>
-        `color-mix(in srgb, ${color} ${(alpha * 100).toFixed(0)}%, transparent)`;
     const [mainCareer, setMainCareer] = useState<CareerDetail | null>(null);
     const [subCareers, setSubCareers] = useState<CareerDetail[]>([]);
     const [allCareers, setAllCareers] = useState<Career[]>([]);

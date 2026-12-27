@@ -1,8 +1,7 @@
-import SummaryColumns from '../../components/SummaryColumns';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { isAnalysisTaskRetrying } from '../../utils/analysisTasks';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Card, Alert, Button, Space, Switch, Drawer, message, Progress, theme, Typography, Row, Col, Tag } from 'antd';
+import { Alert, Button, Space, Switch, Drawer, message, Progress, theme, Typography } from 'antd';
 import {
   ArrowLeftOutlined,
   EyeOutlined,
@@ -26,8 +25,9 @@ import InlineDeferredPanel from '../../components/InlineDeferredPanel';
 import MemorySidebar from '../../components/MemorySidebar';
 import { designDisplayFont } from '../../theme/themeConfig';
 import { getApiErrorMessage } from '../../utils/httpError';
+import { useMobileLayout } from '../../hooks/useMobileLayout';
 
-const { Title, Paragraph, Text } = Typography;
+const { Title, Text } = Typography;
 const CHAPTER_ANALYSIS_POLL_INTERVAL_MS = 2000;
 const CHAPTER_ANALYSIS_POLL_TIMEOUT_MS = 16 * 60 * 1000;
 let nextChapterReaderPollingOwnerId = 0;
@@ -104,7 +104,7 @@ const ChapterReader: React.FC = () => {
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [navigation, setNavigation] = useState<NavigationData | null>(null);
-  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768);
+  const isMobile = useMobileLayout();
   const stopAnalysisPollingRuntimeRef = useRef<(() => void) | null>(null);
   const analysisPollingTaskIdRef = useRef<string | null>(null);
   const analysisPollingOwnerIdRef = useRef<string | null>(null);
@@ -348,17 +348,6 @@ const ChapterReader: React.FC = () => {
   }, [analyzing]);
 
   useEffect(() => {
-    const handleResize = () => {
-      setIsMobile(window.innerWidth < 768);
-    };
-
-    window.addEventListener('resize', handleResize);
-    return () => {
-      window.removeEventListener('resize', handleResize);
-    };
-  }, []);
-
-  useEffect(() => {
     if (chapterId) {
       void loadChapterData();
     }
@@ -440,7 +429,7 @@ const ChapterReader: React.FC = () => {
     return (
       <div
         style={{
-          minHeight: '100vh',
+          minHeight: '100dvh',
           padding: isMobile ? '24px 12px' : '32px 16px',
           background: `linear-gradient(180deg, ${token.colorBgLayout} 0%, color-mix(in srgb, ${token.colorPrimary} 6%, ${token.colorBgLayout} 94%) 100%)`,
           display: 'flex',
@@ -484,309 +473,164 @@ const ChapterReader: React.FC = () => {
   const annotationItems = annotationsData?.annotations ?? [];
   const hasAnnotations = annotationItems.length > 0;
   const desktopSidebarVisible = Boolean(hasAnnotations && !isMobile);
-  const heroBackground = `linear-gradient(135deg,
-    color-mix(in srgb, ${token.colorPrimary} 70%, #6f4737 30%) 0%,
-    color-mix(in srgb, ${token.colorInfo} 24%, #162129 76%) 100%)`;
-  const editorialInk = '#fff9f0';
-  const actionButtonStyle = {
-    borderRadius: 999,
-    height: 40,
-    paddingInline: 14,
-    borderColor: 'rgba(255,255,255,0.18)',
-    background: 'rgba(255,255,255,0.08)',
-    color: editorialInk,
-    boxShadow: 'none',
-  } as const;
-  const panelBackground = `linear-gradient(180deg,
-    color-mix(in srgb, ${token.colorBgContainer} 95%, white 5%) 0%,
-    color-mix(in srgb, ${token.colorFillAlter} 44%, ${token.colorBgContainer} 56%) 100%)`;
-  const panelBorder = `1px solid color-mix(in srgb, ${token.colorBorderSecondary} 88%, white 12%)`;
-  const annotationSummaryItems = annotationsData ? [
-    { label: '标注总数', value: annotationsData.summary.total_annotations, accent: editorialInk },
-    { label: '钩子', value: annotationsData.summary.hooks, accent: token.colorSuccess },
-    { label: '伏笔', value: annotationsData.summary.foreshadows, accent: token.colorInfo },
-    { label: '情节点', value: annotationsData.summary.plot_points, accent: editorialInk },
-  ] : [
-    { label: '标注总数', value: 0, accent: editorialInk },
-    { label: '钩子', value: 0, accent: token.colorSuccess },
-    { label: '伏笔', value: 0, accent: token.colorInfo },
-    { label: '情节点', value: 0, accent: editorialInk },
-  ];
-  return (
-    <div style={{ height: '100dvh', minHeight: '100vh', display: 'flex', flexDirection: 'column', gap: 16, overflow: 'hidden', padding: isMobile ? 12 : 16 }}>
-      <Card
-        variant="borderless"
-        style={{
-          background: heroBackground,
-          borderRadius: 28,
-          border: `1px solid color-mix(in srgb, ${token.colorBgContainer} 12%, transparent)`,
-          boxShadow: `0 26px 52px color-mix(in srgb, ${token.colorText} 20%, transparent)`,
-          overflow: 'hidden',
-          position: 'relative',
-        }}
-        styles={{ body: { padding: isMobile ? 20 : 24 } }}
-      >
-        <div style={{ position: 'absolute', top: -56, right: -30, width: 170, height: 170, borderRadius: '50%', background: 'rgba(255,255,255,0.08)', pointerEvents: 'none' }} />
-        <div style={{ position: 'absolute', bottom: -30, left: isMobile ? '56%' : '26%', width: 120, height: 120, borderRadius: '50%', background: 'rgba(255,255,255,0.05)', pointerEvents: 'none' }} />
-        <Row gutter={[24, 18]} align="middle" style={{ position: 'relative', zIndex: 1 }}>
-          <Col xs={24} lg={15}>
-            <Space direction="vertical" size={8} style={{ width: '100%' }}>
-              <Text style={{ color: 'rgba(255,255,255,0.72)', fontSize: 11, letterSpacing: '0.18em', textTransform: 'uppercase' }}>
-                Reading Desk
-              </Text>
-              <Title level={2} style={{ margin: 0, color: editorialInk, fontFamily: designDisplayFont, letterSpacing: '-0.03em' }}>
-                第{chapter.chapter_number}章 · {chapter.title}
-              </Title>
-              <Paragraph style={{ margin: 0, color: 'rgba(255,255,255,0.82)', fontSize: 15, lineHeight: 1.8 }}>
-                这里是沉浸式阅读与标注回看工作台。你可以直接阅读正文、检查章节分析记忆点，并在需要时快速切换上下章或重新触发分析。
-              </Paragraph>
-              <Space wrap size={[10, 10]}>
-                <Tag style={{ borderRadius: 999, paddingInline: 12, border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.08)', color: editorialInk }}>
-                  {chapter.word_count} 字
-                </Tag>
-                <Tag style={{ borderRadius: 999, paddingInline: 12, border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.08)', color: editorialInk }}>
-                  {hasAnnotations ? '已生成记忆标注' : '暂无分析标注'}
-                </Tag>
-                {navigation?.current && (
-                  <Tag style={{ borderRadius: 999, paddingInline: 12, border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(255,255,255,0.08)', color: editorialInk }}>
-                    Chapter {navigation.current.chapter_number}
-                  </Tag>
-                )}
-              </Space>
-            </Space>
-          </Col>
-          <Col xs={24} lg={9}>
-            <Row gutter={[12, 12]}>
-              <SummaryColumns items={annotationSummaryItems} />
-            </Row>
-          </Col>
-        </Row>
+  const toolbarButtonStyle = isMobile ? { paddingInline: 9 } : undefined;
+  const pageButtonStyle: React.CSSProperties = {
+    minWidth: 0,
+    height: 'auto',
+    paddingBlock: 8,
+    whiteSpace: 'normal',
+    overflowWrap: 'anywhere',
+  };
+  const sidebar = (
+    <MemorySidebar
+      annotations={annotationItems}
+      activeAnnotationId={activeAnnotationId}
+      scrollToAnnotation={activeAnnotationId}
+      onAnnotationClick={(annotation) => {
+        setActiveAnnotationId(annotation.id);
+        setShowAnnotations(true);
+        setSidebarVisible(false);
+      }}
+    />
+  );
 
-        <Space wrap size={[10, 10]} style={{ marginTop: 20, position: 'relative', zIndex: 1 }}>
-          <Button icon={<ArrowLeftOutlined />} onClick={handleBackClick} style={actionButtonStyle}>
-            返回
-          </Button>
+  return (
+    <div style={{
+      height: '100dvh', display: 'flex', flexDirection: 'column', overflow: 'auto',
+      color: token.colorText, background: token.colorBgContainer,
+    }}>
+      <header style={{
+        padding: isMobile ? '12px 14px' : '16px 24px',
+        borderBottom: `1px solid ${token.colorBorderSecondary}`,
+        display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12,
+      }}>
+        <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+          <Title level={2} style={{
+            margin: 0, fontFamily: designDisplayFont, fontSize: isMobile ? 19 : 23, overflowWrap: 'anywhere',
+          }}>
+            第{chapter.chapter_number}章 · {chapter.title}
+          </Title>
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            {chapter.word_count} 字 · {hasAnnotations ? `共有 ${annotationsData?.summary.total_annotations ?? annotationItems.length} 个标注` : '暂无分析标注'}
+          </Text>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Button style={toolbarButtonStyle} icon={<ArrowLeftOutlined />} onClick={handleBackClick}>返回</Button>
           <Button
+            style={toolbarButtonStyle}
             icon={<LeftOutlined />}
             onClick={handlePreviousChapter}
             disabled={!navigation?.previous}
             title={navigation?.previous ? `上一章: ${navigation.previous.title}` : '已是第一章'}
-            style={actionButtonStyle}
           >
             上一章
           </Button>
           <Button
+            style={toolbarButtonStyle}
             icon={<RightOutlined />}
             onClick={handleNextChapter}
             disabled={!navigation?.next}
             title={navigation?.next ? `下一章: ${navigation.next.title}` : '已是最后一章'}
-            style={actionButtonStyle}
           >
             下一章
           </Button>
-          <Button
-            icon={<ReloadOutlined />}
-            onClick={handleReanalyze}
-            loading={analyzing}
-            disabled={analyzing}
-            style={actionButtonStyle}
-          >
+          <Button style={toolbarButtonStyle} icon={<ReloadOutlined />} onClick={handleReanalyze} loading={analyzing} disabled={analyzing}>
             {analyzing ? '分析中...' : '重新分析'}
           </Button>
           {hasAnnotations && (
-            <>
-              <Space
-                size={8}
-                style={{
-                  borderRadius: 999,
-                  padding: '0 12px',
-                  height: 40,
-                  border: '1px solid rgba(255,255,255,0.12)',
-                  background: 'rgba(255,255,255,0.08)',
-                  color: editorialInk,
-                }}
-              >
-                <Switch
-                  checked={showAnnotations}
-                  onChange={setShowAnnotations}
-                  checkedChildren={<EyeOutlined />}
-                  unCheckedChildren={<EyeInvisibleOutlined />}
-                />
-                <Text style={{ color: editorialInk, fontSize: 13 }}>显示标注</Text>
-              </Space>
-              <Button
-                icon={<MenuOutlined />}
-                onClick={() => setSidebarVisible(true)}
-                style={{ ...actionButtonStyle, display: isMobile ? 'inline-flex' : 'none' }}
-              >
-                分析
-              </Button>
-            </>
+            <Space size={6}>
+              <Switch
+                aria-label="显示标注"
+                checked={showAnnotations}
+                onChange={setShowAnnotations}
+                checkedChildren={<EyeOutlined />}
+                unCheckedChildren={<EyeInvisibleOutlined />}
+              />
+              <Text style={{ fontSize: 13 }}>{isMobile ? '标注' : '显示标注'}</Text>
+            </Space>
           )}
-        </Space>
-
-        {analyzing && (
-          <div style={{ marginTop: 16, position: 'relative', zIndex: 1 }}>
-            <Progress percent={analysisProgress} size="small" status="active" />
-            <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.78)', marginLeft: 8 }}>
-              正在分析章节...
-            </span>
-          </div>
-        )}
-
-        {!analyzing && hasAnnotations && annotationsData && (
-          <div style={{ marginTop: 16, fontSize: 12, color: 'rgba(255,255,255,0.78)', position: 'relative', zIndex: 1 }}>
-            共有 {annotationsData.summary.total_annotations} 个标注：
-            {annotationsData.summary.hooks > 0 && ` 🎣${annotationsData.summary.hooks}个钩子`}
-            {annotationsData.summary.foreshadows > 0 &&
-              ` 🌟${annotationsData.summary.foreshadows}个伏笔`}
-            {annotationsData.summary.plot_points > 0 &&
-              ` 💎${annotationsData.summary.plot_points}个情节点`}
-            {annotationsData.summary.character_events > 0 &&
-              ` 👤${annotationsData.summary.character_events}个角色事件`}
-          </div>
-        )}
-      </Card>
-
-      <div
-        style={{
-          flex: 1,
-          display: 'flex',
-          overflow: 'hidden',
-          background: panelBackground,
-          borderRadius: 24,
-          border: panelBorder,
-          boxShadow: `0 18px 36px color-mix(in srgb, ${token.colorText} 8%, transparent)`,
-        }}
-      >
-        {/* 左侧：章节内容 */}
-        <div
-          style={{
-            flex: 1,
-            overflowY: 'auto',
-            padding: isMobile ? '16px 12px 24px' : '32px 40px',
-            maxWidth: desktopSidebarVisible ? 'calc(100% - 360px)' : '100%',
-          }}
-        >
-          <Card
-            variant="borderless"
-            style={{
-              borderRadius: 24,
-              background: token.colorBgContainer,
-              border: `1px solid ${token.colorBorderSecondary}`,
-              boxShadow: `0 18px 32px color-mix(in srgb, ${token.colorText} 6%, transparent)`,
-            }}
-            styles={{ body: { padding: isMobile ? 18 : 28 } }}
-          >
-            <div style={{ maxWidth: 800, margin: '0 auto' }}>
-              {!hasAnnotations && (
-                <Alert
-                  message="暂无分析数据"
-                  description="该章节尚未进行章节分析，无法显示记忆标注。"
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 24 }}
-                />
-              )}
-
-              {showAnnotations && hasAnnotations && annotationsData ? (
-                <AnnotatedText
-                  content={chapter.content}
-                  annotations={annotationItems}
-                  onAnnotationClick={handleAnnotationClick}
-                  activeAnnotationId={activeAnnotationId}
-                />
-              ) : (
-                <div
-                  style={{
-                    lineHeight: 2,
-                    fontSize: 16,
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                    color: token.colorTextBase,
-                  }}
-                >
-                  {chapter.content}
-                </div>
-              )}
-
-              {/* 底部翻页按钮 */}
-              <div style={{ marginTop: 48, paddingTop: 24, borderTop: `1px solid ${token.colorBorderSecondary}` }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    width: '100%',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    flexWrap: isMobile ? 'wrap' : 'nowrap',
-                  }}
-                >
-                  <Button
-                    size={isMobile ? 'middle' : 'large'}
-                    style={isMobile ? { flex: '1 1 100%', height: 'auto', whiteSpace: 'normal', textAlign: 'left', justifyContent: 'flex-start' } : undefined}
-                    icon={<LeftOutlined />}
-                    onClick={handlePreviousChapter}
-                    disabled={!navigation?.previous}
-                  >
-                    {navigation?.previous
-                      ? (isMobile ? `上一章 · 第${navigation.previous.chapter_number}章` : `上一章: 第${navigation.previous.chapter_number}章 ${navigation.previous.title}`)
-                      : '已是第一章'}
-                  </Button>
-                  <Button
-                    size={isMobile ? 'middle' : 'large'}
-                    style={isMobile ? { flex: '1 1 100%', height: 'auto', whiteSpace: 'normal', textAlign: 'left', justifyContent: 'space-between' } : undefined}
-                    type="primary"
-                    icon={<RightOutlined />}
-                    onClick={handleNextChapter}
-                    disabled={!navigation?.next}
-                    iconPosition="end"
-                  >
-                    {navigation?.next
-                      ? (isMobile ? `下一章 · 第${navigation.next.chapter_number}章` : `下一章: 第${navigation.next.chapter_number}章 ${navigation.next.title}`)
-                      : '已是最后一章'}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </Card>
+          {hasAnnotations && isMobile && (
+            <Button style={toolbarButtonStyle} icon={<MenuOutlined />} onClick={() => setSidebarVisible(true)}>分析</Button>
+          )}
         </div>
-
-        {/* 右侧：记忆侧边栏（桌面端） */}
-        {desktopSidebarVisible && (
-          <div
-            style={{
-              width: 360,
-              borderLeft: `1px solid ${token.colorBorderSecondary}`,
-              overflowY: 'auto',
-              background: `linear-gradient(180deg, ${token.colorFillAlter} 0%, ${token.colorBgContainer} 100%)`,
-            }}
-          >
-            <MemorySidebar
-              annotations={annotationItems}
-              activeAnnotationId={activeAnnotationId}
-              onAnnotationClick={handleAnnotationClick}
-            />
+        {analyzing && (
+          <div style={{ width: '100%' }}>
+            <Text type="secondary">正在分析章节...</Text>
+            <Progress percent={analysisProgress} size="small" status="active" />
           </div>
+        )}
+      </header>
+
+      <div style={{ flex: 1, display: 'flex', minHeight: 200 }}>
+        <article style={{ flex: 1, minWidth: 0, overflowY: 'auto', padding: isMobile ? 16 : '32px 5%' }}>
+          <div style={{ maxWidth: '46rem', margin: '0 auto' }}>
+            {!hasAnnotations && (
+              <Alert
+                message="暂无分析数据"
+                description="该章节尚未进行章节分析，无法显示记忆标注。"
+                type="info"
+                showIcon
+                style={{ marginBottom: 20 }}
+              />
+            )}
+            <AnnotatedText
+              content={chapter.content}
+              annotations={showAnnotations ? annotationItems : []}
+              onAnnotationClick={handleAnnotationClick}
+              activeAnnotationId={activeAnnotationId}
+              scrollToAnnotation={activeAnnotationId}
+              style={{ fontSize: isMobile ? 16 : 18 }}
+            />
+            <nav style={{
+              display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12,
+              marginTop: 32, paddingTop: 20, borderTop: `1px solid ${token.colorBorderSecondary}`,
+            }}>
+              <Button
+                style={pageButtonStyle}
+                icon={<LeftOutlined />}
+                onClick={handlePreviousChapter}
+                disabled={!navigation?.previous}
+              >
+                {navigation?.previous
+                  ? (isMobile ? `上一章 · 第${navigation.previous.chapter_number}章` : `上一章: 第${navigation.previous.chapter_number}章 ${navigation.previous.title}`)
+                  : '已是第一章'}
+              </Button>
+              <Button
+                style={pageButtonStyle}
+                type="primary"
+                icon={<RightOutlined />}
+                onClick={handleNextChapter}
+                disabled={!navigation?.next}
+                iconPosition="end"
+              >
+                {navigation?.next
+                  ? (isMobile ? `下一章 · 第${navigation.next.chapter_number}章` : `下一章: 第${navigation.next.chapter_number}章 ${navigation.next.title}`)
+                  : '已是最后一章'}
+              </Button>
+            </nav>
+          </div>
+        </article>
+        {desktopSidebarVisible && (
+          <aside style={{
+            flex: '0 0 clamp(260px, 28vw, 360px)', overflowY: 'auto',
+            borderLeft: `1px solid ${token.colorBorderSecondary}`, background: token.colorFillAlter,
+          }}>
+            {sidebar}
+          </aside>
         )}
       </div>
 
-      {/* 移动端抽屉 */}
-      {hasAnnotations && annotationsData && (
+      {isMobile && hasAnnotations && (
         <Drawer
           title="章节分析"
           placement="right"
           onClose={() => setSidebarVisible(false)}
           open={sidebarVisible}
-          width={isMobile ? 'min(320px, calc(100vw - 24px))' : 420}
+          width="min(360px, calc(100vw - 24px))"
+          styles={{ body: { padding: 0 } }}
         >
-          <MemorySidebar
-            annotations={annotationItems}
-            activeAnnotationId={activeAnnotationId}
-            onAnnotationClick={(annotation) => {
-              handleAnnotationClick(annotation);
-              setSidebarVisible(false);
-            }}
-          />
+          {sidebar}
         </Drawer>
       )}
     </div>

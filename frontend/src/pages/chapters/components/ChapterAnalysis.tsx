@@ -1,6 +1,5 @@
-import GuideSteps from '../../../components/GuideSteps';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { Modal, Spin, Alert, Tabs, Card, Tag, List, Empty, Statistic, Row, Col, Button, message, Space, Typography, theme } from 'antd';
+import { Modal, Spin, Alert, Tabs, Card, Tag, List, Empty, Statistic, Row, Col, Button, message, Space, Typography } from 'antd';
 import {
   ThunderboltOutlined,
   BulbOutlined,
@@ -24,14 +23,12 @@ import { startChapterAnalysisPolling } from '../../../features/chapters/analysis
 import InlineDeferredPanel from '../../../components/InlineDeferredPanel';
 import WorkflowEntryFallback from '../../../components/WorkflowEntryFallback';
 import { getApiErrorMessage } from '../../../utils/httpError';
+import { useMobileLayout } from '../../../hooks/useMobileLayout';
 
 const { Text } = Typography;
 
-// 判断是否为移动设备
 const LazyChapterRegenerationModal = lazy(() => import('./ChapterRegenerationModal'));
 const LazyChapterContentComparison = lazy(() => import('../../../components/ChapterContentComparison'));
-
-const isMobileDevice = () => window.innerWidth < 768;
 
 const isChapterAnalysisNotFoundError = (error: unknown) => {
   if (getAxiosErrorStatus(error) !== 404) {
@@ -203,6 +200,19 @@ const formatAnalysisTextList = (value: unknown): string[] => (
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : []
 );
 
+type ChapterSnapshot = {
+  id: string;
+  title: string;
+  chapter_number: number;
+  content: string;
+  project_id?: string;
+  revision?: string;
+};
+
+type RewriteSession =
+  | { phase: 'generating'; original: ChapterSnapshot }
+  | { phase: 'comparing'; original: ChapterSnapshot; content: string; wordCount: number };
+
 interface ChapterAnalysisProps {
   chapterId: string;
   visible: boolean;
@@ -245,21 +255,20 @@ const areAnalysisResultsEqual = (
 };
 
 export default function ChapterAnalysis({ chapterId, visible, onClose }: ChapterAnalysisProps) {
-  const { token } = theme.useToken();
   const [task, setTask] = useState<AnalysisTask | null>(null);
   const [analysis, setAnalysis] = useState<ChapterAnalysisResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isMobile, setIsMobile] = useState(isMobileDevice());
-  const [regenerationModalVisible, setRegenerationModalVisible] = useState(false);
-  const [comparisonModalVisible, setComparisonModalVisible] = useState(false);
+  const isMobile = useMobileLayout();
+  const [rewrite, setRewrite] = useState<RewriteSession | null>(null);
   const [draftPreviewVisible, setDraftPreviewVisible] = useState(false);
   const [draftPreviewLoading, setDraftPreviewLoading] = useState(false);
   const [applyingDraft, setApplyingDraft] = useState(false);
-  const [chapterInfo, setChapterInfo] = useState<{ title: string; chapter_number: number; content: string; project_id?: string } | null>(null);
+  const [chapterInfo, setChapterInfo] = useState<ChapterSnapshot | null>(null);
   const [draftContent, setDraftContent] = useState('');
-  const [newGeneratedContent, setNewGeneratedContent] = useState('');
-  const [newContentWordCount, setNewContentWordCount] = useState(0);
+  const beginRewrite = () => {
+    if (chapterInfo?.id === chapterId) setRewrite({ phase: 'generating', original: chapterInfo });
+  };
   const stopPollingRuntimeRef = useRef<(() => void) | null>(null);
   const pollTimeoutRef = useRef<number | null>(null);
   const requestAbortRef = useRef<AbortController | null>(null);
@@ -292,21 +301,15 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
 
   useEffect(() => {
     mountedRef.current = true;
+    setRewrite(null);
     if (visible && chapterId) {
       void fetchAnalysisStatus();
     }
-
-    const handleResize = () => {
-      setIsMobile(isMobileDevice());
-    };
-
-    window.addEventListener('resize', handleResize);
 
     return () => {
       mountedRef.current = false;
       draftPreviewRequestIdRef.current += 1;
       draftApplyRequestIdRef.current += 1;
-      window.removeEventListener('resize', handleResize);
       stopPolling();
       abortActiveRequest();
     };
@@ -343,7 +346,10 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
       if ((signal && signal.aborted) || !mountedRef.current) {
         return null;
       }
+      if (chapterData.id !== chapterId) return null;
       setChapterInfo({
+        id: chapterData.id,
+        revision: chapterData.revision,
         title: chapterData.title,
         chapter_number: chapterData.chapter_number,
         content: chapterData.content || '',
@@ -733,11 +739,6 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
   const draftPriorityIssueCount = draftResult?.priority_issue_count ?? (draftCriticalCount + draftMajorCount);
   const draftAppliedIssueCount = draftResult?.applied_issue_count ?? draftResult?.applied_critical_count ?? 0;
   const analysisSuggestionCount = formatAnalysisTextList(analysis?.analysis?.suggestions).length;
-  const chapterAnalysisGuideSteps = [
-    '先确认本章当前是准备发起分析、跟进运行进度，还是进入结果复核阶段，再决定你需要停留的工作区。',
-    '再优先看概览里的质量信号、质检问题和自动修订草稿，把真正影响下一步动作的信息先收拢出来。',
-    '最后再进入钩子、伏笔、角色和记忆等细分标签页，避免一开始就在细节里来回切换。',
-  ];
   const analysisTaskStatusLabel = !task
     ? '未开始'
     : task.status === 'pending'
@@ -749,53 +750,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
           : task.status === 'failed'
             ? '失败'
             : task.status;
-  const chapterAnalysisWorkspaceFocus = error
-    ? {
-        title: '先处理这一轮分析阻塞',
-        note: '当前已经返回错误信息，更适合先确认章节上下文或任务状态，再重新触发新的分析请求。',
-      }
-    : loading && !task
-      ? {
-          title: '正在准备章节分析上下文',
-          note: '当前正在读取章节信息与分析状态，适合先等待基础数据就绪，再决定是发起新分析还是进入结果复核。',
-        }
-      : task && (task.status === 'pending' || task.status === 'running' || isAnalysisTaskRetrying(task))
-        ? {
-            title: '跟进当前章节分析进度',
-            note: '当前后台分析已经启动，适合先看进度和状态提示，不要急着重复发起新的分析请求。',
-          }
-        : task?.status === 'failed'
-          ? {
-              title: '确认失败原因后再决定是否重试',
-              note: '当前任务未完成，更适合先阅读失败提示和自动恢复情况，再判断是否需要重新分析。',
-            }
-          : draftResult
-            ? {
-                title: '优先复核自动修订草稿与高优先问题',
-                note: '当前已经得到自动修订草稿，适合先确认处理范围和剩余问题，再决定是应用草稿还是转去重生成。',
-              }
-            : checkerResult
-              ? {
-                  title: '先用概览页锁定主要质量短板',
-                  note: '当前已经加载文本质检结果，更适合先处理优先修复项和质量趋势，再继续查看细分结构标签页。',
-                }
-              : task?.status === 'completed' && analysis
-                ? {
-                    title: '从本章分析结果决定下一步动作',
-                    note: '当前结果已经完整返回，适合先看概览中的摘要、建议和评分，再决定是否进入重生成或内容复核。',
-                  }
-                : {
-                    title: '确认是否发起本章的首次分析',
-                    note: '当前还没有可展示的分析结果，适合先准备好本章上下文，再由现有分析链路生成这一轮诊断信息。',
-                  };
-  const sectionLabelStyle = {
-    display: 'block',
-    fontSize: 11,
-    letterSpacing: '0.08em',
-    textTransform: 'uppercase' as const,
-    color: token.colorTextTertiary,
-    marginBottom: 6,
-  };
+  const footerButtonStyle = isMobile ? { flex: '1 1 auto', minHeight: 38 } : undefined;
 
   const getSeverityTagColor = (severity?: string) => {
     switch ((severity || '').toLowerCase()) {
@@ -864,13 +819,6 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
     }
   };
 
-  const refreshAfterDraftApplied = async () => {
-    setAnalysis(null);
-    setTask(null);
-    await loadChapterInfo();
-    await fetchAnalysisStatus();
-  };
-
   const applyDraft = async (allowStale = false) => {
     if (!draftResult?.history_id) {
       message.warning('当前草稿缺少历史记录标识，无法应用');
@@ -890,14 +838,13 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
       }
       message.success('自动修订草稿已应用到章节正文');
       resetDraftPreviewState();
-      await refreshAfterDraftApplied();
+      await fetchAnalysisStatus();
     } catch (err) {
       if (!mountedRef.current || draftApplyRequestIdRef.current !== requestId) {
         return;
       }
-      const error = err as Error & { response?: { status?: number; data?: { detail?: string } } };
-      const status = error.response?.status;
-      const detail = getApiErrorMessage(error, '自动修订草稿应用失败');
+      const status = getAxiosErrorStatus(err);
+      const detail = getApiErrorMessage(err, '自动修订草稿应用失败');
 
       if (status === 409 && !allowStale) {
         Modal.confirm({
@@ -907,6 +854,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
           cancelText: '取消',
           centered: true,
           onOk: async () => {
+            if (!mountedRef.current || draftApplyRequestIdRef.current !== requestId) return;
             await applyDraft(true);
           },
         });
@@ -962,7 +910,6 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
         defaultActiveKey="overview"
         size={isMobile ? 'small' : 'middle'}
         tabBarGutter={isMobile ? 8 : 16}
-        style={{ height: '100%' }}
         tabBarStyle={{ marginBottom: isMobile ? 8 : 16 }}
         items={[
           {
@@ -970,7 +917,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
             label: '概览',
             icon: <TrophyOutlined />,
             children: (
-              <div style={{ height: isMobile ? 'calc(100dvh - 260px)' : 'calc(90vh - 220px)', overflowY: 'auto', paddingRight: isMobile ? 0 : '8px' }}>
+              <div>
                 {/* 根据建议重新生成按钮 */}
                 {hasSuggestions && (
                   <Alert
@@ -981,7 +928,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
                         <Button
                           type="primary"
                           icon={<EditOutlined />}
-                          onClick={() => setRegenerationModalVisible(true)}
+                          onClick={beginRewrite}
                           size={isMobile ? 'small' : 'middle'}
                         >
                           根据建议重新生成
@@ -1047,7 +994,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
                         <Button
                           type="primary"
                           icon={<EditOutlined />}
-                          onClick={() => setRegenerationModalVisible(true)}
+                          onClick={beginRewrite}
                           size={isMobile ? 'small' : 'middle'}
                         >
                           按质量信号重生成
@@ -1101,7 +1048,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
                           {hasSuggestions && (
                             <Button
                               icon={<EditOutlined />}
-                              onClick={() => setRegenerationModalVisible(true)}
+                              onClick={beginRewrite}
                               size={isMobile ? 'small' : 'middle'}
                             >
                               根据建议重新生成
@@ -1247,7 +1194,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
             label: `钩子 (${analysis_data.hooks?.length || 0})`,
             icon: <ThunderboltOutlined />,
             children: (
-              <div style={{ height: isMobile ? 'calc(80vh - 180px)' : 'calc(90vh - 220px)', overflowY: 'auto', paddingRight: '8px' }}>
+              <div>
                 <Card size={isMobile ? 'small' : 'default'}>
                   {Array.isArray(analysis_data.hooks) && analysis_data.hooks.length > 0 ? (
                     <List
@@ -1279,7 +1226,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
             label: `伏笔 (${analysis_data.foreshadows?.length || 0})`,
             icon: <FireOutlined />,
             children: (
-              <div style={{ height: isMobile ? 'calc(80vh - 180px)' : 'calc(90vh - 220px)', overflowY: 'auto', paddingRight: '8px' }}>
+              <div>
                 <Card size={isMobile ? 'small' : 'default'}>
                   {Array.isArray(analysis_data.foreshadows) && analysis_data.foreshadows.length > 0 ? (
                     <List
@@ -1316,7 +1263,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
             label: '情感曲线',
             icon: <HeartOutlined />,
             children: (
-              <div style={{ height: isMobile ? 'calc(80vh - 180px)' : 'calc(90vh - 220px)', overflowY: 'auto', paddingRight: '8px' }}>
+              <div>
                 <Card size={isMobile ? 'small' : 'default'}>
                   {analysis_data.emotional_tone ? (
                     <div>
@@ -1362,7 +1309,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
             label: `角色 (${analysis_data.character_states?.length || 0})`,
             icon: <TeamOutlined />,
             children: (
-              <div style={{ height: isMobile ? 'calc(80vh - 180px)' : 'calc(90vh - 220px)', overflowY: 'auto', paddingRight: '8px' }}>
+              <div>
                 <Card size={isMobile ? 'small' : 'default'}>
                   {Array.isArray(analysis_data.character_states) && analysis_data.character_states.length > 0 ? (
                     <List
@@ -1404,7 +1351,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
             label: `记忆 (${memories?.length || 0})`,
             icon: <FireOutlined />,
             children: (
-              <div style={{ height: isMobile ? 'calc(80vh - 180px)' : 'calc(90vh - 220px)', overflowY: 'auto', paddingRight: '8px' }}>
+              <div>
                 <Card size={isMobile ? 'small' : 'default'}>
                   {Array.isArray(memories) && memories.length > 0 ? (
                     <List
@@ -1450,8 +1397,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
   return (
     <Modal
       title={(
-        <div>
-          <Text style={sectionLabelStyle}>Chapter Analysis</Text>
+        <div style={{ paddingInlineEnd: 28, overflowWrap: 'anywhere' }}>
           <Text strong style={{ display: 'block', fontSize: 18, marginBottom: 4 }}>
             章节分析
           </Text>
@@ -1464,27 +1410,20 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
       onCancel={onClose}
       width={isMobile ? 'calc(100vw - 32px)' : '90%'}
       centered
-      style={{
-        maxWidth: isMobile ? 'calc(100vw - 32px)' : '1400px',
-        margin: isMobile ? '0 auto' : undefined,
-        padding: isMobile ? '0 16px' : undefined
-      }}
+      style={{ maxWidth: 1200 }}
       styles={{
         body: {
-          padding: isMobile ? '12px' : '24px',
-          paddingBottom: 0,
-          maxHeight: isMobile ? 'calc(100dvh - 200px)' : 'calc(90vh - 150px)',
+          maxHeight: 'max(180px, calc(94dvh - 176px))',
           overflowY: 'auto',
-          overflowX: 'hidden'
-        }
+          overflowWrap: 'anywhere',
+        },
       }}
       footer={(
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: isMobile ? 'stretch' : 'flex-end' }}>
           <Button
             key="close"
             onClick={onClose}
-            size={isMobile ? 'middle' : 'middle'}
-            style={isMobile ? { flex: '1 1 100%', minHeight: 38 } : undefined}
+            style={footerButtonStyle}
           >
             关闭
           </Button>
@@ -1495,8 +1434,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
               icon={<ReloadOutlined />}
               onClick={triggerAnalysis}
               loading={loading}
-              size={isMobile ? 'middle' : 'middle'}
-              style={isMobile ? { flex: '1 1 100%', minHeight: 38 } : undefined}
+              style={footerButtonStyle}
             >
               开始分析
             </Button>
@@ -1509,8 +1447,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
               onClick={triggerAnalysis}
               loading={loading}
               danger
-              size={isMobile ? 'middle' : 'middle'}
-              style={isMobile ? { flex: '1 1 100%', minHeight: 38 } : undefined}
+              style={footerButtonStyle}
             >
               重新分析
             </Button>
@@ -1522,8 +1459,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
               icon={<ReloadOutlined />}
               onClick={triggerAnalysis}
               loading={loading}
-              size={isMobile ? 'middle' : 'middle'}
-              style={isMobile ? { flex: '1 1 100%', minHeight: 38 } : undefined}
+              style={footerButtonStyle}
             >
               重新分析
             </Button>
@@ -1531,68 +1467,14 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
         </div>
       )}
     >
-      <Card
-        size="small"
-        style={{
-          marginBottom: 16,
-          borderRadius: 22,
-          border: `1px solid ${token.colorBorderSecondary}`,
-          background: `linear-gradient(135deg, ${token.colorPrimaryBg} 0%, ${token.colorBgContainer} 100%)`,
-        }}
-        styles={{ body: { padding: 16 } }}
-      >
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-            gap: 16,
-          }}
-        >
-          <div>
-            <Text style={sectionLabelStyle}>Analysis Guide</Text>
-            <Text strong style={{ display: 'block', fontSize: 17, marginBottom: 8 }}>
-              本章分析工作台
-            </Text>
-            <Text type="secondary" style={{ display: 'block', lineHeight: 1.7, marginBottom: 12 }}>
-              这里不改变原有分析、轮询、草稿应用或重生成联动逻辑，只把阅读顺序和决策重点提前说明，帮助你先看对的信号，再进入更细的分析标签页。
-            </Text>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              <GuideSteps items={chapterAnalysisGuideSteps} tone="neutral" />
-            </div>
-          </div>
-          <div
-            style={{
-              borderRadius: 18,
-              padding: '16px 18px 14px',
-              background: `linear-gradient(180deg, ${token.colorBgContainer} 0%, ${token.colorFillAlter} 100%)`,
-              border: `1px solid ${token.colorBorderSecondary}`,
-            }}
-          >
-            <Text style={sectionLabelStyle}>当前工作焦点</Text>
-            <Text strong style={{ display: 'block', fontSize: 16, marginBottom: 8 }}>
-              {chapterAnalysisWorkspaceFocus.title}
-            </Text>
-            <Text type="secondary" style={{ display: 'block', lineHeight: 1.7, marginBottom: 12 }}>
-              {chapterAnalysisWorkspaceFocus.note}
-            </Text>
-            <Space wrap size={[8, 8]}>
-              <Tag color="blue">{chapterInfo ? `第 ${chapterInfo.chapter_number} 章` : '章节信息加载中'}</Tag>
-              <Tag color={task?.status === 'failed' ? 'red' : task?.status === 'completed' ? 'green' : task ? 'gold' : 'default'}>
-                状态：{analysisTaskStatusLabel}
-              </Tag>
-              <Tag color={analysisSuggestionCount > 0 ? 'purple' : 'default'}>
-                建议 {analysisSuggestionCount} 条
-              </Tag>
-              <Tag color={checkerIssueTotal > 0 ? 'orange' : 'default'}>
-                质检问题 {checkerIssueTotal}
-              </Tag>
-              <Tag color={draftResult ? 'cyan' : 'default'}>
-                {draftResult ? `草稿已生成 · 已处理 ${draftAppliedIssueCount}` : '未生成自动修订草稿'}
-              </Tag>
-            </Space>
-          </div>
-        </div>
-      </Card>
+      <Space wrap size={[4, 6]} style={{ marginBottom: 10 }}>
+        <Tag color={task?.status === 'failed' ? 'red' : task?.status === 'completed' ? 'green' : task ? 'gold' : 'default'}>
+          状态：{analysisTaskStatusLabel}
+        </Tag>
+        {analysis && <Tag color="purple">建议 {analysisSuggestionCount} 条</Tag>}
+        {checkerResult && <Tag color="orange">质检问题 {checkerIssueTotal}</Tag>}
+        {draftResult && <Tag color="cyan">草稿已生成 · 已处理 {draftAppliedIssueCount}</Tag>}
+      </Space>
 
       {loading && !task && (
         <InlineDeferredPanel
@@ -1701,7 +1583,7 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
       </Modal>
 
       {/* 重新生成Modal */}
-      {chapterInfo && (
+      {visible && rewrite?.phase === 'generating' && rewrite.original.id === chapterId && (
         <Suspense
           fallback={(
             <WorkflowEntryFallback
@@ -1717,31 +1599,27 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
           )}
         >
           <LazyChapterRegenerationModal
-          visible={regenerationModalVisible}
-          onCancel={() => setRegenerationModalVisible(false)}
-          onSuccess={(newContent: string, wordCount: number) => {
-            // 保存新生成的内容
-            setNewGeneratedContent(newContent);
-            setNewContentWordCount(wordCount);
-            // 关闭重新生成对话框
-            setRegenerationModalVisible(false);
-            // 打开对比界面
-            setComparisonModalVisible(true);
-          }}
-          chapterId={chapterId}
-          chapterTitle={chapterInfo.title}
-          chapterNumber={chapterInfo.chapter_number}
-          suggestions={convertSuggestionsForRegeneration()}
-          hasAnalysis={Boolean(analysis)}
-          repairGuidance={analysis?.quality_metrics?.repair_guidance ?? analysis?.quality_metrics_summary?.repair_guidance ?? null}
-          qualityMetricsSummary={analysis?.quality_metrics_summary ?? null}
-          qualityGate={analysis?.quality_metrics?.quality_gate ?? analysis?.quality_metrics_summary?.quality_gate ?? null}
+            visible
+            onCancel={() => setRewrite(null)}
+            onSuccess={(content: string, wordCount: number) => {
+              setRewrite(current => current === rewrite
+                ? { phase: 'comparing', original: rewrite.original, content, wordCount }
+                : current);
+            }}
+            chapterId={chapterId}
+            chapterTitle={rewrite.original.title}
+            chapterNumber={rewrite.original.chapter_number}
+            suggestions={convertSuggestionsForRegeneration()}
+            hasAnalysis={Boolean(analysis)}
+            repairGuidance={analysis?.quality_metrics?.repair_guidance ?? analysis?.quality_metrics_summary?.repair_guidance ?? null}
+            qualityMetricsSummary={analysis?.quality_metrics_summary ?? null}
+            qualityGate={analysis?.quality_metrics?.quality_gate ?? analysis?.quality_metrics_summary?.quality_gate ?? null}
           />
         </Suspense>
       )}
 
       {/* 内容对比组件 */}
-      {chapterInfo && comparisonModalVisible && (
+      {visible && rewrite?.phase === 'comparing' && rewrite.original.id === chapterId && (
         <Suspense
           fallback={(
             <WorkflowEntryFallback
@@ -1757,30 +1635,17 @@ export default function ChapterAnalysis({ chapterId, visible, onClose }: Chapter
           )}
         >
           <LazyChapterContentComparison
-          visible={comparisonModalVisible}
-          onClose={() => setComparisonModalVisible(false)}
-          chapterId={chapterId}
-          projectId={chapterInfo.project_id}
-          chapterTitle={chapterInfo.title}
-          originalContent={chapterInfo.content}
-          newContent={newGeneratedContent}
-          wordCount={newContentWordCount}
-          onApply={async () => {
-            // 应用新内容后刷新章节信息和分析
-            setChapterInfo(null);
-            setAnalysis(null);
-
-            // 重新加载章节内容
-            await loadChapterInfo();
-
-            // 刷新分析状态
-            await fetchAnalysisStatus();
-          }}
-          onDiscard={() => {
-            // 放弃新内容，清空状态
-            setNewGeneratedContent('');
-            setNewContentWordCount(0);
-          }}
+            visible
+            onClose={() => setRewrite(null)}
+            chapterId={chapterId}
+            projectId={rewrite.original.project_id}
+            chapterTitle={rewrite.original.title}
+            originalContent={rewrite.original.content}
+            originalRevision={rewrite.original.revision}
+            newContent={rewrite.content}
+            wordCount={rewrite.wordCount}
+            onApply={fetchAnalysisStatus}
+            onDiscard={() => setRewrite(null)}
           />
         </Suspense>
       )}

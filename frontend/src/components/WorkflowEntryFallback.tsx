@@ -4,7 +4,7 @@ import { LoadingOutlined } from '@ant-design/icons';
 const { Text } = Typography;
 
 type WorkflowEntryFallbackProps = {
-  message: string;
+  message?: string;
   title: string;
   variant?: 'dialog' | 'fullscreen' | 'floating';
   eyebrow?: string;
