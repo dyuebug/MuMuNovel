@@ -8,8 +8,9 @@ pub(crate) use persistence_owner::{
     build_chapter_generation_history_persistence_owner_contract,
     build_single_generation_candidate_draft_attempt_active_model, chapter_snapshot_condition,
     persist_applied_chapter_content, persist_single_generation_candidate_draft_attempt,
-    AppliedChapterGenerationHistoryContext, AppliedChapterPersistenceContext,
-    AppliedChapterPersistenceError, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR,
+    validated_generation_payload, AppliedChapterGenerationHistoryContext,
+    AppliedChapterPersistenceContext, AppliedChapterPersistenceError,
+    SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR,
 };
 
 #[cfg(test)]
@@ -132,7 +133,7 @@ mod tests {
         use super::persistence_owner::persist_generation_attempt;
         use crate::models::batch_generation_task as task;
         use crate::services::chapters::batch_generation::runtime_state::chapter_commit::{
-            restore, ChapterAttempt, STALE,
+            restore, ChapterAttempt, CHANGED, STALE,
         };
         use crate::services::chapters::generation::GenerationAttempt;
         create_persistence_tables(&db).await;
@@ -252,6 +253,36 @@ mod tests {
             .unwrap_err(),
             STALE
         );
+        let mut owner: project::ActiveModel = project::Entity::find_by_id(&chapter.project_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        owner.user_id = Set("other-owner".into());
+        let mut owner: project::ActiveModel = owner.update(&db).await.unwrap().into();
+        assert_eq!(save().await.unwrap_err(), CHANGED);
+        assert_eq!(
+            chapter::Entity::find_by_id(&chapter.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            chapter.content
+        );
+        assert!(generation_history::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(crate::models::batch_generation_snapshot::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+        owner.user_id = Set(attempt.user_id.into());
+        owner.update(&db).await.unwrap();
         assert_eq!(load_project_current_words(&db).await, 12);
         if db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
             db.execute_unprepared("CREATE TRIGGER reject_commit BEFORE INSERT ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_commit'); END").await.unwrap();
@@ -284,7 +315,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let snapshot = crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot(&db, "batch").await.unwrap();
-        let recovered = restore(snapshot.as_ref(), &saved).unwrap().unwrap();
+        let recovered = restore(&db, attempt.task_id, snapshot.as_ref(), &saved)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(recovered.content, "新正文");
         assert_eq!(load_project_current_words(&db).await, 18);
         assert_eq!(
@@ -297,8 +331,25 @@ mod tests {
         );
         saved.content = Some("用户已编辑".into());
         assert_eq!(
-            restore(snapshot.as_ref(), &saved).unwrap_err(),
-            crate::services::chapters::batch_generation::runtime_state::chapter_commit::CHANGED
+            restore(&db, attempt.task_id, snapshot.as_ref(), &saved)
+                .await
+                .unwrap_err(),
+            CHANGED
+        );
+        saved.content = Some(recovered.content);
+        let mut corrupt: generation_history::ActiveModel = generation_history::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        corrupt.generated_content = Set(Some("invalid".into()));
+        corrupt.update(&db).await.unwrap();
+        assert_eq!(
+            restore(&db, attempt.task_id, snapshot.as_ref(), &saved)
+                .await
+                .unwrap_err(),
+            CHANGED
         );
     }
 

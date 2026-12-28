@@ -72,6 +72,14 @@ pub(crate) fn checkpoint_with_runtime_metadata(
     checkpoint.remove(QueuedGeneration::KEY);
     checkpoint
         .remove(crate::services::chapters::single_generation::runtime_state::chapter_commit::KEY);
+    // 批量正文凭据原有字段对外可见，新增的执行与历史标识只供内部恢复。
+    if let Some(commit) = checkpoint
+        .get_mut(crate::services::chapters::batch_generation::runtime_state::chapter_commit::KEY)
+        .and_then(Value::as_object_mut)
+    {
+        commit.remove("task_id");
+        commit.remove("history_id");
+    }
     checkpoint.insert("stage_code".to_string(), json!(stage_code));
     checkpoint.insert("execution_mode".to_string(), json!(execution_mode));
     checkpoint

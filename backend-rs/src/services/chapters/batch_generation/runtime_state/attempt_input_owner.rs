@@ -146,7 +146,9 @@ impl BatchGenerationAttemptInputPlan {
         let task_id = attempt.task_id;
         // 正文恢复与提示词构建必须使用同一版快照，读取失败不能退回空配置。
         let snapshot = load_chapter_generation_snapshot(db, task_id).await?;
-        if let Some(result) = super::chapter_commit::restore(snapshot.as_ref(), chapter_model)? {
+        if let Some(result) =
+            super::chapter_commit::restore(db, task_id, snapshot.as_ref(), chapter_model).await?
+        {
             return Ok(result);
         }
         let context = BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot);

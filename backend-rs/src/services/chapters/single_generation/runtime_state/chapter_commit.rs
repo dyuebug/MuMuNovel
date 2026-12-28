@@ -1,16 +1,15 @@
 //! 单章后台生成提交正文后，恢复只继续原结果的质量判定、分析和终态写入。
 use super::SingleGenerationRun;
-use crate::models::{
-    batch_generation_snapshot, chapter, generation_history, plot_analysis, project,
-};
+use crate::models::{batch_generation_snapshot, chapter, generation_history, plot_analysis};
 use crate::services::chapters::content_digest::chapter_content_digest;
+use crate::services::chapters::generation::history_persistence::validated_generation_payload;
+use crate::services::chapters::generation::lock_owned_project;
 use crate::services::chapters::generation::runtime::{
     snapshot_persistence_owner::{
         load_chapter_generation_snapshot, upsert_chapter_generation_runtime_snapshot,
     },
     GeneratedChapterResult,
 };
-use crate::services::chapters::single_generation::result_lifecycle::CHAPTER_GENERATION_HISTORY_MODEL;
 use chrono::NaiveDateTime;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QuerySelect,
@@ -126,16 +125,7 @@ impl SingleGenerationRun {
             return Ok(false);
         }
         // 恢复入口的访问检查不能覆盖领取后发生的项目转移。
-        project::Entity::find_by_id(&self.project_id)
-            .select_only()
-            .column(project::Column::Id)
-            .filter(project::Column::UserId.eq(&self.user_id))
-            .lock_shared()
-            .into_tuple::<String>()
-            .one(txn)
-            .await
-            .map(|project| project.is_some())
-            .map_err(|error| error.to_string())
+        lock_owned_project(txn, &self.project_id, &self.user_id).await
     }
 
     /// 锁定任务再查凭据，即使重新加载过章节也不能重复提交同一次生成。
@@ -232,33 +222,13 @@ fn validated_history_payload(
     history: &generation_history::Model,
     commit: &Value,
 ) -> Option<Value> {
-    // 两行在同一事务使用同一时间写入。比较回读值，兼容两种数据库的时间精度。
-    if history.project_id != chapter.project_id
-        || history.chapter_id.as_deref() != Some(chapter.id.as_str())
-        || history.model.as_deref() != Some(CHAPTER_GENERATION_HISTORY_MODEL)
-        || history.created_at.is_none()
-        || history.created_at != chapter.updated_at
-    {
+    if !matches!(
+        commit.get("quality_gate_message")?,
+        Value::String(_) | Value::Null
+    ) {
         return None;
     }
-
-    let content = chapter.content.as_deref()?;
-    let payload: Value = serde_json::from_str(history.generated_content.as_deref()?).ok()?;
-    let applied = payload["content_applied"].as_bool()?;
-    if commit["digest"] != chapter_content_digest(content)
-        || payload["content"] != content
-        || commit["applied"] != applied
-    {
-        return None;
-    }
-    // 质量门字段可以显式为空，缺失或类型错误时不能默认为通过。
-    for key in ["quality_gate_action", "quality_gate_message"] {
-        if !matches!(commit.get(key)?, Value::String(_) | Value::Null) {
-            return None;
-        }
-    }
-    payload["attempt_state"].as_str()?;
-    Some(payload)
+    validated_generation_payload(chapter, history, commit)
 }
 
 fn result_from_history(

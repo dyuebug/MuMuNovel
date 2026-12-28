@@ -1,7 +1,9 @@
 use super::batch_generation::runtime_state::chapter_commit::{self, ChapterAttempt};
 use super::single_generation::runtime_state::SingleGenerationRun;
-use crate::models::batch_generation_task;
-use sea_orm::{DatabaseConnection, QuerySelect};
+use crate::models::{batch_generation_task, project};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+};
 use std::future::Future;
 use tokio::time::{sleep, Duration};
 
@@ -14,6 +16,24 @@ pub(crate) mod prompt;
 pub(crate) mod runtime;
 
 const OWNERSHIP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 先锁章节再复核项目归属，保持锁序与正文写入、项目字数更新一致。
+pub(crate) async fn lock_owned_project(
+    txn: &impl ConnectionTrait,
+    project_id: &str,
+    user_id: &str,
+) -> Result<bool, String> {
+    project::Entity::find_by_id(project_id)
+        .select_only()
+        .column(project::Column::Id)
+        .filter(project::Column::UserId.eq(user_id))
+        .lock_shared()
+        .into_tuple::<String>()
+        .one(txn)
+        .await
+        .map(|project| project.is_some())
+        .map_err(|error| error.to_string())
+}
 
 /// 同一份执行凭据用于模型等待、重试退避和写入事务。直接生成没有后台任务。
 #[derive(Clone, Copy)]

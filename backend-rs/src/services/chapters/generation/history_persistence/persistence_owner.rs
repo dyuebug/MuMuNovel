@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::models::{chapter, chapter_draft_attempt, generation_history};
+use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::crud::adjust_project_current_words;
 use crate::services::chapters::generation::history_payload::build_generated_chapter_history_payload_with_quality_metrics;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
@@ -136,6 +137,41 @@ pub(crate) async fn persist_single_generation_candidate_draft_attempt(
         .map_err(|error| error.to_string())?;
 
     Ok(draft_summary)
+}
+
+/// 单章和批量都只接受同一次正文提交的历史。时间使用数据库回读值，兼容两种数据库的精度。
+pub(crate) fn validated_generation_payload(
+    chapter: &chapter::Model,
+    history: &generation_history::Model,
+    commit: &Value,
+) -> Option<Value> {
+    if history.project_id != chapter.project_id
+        || history.chapter_id.as_deref() != Some(chapter.id.as_str())
+        || history.model.as_deref() != Some(CHAPTER_GENERATION_HISTORY_MODEL)
+        || history.created_at.is_none()
+        || history.created_at != chapter.updated_at
+    {
+        return None;
+    }
+
+    let content = chapter.content.as_deref()?;
+    let payload: Value = serde_json::from_str(history.generated_content.as_deref()?).ok()?;
+    let applied = payload["content_applied"].as_bool()?;
+    if commit["chapter_id"] != chapter.id
+        || commit["digest"] != chapter_content_digest(content)
+        || payload["content"] != content
+        || commit["applied"] != applied
+    {
+        return None;
+    }
+    if !matches!(
+        commit.get("quality_gate_action")?,
+        Value::String(_) | Value::Null
+    ) {
+        return None;
+    }
+    payload["attempt_state"].as_str()?;
+    Some(payload)
 }
 
 fn build_generated_history_payload_base(
@@ -456,7 +492,11 @@ pub(crate) async fn persist_generation_attempt(
     }
 
     match attempt {
-        GenerationAttempt::Batch(batch) => batch.record(&txn, &result).await?,
+        GenerationAttempt::Batch(batch) => {
+            batch
+                .record(&txn, &chapter_model.project_id, &history_id, &result)
+                .await?
+        }
         GenerationAttempt::Single(run, _) if should_persist_content => {
             result.single_commit = Some(run.record_commit(&txn, &history_id, &result, now).await?);
         }

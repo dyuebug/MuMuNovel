@@ -705,6 +705,19 @@ mod tests {
     }
 
     #[test]
+    fn batch_commit_preserves_public_fields_without_internal_ids() {
+        let key = crate::services::chapters::batch_generation::runtime_state::chapter_commit::KEY;
+        let state = json!({(key): {"task_id":"private","history_id":"internal","chapter_id":"chapter","analysis":{"id":"result"}}});
+        let checkpoint =
+            checkpoint_with_runtime_metadata(Some(&state), "6.writing.generating", "batch");
+        assert_eq!(
+            checkpoint[key],
+            json!({"chapter_id":"chapter","analysis":{"id":"result"}})
+        );
+        assert_eq!(state[key]["history_id"], "internal");
+    }
+
+    #[test]
     fn should_preserve_checkpoint_fields_and_override_runtime_metadata() {
         let runtime_state = json!({
             "progress": 42,

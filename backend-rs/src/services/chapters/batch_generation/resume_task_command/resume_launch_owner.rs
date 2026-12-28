@@ -259,11 +259,19 @@ async fn validate_batch_generation_business_checkpoint_for_resume(
         if chapter.project_id != command_state.project_id {
             return Err(ResumeBatchGenerationDomainError::BusinessCheckpointOutputOutOfScope);
         }
-        chapter_commit::verify(commit, &chapter).map_err(|_| {
-            ResumeBatchGenerationDomainError::PrerequisitesBlocked(
-                "Committed chapter changed or checkpoint is invalid".into(),
-            )
-        })?;
+        chapter_commit::verified_history(db, &command_state.batch_id, &chapter, commit)
+            .await
+            .map_err(|error| {
+                if error == chapter_commit::CHANGED {
+                    ResumeBatchGenerationDomainError::PrerequisitesBlocked(
+                        "Committed chapter changed or checkpoint is invalid".into(),
+                    )
+                } else {
+                    ResumeBatchGenerationDomainError::Internal(
+                        "Failed to validate committed chapter history".into(),
+                    )
+                }
+            })?;
         if let Some(link) = commit.get("analysis") {
             // 损坏的关联不能先重置失败任务，再让执行器等到超时。旧凭据没有该字段。
             use ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint;

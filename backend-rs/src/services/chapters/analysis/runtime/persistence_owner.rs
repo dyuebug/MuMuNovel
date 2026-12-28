@@ -6,7 +6,7 @@ use sea_orm::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::models::{chapter, generation_history, plot_analysis, project};
+use crate::models::{chapter, generation_history, plot_analysis};
 use crate::services::chapters::analysis::analyze::{
     apply_analysis_task_state_by_id, AnalysisTaskIdentity, AnalysisTaskStage,
 };
@@ -23,7 +23,7 @@ use crate::services::chapters::batch_generation::runtime_state::{
 };
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
-use crate::services::chapters::generation::GenerationAttempt;
+use crate::services::chapters::generation::{lock_owned_project, GenerationAttempt};
 use crate::services::chapters::single_generation::result_lifecycle::{
     lifecycle_owner::update_history_quality_metrics,
     update_latest_generated_chapter_history_quality_metrics,
@@ -291,16 +291,9 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
     }
 
     // 模型执行期间项目归属可能变化。直接分析没有任务行，也必须复核归属。
-    project::Entity::find_by_id(&chapter_model.project_id)
-        .select_only()
-        .column(project::Column::Id)
-        .filter(project::Column::UserId.eq(user_id))
-        .lock_shared()
-        .into_tuple::<String>()
-        .one(txn)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or(changed)?;
+    if !lock_owned_project(txn, &chapter_model.project_id, user_id).await? {
+        return Err(changed.into());
+    }
 
     // 正文一致时保留事务内读到的最新章节元数据。
     let saved_analysis = build_plot_analysis_active_model(&current_chapter, payload, now)
@@ -312,7 +305,13 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
             run.link_analysis(txn, &current_chapter, &saved_analysis, expected, now)
                 .await?
         }
-        _ => None,
+        GenerationAttempt::Batch(_) => match &pending {
+            Some((task_id, commit)) => {
+                chapter_commit::verified_history(txn, task_id, &current_chapter, commit).await?
+            }
+            None => None,
+        },
+        GenerationAttempt::Direct => None,
     };
     let derivatives =
         synchronize_chapter_analysis_derivatives(txn, &current_chapter, payload, committed_history)

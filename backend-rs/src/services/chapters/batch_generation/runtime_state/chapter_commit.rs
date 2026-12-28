@@ -7,8 +7,12 @@ use sea_orm::{
 use serde_json::{json, Value};
 
 use super::{load_chapter_generation_snapshot, upsert_batch_generation_runtime_snapshot};
-use crate::models::{batch_generation_snapshot, batch_generation_task, chapter, plot_analysis};
+use crate::models::{
+    batch_generation_snapshot, batch_generation_task, chapter, generation_history, plot_analysis,
+};
 use crate::services::chapters::content_digest::chapter_content_digest;
+use crate::services::chapters::generation::history_persistence::validated_generation_payload;
+use crate::services::chapters::generation::lock_owned_project;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::task_status::ChapterTaskStatus;
 
@@ -33,7 +37,10 @@ pub(crate) async fn load_linked_analysis(
     else {
         return Ok(None);
     };
-    plot_analysis::Entity::find_by_id(id).one(db).await
+    plot_analysis::Entity::find_by_id(id)
+        .lock_shared()
+        .one(db)
+        .await
 }
 
 pub(crate) fn verify_analysis(commit: &Value, row: &plot_analysis::Model) -> Option<(i32, bool)> {
@@ -163,7 +170,8 @@ impl<'a> ChapterAttempt<'a> {
         let project_id = self.lock_current_task(&txn).await?;
         let snapshot = load_chapter_generation_snapshot(&txn, self.task_id).await?;
         if let Some(commit) = pending_commit(snapshot.as_ref()) {
-            verify_locked_chapter(&txn, &project_id, self.chapter_id, commit).await?;
+            self.verify_locked_chapter(&txn, &project_id, commit)
+                .await?;
             if commit
                 .get("analysis")
                 .is_some_and(|link| link["project_id"] != project_id)
@@ -172,6 +180,26 @@ impl<'a> ChapterAttempt<'a> {
             }
         }
         Ok((txn, snapshot))
+    }
+
+    async fn verify_locked_chapter(
+        &self,
+        txn: &impl ConnectionTrait,
+        project_id: &str,
+        commit: &Value,
+    ) -> Result<(), String> {
+        let current = chapter::Entity::find_by_id(self.chapter_id)
+            .filter(chapter::Column::ProjectId.eq(project_id))
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or(CHANGED)?;
+        if !lock_owned_project(txn, project_id, self.user_id).await? {
+            return Err(CHANGED.into());
+        }
+        verified_history(txn, self.task_id, &current, commit).await?;
+        Ok(())
     }
 
     pub async fn guard(
@@ -193,9 +221,18 @@ impl<'a> ChapterAttempt<'a> {
     pub async fn record(
         &self,
         txn: &impl ConnectionTrait,
+        project_id: &str,
+        history_id: &str,
         result: &GeneratedChapterResult,
     ) -> Result<(), String> {
-        if !result.content_applied && !result.provisional_draft_saved {
+        if result.chapter_id != self.chapter_id {
+            return Err(CHANGED.into());
+        }
+        // 正文（或候选快照）已锁定，即使字数差为零也要在提交前复核归属。
+        if !lock_owned_project(txn, project_id, self.user_id).await? {
+            return Err(CHANGED.into());
+        }
+        if !result.writes_chapter_content() {
             return Ok(());
         }
         upsert_batch_generation_runtime_snapshot(
@@ -203,6 +240,8 @@ impl<'a> ChapterAttempt<'a> {
             self.task_id,
             json!({
                 (KEY): {
+                    "task_id": self.task_id,
+                    "history_id": history_id,
                     "chapter_id": result.chapter_id,
                     "digest": chapter_content_digest(&result.content),
                     "applied": result.content_applied,
@@ -240,33 +279,63 @@ pub(super) async fn verify_before_clear(
     if task.current_chapter_id.as_deref() != Some(id) {
         return Err(STALE.into());
     }
-    verify_locked_chapter(txn, &task.project_id, id, commit).await
+    ChapterAttempt::from_task(task, id)
+        .verify_locked_chapter(txn, &task.project_id, commit)
+        .await?;
+    // 关闭分析或分析前的质量重试没有关联。已落库的分析必须先发布才能清除。
+    if commit.get("analysis").is_some() {
+        let row = load_linked_analysis(txn, commit)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(CHANGED)?;
+        if row.project_id != task.project_id
+            || !matches!(verify_analysis(commit, &row), Some((_, true)))
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(())
 }
 
-async fn verify_locked_chapter(
-    txn: &impl ConnectionTrait,
-    project_id: &str,
-    id: &str,
+/// 只有旧凭据可以缺少两个标识。损坏的新凭据不能退回按正文查最近历史。
+pub(crate) async fn verified_history(
+    db: &impl ConnectionTrait,
+    task_id: &str,
+    chapter: &chapter::Model,
     commit: &Value,
-) -> Result<(), String> {
-    let current = chapter::Entity::find_by_id(id)
-        .filter(chapter::Column::ProjectId.eq(project_id))
-        .lock_exclusive()
-        .one(txn)
+) -> Result<Option<generation_history::Model>, String> {
+    if commit.get("history_id").is_none() && commit.get("task_id").is_none() {
+        verify(commit, chapter)?;
+        return Ok(None);
+    }
+    if commit["task_id"] != task_id {
+        return Err(CHANGED.into());
+    }
+    let history_id = commit["history_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(CHANGED)?;
+    let history = generation_history::Entity::find_by_id(history_id)
+        .lock_shared()
+        .one(db)
         .await
         .map_err(|error| error.to_string())?
         .ok_or(CHANGED)?;
-    verify(commit, &current).map(|_| ())
+    validated_generation_payload(chapter, &history, commit).ok_or(CHANGED)?;
+    Ok(Some(history))
 }
 
-pub(crate) fn restore(
+pub(crate) async fn restore(
+    db: &impl ConnectionTrait,
+    task_id: &str,
     snapshot: Option<&batch_generation_snapshot::Model>,
     chapter: &chapter::Model,
 ) -> Result<Option<GeneratedChapterResult>, String> {
     let Some(commit) = pending_commit(snapshot) else {
         return Ok(None);
     };
-    let applied = verify(commit, chapter)?;
+    verified_history(db, task_id, chapter, commit).await?;
+    let applied = commit["applied"].as_bool().ok_or(CHANGED)?;
     let content = chapter.content.as_deref().ok_or(CHANGED)?;
     Ok(Some(GeneratedChapterResult {
         chapter_id: chapter.id.clone(),
@@ -289,14 +358,13 @@ pub(crate) fn restore(
 
 pub(crate) const CHANGED: &str = "已提交的章节内容或检查点已变更，请检查正文后重新发起任务";
 
-pub(crate) fn verify(commit: &serde_json::Value, chapter: &chapter::Model) -> Result<bool, String> {
+fn verify(commit: &Value, chapter: &chapter::Model) -> Result<(), String> {
     let content = chapter.content.as_deref().ok_or(CHANGED)?;
     if commit["chapter_id"] != chapter.id || commit["digest"] != chapter_content_digest(content) {
         return Err(CHANGED.into());
     }
-    commit["applied"]
-        .as_bool()
-        .ok_or_else(|| CHANGED.to_string())
+    commit["applied"].as_bool().ok_or(CHANGED)?;
+    Ok(())
 }
 
 // 同一批次的所有步骤在驱动 future 内串行执行。取消/恢复命令在作用域外独立运行。

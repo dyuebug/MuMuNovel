@@ -436,7 +436,7 @@ impl BatchGenerationAnalysisAttemptPlan {
     ) -> Result<BatchGenerationAnalysisAttemptResolution, FollowUpAnalysisError> {
         match result {
             Ok(mut result) => {
-                let analysis = result
+                let mut analysis: Option<plot_analysis::Model> = result
                     .get_mut("analysis")
                     .map(|record| serde_json::from_value(record.take()))
                     .transpose()
@@ -445,6 +445,15 @@ impl BatchGenerationAnalysisAttemptPlan {
                     .begin_analysis_progress(db)
                     .await
                     .map_err(FollowUpAnalysisError::progress)?;
+                if let Some(commit) = pending_commit(snapshot.as_ref()) {
+                    // 回调必须属于本次分析。与恢复路径一样，评分以事务内回读的记录为准。
+                    let returned = analysis.as_ref().ok_or(FollowUpAnalysisError::Checkpoint)?;
+                    chapter_commit::verify_analysis(commit, returned)
+                        .ok_or(FollowUpAnalysisError::Checkpoint)?;
+                    analysis = chapter_commit::load_linked_analysis(&txn, commit)
+                        .await
+                        .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
+                }
                 let quality =
                     BatchGenerationAnalysisCompletionPersistencePlan::from_generated_result(
                         snapshot,
