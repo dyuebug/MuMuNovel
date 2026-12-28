@@ -458,16 +458,17 @@ impl BatchGenerationAnalysisAttemptPlan {
             retry_count: self.analysis_retry_count,
         };
 
+        let analysis = attempt.for_analysis(&key);
         let result = if let Some(prepared_analysis) = prepared_analysis {
             prepared_analysis
-                .execute(db, attempt.user_id, Some(attempt))
+                .execute(db, attempt.user_id, Some(&analysis))
                 .await
         } else {
             analyze_generated_chapter_follow_up(
                 db,
                 attempt.user_id,
                 &generated_result,
-                GenerationAttempt::Batch(attempt),
+                GenerationAttempt::Batch(&analysis),
             )
             .await
             .map_err(|error| format_analysis_error_message(&error))
@@ -490,7 +491,11 @@ impl BatchGenerationAnalysisAttemptPlan {
                     .map(|record| serde_json::from_value(record.take()))
                     .transpose()
                     .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
+                if generated_result.chapter_id != attempt.chapter_id {
+                    return Err(FollowUpAnalysisError::Checkpoint);
+                }
                 let (txn, snapshot) = attempt
+                    .for_analysis(&key)
                     .begin_analysis_progress(db)
                     .await
                     .map_err(FollowUpAnalysisError::progress)?;

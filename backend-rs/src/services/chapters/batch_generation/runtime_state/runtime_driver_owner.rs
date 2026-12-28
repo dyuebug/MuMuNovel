@@ -238,6 +238,7 @@ impl PreparedBatchGenerationStepExecution {
                 started_at: super::chapter_commit::run_timestamp(),
                 completed: progress.completed,
                 retry: self.retry_count,
+                analysis: None,
             };
             let progression = match self.execute_attempt(db, &attempt, session, progress).await {
                 Ok(progression) => progression,
@@ -781,28 +782,24 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         analysis_error: &str,
         key: &AnalysisAttemptKey,
     ) -> BatchGenerationAttemptProgression {
+        let analysis_retry = key.retry_count;
+        let reason = format!("分析失败，已重试{analysis_retry}次: {analysis_error}");
+        // 任务与章节失败条目使用生成计数，分析次数只进入分析诊断。
         let mut failure = BatchGenerationRuntimePersistencePlan::failed(
             BatchGenerationFailedChapterContext::new(
                 Some(&self.chapter_model.id),
                 Some(self.chapter_model.chapter_number),
                 Some(&self.chapter_model.title),
                 self.progress.clone(),
-                MAX_ANALYSIS_ATTEMPTS,
+                retry_count,
             ),
             BatchGenerationFailureKind::GenerationError,
-            format!(
-                "章节分析失败，已重试{MAX_ANALYSIS_ATTEMPTS}次: {}",
-                analysis_error
-            ),
-            format!(
-                "第{}章分析失败，已重试{MAX_ANALYSIS_ATTEMPTS}次: {}",
-                self.chapter_model.chapter_number, analysis_error
-            ),
+            format!("章节{reason}"),
+            format!("第{}章{reason}", self.chapter_model.chapter_number),
         );
-        failure.expected_retry_count = Some(retry_count);
         failure.runtime_patch = Some(json!({
             "analysis_last_error": analysis_error,
-            "analysis_retry_count": MAX_ANALYSIS_ATTEMPTS,
+            "analysis_retry_count": analysis_retry,
             "analysis_max_retries": MAX_ANALYSIS_ATTEMPTS,
         }));
         let changed = BatchGenerationStepFailureContext::from_chapter(

@@ -177,6 +177,7 @@ mod tests {
             started_at: Some(started),
             completed: 0,
             retry: 0,
+            analysis: None,
         };
         let result = GeneratedChapterResult {
             chapter_id: chapter.id.clone(),

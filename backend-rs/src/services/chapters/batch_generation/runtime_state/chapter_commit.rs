@@ -64,23 +64,38 @@ pub(crate) struct AnalysisAttemptKey {
     pub(super) retry_count: i32,
 }
 
-// 成功和失败只能消费同一个启动检查点。直接分析要求显式的 null 子任务 ID。
-fn active_analysis_retry(
-    snapshot: Option<&batch_generation_snapshot::Model>,
-    chapter_id: &str,
-    task_id: Option<&str>,
-) -> Result<i32, String> {
-    let state = snapshot
-        .and_then(|s| s.workflow_runtime_state.as_ref())
-        .ok_or(STALE)?;
-    if state["last_event"] != "analysis_started"
-        || state["analysis_started_chapter_id"] != chapter_id
-        || state.get("analysis_task_id") != Some(&json!(task_id))
-        || pending_commit(snapshot).is_some_and(|commit| commit.get("analysis").is_some())
-    {
-        return Err(STALE.into());
+impl AnalysisAttemptKey {
+    // 即时回调必须来自本章本轮启动。直接分析也必须有显式的 null 子任务 ID。
+    fn verify_started(
+        &self,
+        snapshot: Option<&batch_generation_snapshot::Model>,
+        chapter_id: &str,
+    ) -> Result<(), String> {
+        let state = snapshot
+            .and_then(|s| s.workflow_runtime_state.as_ref())
+            .ok_or(STALE)?;
+        if state["last_event"] != "analysis_started"
+            || state["analysis_started_chapter_id"] != chapter_id
+            || state.get("analysis_task_id") != Some(&json!(self.task_id))
+            || analysis_retry_count(&state["analysis_retry_count"]) != Some(self.retry_count)
+        {
+            return Err(STALE.into());
+        }
+        Ok(())
     }
-    analysis_retry_count(&state["analysis_retry_count"]).ok_or_else(|| STALE.into())
+
+    // 结果关联后仅允许发布该结果，不能再落库、重试或写失败。
+    fn verify_open(
+        &self,
+        snapshot: Option<&batch_generation_snapshot::Model>,
+        chapter_id: &str,
+    ) -> Result<(), String> {
+        self.verify_started(snapshot, chapter_id)?;
+        if pending_commit(snapshot).is_some_and(|commit| commit.get("analysis").is_some()) {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct ChapterAttempt<'a> {
@@ -90,6 +105,7 @@ pub(crate) struct ChapterAttempt<'a> {
     pub started_at: Option<NaiveDateTime>,
     pub completed: i32,
     pub retry: i32,
+    pub(crate) analysis: Option<&'a AnalysisAttemptKey>,
 }
 
 impl<'a> ChapterAttempt<'a> {
@@ -102,6 +118,17 @@ impl<'a> ChapterAttempt<'a> {
             started_at: task.started_at,
             completed: task.completed_chapters,
             retry: task.current_retry_count,
+            analysis: None,
+        }
+    }
+
+    pub(super) fn for_analysis<'b>(&self, key: &'b AnalysisAttemptKey) -> ChapterAttempt<'b>
+    where
+        'a: 'b,
+    {
+        ChapterAttempt {
+            analysis: Some(key),
+            ..*self
         }
     }
 
@@ -158,15 +185,16 @@ impl<'a> ChapterAttempt<'a> {
         {
             return Err(STALE.into());
         }
+        let key = self.analysis.ok_or(STALE)?;
+        if key.task_id.as_deref().unwrap_or_default() != analysis_task_id {
+            return Err(STALE.into());
+        }
         let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
+        key.verify_open(snapshot.as_ref(), self.chapter_id)?;
         let Some(commit) = pending_commit(snapshot.as_ref()) else {
             return Ok(None);
         };
-        let retry = active_analysis_retry(
-            snapshot.as_ref(),
-            self.chapter_id,
-            (!analysis_task_id.is_empty()).then_some(analysis_task_id),
-        )?;
+        let retry = key.retry_count;
         verify(commit, chapter)?;
         let mut commit = commit.clone();
         commit["analysis"] = json!({"project_id":project_id,"retry_count":retry,"published":false});
@@ -181,14 +209,7 @@ impl<'a> ChapterAttempt<'a> {
         expected: &AnalysisAttemptKey,
     ) -> Result<(), String> {
         let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
-        let retry = active_analysis_retry(
-            snapshot.as_ref(),
-            self.chapter_id,
-            expected.task_id.as_deref(),
-        )?;
-        if retry != expected.retry_count {
-            return Err(STALE.into());
-        }
+        expected.verify_open(snapshot.as_ref(), self.chapter_id)?;
         if let Some(commit) = pending_commit(snapshot.as_ref()) {
             self.verify_locked_chapter(txn, project_id, commit).await?;
         }
@@ -222,6 +243,9 @@ impl<'a> ChapterAttempt<'a> {
         let txn = db.begin().await.map_err(|e| e.to_string())?;
         let project_id = self.lock_current_task(&txn).await?;
         let snapshot = load_chapter_generation_snapshot(&txn, self.task_id).await?;
+        if let Some(key) = self.analysis {
+            key.verify_started(snapshot.as_ref(), self.chapter_id)?;
+        }
         if let Some(commit) = pending_commit(snapshot.as_ref()) {
             self.verify_locked_chapter(&txn, &project_id, commit)
                 .await?;
@@ -325,13 +349,20 @@ pub(super) async fn verify_before_clear(
     chapter_id: Option<&str>,
     snapshot: Option<&batch_generation_snapshot::Model>,
 ) -> Result<(), String> {
-    let Some(commit) = pending_commit(snapshot) else {
-        return Ok(());
-    };
-    let id = chapter_id.ok_or(CHANGED)?;
+    let id = chapter_id.ok_or(STALE)?;
     if task.current_chapter_id.as_deref() != Some(id) {
         return Err(STALE.into());
     }
+    // 当前分析持有执行权，迟到的收尾不能清除凭据，也不能把未发布误判为正文冲突。
+    let event = snapshot
+        .and_then(|s| s.workflow_runtime_state.as_ref())
+        .and_then(|state| state["last_event"].as_str());
+    if matches!(event, Some("analysis_started" | "analysis_retry")) {
+        return Err(STALE.into());
+    }
+    let Some(commit) = pending_commit(snapshot) else {
+        return Ok(());
+    };
     ChapterAttempt::from_task(task, id)
         .verify_locked_chapter(txn, &task.project_id, commit)
         .await?;
