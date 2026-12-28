@@ -20,7 +20,8 @@ use crate::services::chapters::single_generation::prepare::{
     PrepareSingleChapterGenerationRequestError, SingleChapterGenerationTarget,
 };
 use crate::services::chapters::single_generation::runtime_state::{
-    SingleGenerationRuntimeLaunchInput, SingleGenerationRuntimeLifecyclePlan,
+    chapter_commit as single_commit, SingleGenerationRuntimeLaunchInput,
+    SingleGenerationRuntimeLifecyclePlan,
 };
 use crate::services::workflows::business_checkpoint::{
     validate_business_checkpoint_idempotency_key, BusinessCheckpointOutputReferenceV1,
@@ -188,6 +189,10 @@ pub(super) fn committed_resume_ids(
     } else {
         return Ok(None);
     };
+    // 批次进度和单章正文凭据不能同时决定恢复位置。
+    if single_commit::from_runtime(runtime).is_some() {
+        return Err(ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint);
+    }
     let ids = state.parsed_chapter_ids();
     let pos = ids
         .iter()
@@ -206,6 +211,31 @@ async fn validate_batch_generation_business_checkpoint_for_resume(
     snapshot: Option<&batch_generation_snapshot::Model>,
 ) -> Result<(), ResumeBatchGenerationDomainError> {
     use crate::services::chapters::batch_generation::runtime_state::chapter_commit;
+    if let Some(commit) = snapshot.and_then(single_commit::pending) {
+        use ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint;
+        let Ok(ResumeExecutionSelection::SingleChapter { chapter_id }) =
+            command_state.resolve_execution_selection()
+        else {
+            return Err(InvalidBusinessCheckpoint);
+        };
+        if command_state.parsed_chapter_ids() != [chapter_id.as_str()] {
+            return Err(InvalidBusinessCheckpoint);
+        }
+        single_commit::restore(
+            db,
+            &command_state.batch_id,
+            &command_state.project_id,
+            &chapter_id,
+            commit,
+        )
+        .await
+        .map_err(|_| {
+            ResumeBatchGenerationDomainError::Internal(
+                "Failed to validate single chapter commit".into(),
+            )
+        })?
+        .ok_or(InvalidBusinessCheckpoint)?;
+    }
     if let Some(commit) = chapter_commit::pending_commit(snapshot) {
         let id = commit["chapter_id"]
             .as_str()
@@ -337,12 +367,16 @@ impl BatchGenerationResumeLaunchPersistencePlan {
         user_id: &str,
         single_generation_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) -> Result<Self, String> {
+        let single_commit = existing_workflow_runtime_state
+            .as_ref()
+            .and_then(single_commit::from_runtime);
         let (dispatch_plan, runtime_state_seed) =
             ResumeExecutionDispatchPlan::from_validated_execution(
                 db,
                 user_id,
                 execution_plan,
                 restored_runtime_state,
+                single_commit,
                 normalize_chapter_generation_target_word_count(Some(
                     command_state.target_word_count,
                 )),
@@ -447,6 +481,12 @@ impl BatchGenerationResumeLaunchPersistencePlan {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ResumeExecutionDispatchPlan {
+    CommittedSingle {
+        chapter_id: String,
+        user_id: String,
+        enable_analysis: bool,
+        expected_commit: Value,
+    },
     SingleChapter {
         runtime_input: Box<SingleGenerationRuntimeLaunchInput>,
     },
@@ -564,6 +604,7 @@ impl ResumeExecutionDispatchPlan {
         user_id: &str,
         execution_plan: ValidatedResumeExecutionPlan,
         restored_runtime_state: RestoredResumeRuntimeStateProjection,
+        single_commit: Option<&Value>,
         target_word_count: i32,
         single_generation_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) -> Result<(Self, Option<Value>), String> {
@@ -571,6 +612,21 @@ impl ResumeExecutionDispatchPlan {
             ValidatedResumeExecutionPlan::SingleChapter {
                 validated_single_chapter_target,
             } => {
+                // 已提交正文不再准备生成模型和调研。领取后仍须复核同一份凭据。
+                if let Some(commit) = single_commit {
+                    return Ok((
+                        Self::CommittedSingle {
+                            chapter_id: validated_single_chapter_target.chapter_id,
+                            user_id: user_id.to_owned(),
+                            enable_analysis: restored_runtime_state
+                                .request_runtime_state
+                                .compat_options
+                                .enable_analysis(),
+                            expected_commit: commit.clone(),
+                        },
+                        restored_runtime_state.runtime_state_seed,
+                    ));
+                }
                 let PreparedSingleChapterResumeRuntimeLaunch {
                     runtime_input,
                     runtime_state_seed,
@@ -591,6 +647,9 @@ impl ResumeExecutionDispatchPlan {
                 ))
             }
             ValidatedResumeExecutionPlan::Batch { chapter_ids } => {
+                if single_commit.is_some() {
+                    return Err(single_commit::CHANGED.to_owned());
+                }
                 let PreparedBatchGenerationResumeRuntimeLaunch {
                     runtime_input,
                     runtime_state_seed,
@@ -628,6 +687,28 @@ impl ResumeExecutionDispatchPlan {
                     single_generation_gateway_config,
                 )
                 .spawn(db)
+            }
+            ResumeExecutionDispatchPlan::CommittedSingle {
+                chapter_id,
+                user_id,
+                enable_analysis,
+                expected_commit,
+            } => {
+                tokio::spawn(async move {
+                    if SingleGenerationRuntimeLifecyclePlan::resume_committed(
+                        &db,
+                        &queued,
+                        &chapter_id,
+                        &user_id,
+                        enable_analysis,
+                        &expected_commit,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("单章生成恢复已停止，任务状态已变化或保存失败");
+                    }
+                });
             }
             ResumeExecutionDispatchPlan::Batch { mut runtime_input } => {
                 runtime_input.candidate_gateway_config = single_generation_gateway_config;

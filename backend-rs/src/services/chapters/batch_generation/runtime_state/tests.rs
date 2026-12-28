@@ -3320,14 +3320,10 @@ async fn seed_cancel_runtime_owner_fixture(
 fn attempt_for_task(
     task: &batch_generation_task::Model,
 ) -> super::chapter_commit::ChapterAttempt<'_> {
-    super::chapter_commit::ChapterAttempt {
-        task_id: &task.id,
-        user_id: &task.user_id,
-        chapter_id: task.current_chapter_id.as_deref().unwrap(),
-        started_at: task.started_at,
-        completed: task.completed_chapters,
-        retry: task.current_retry_count,
-    }
+    super::chapter_commit::ChapterAttempt::from_task(
+        task,
+        task.current_chapter_id.as_deref().unwrap(),
+    )
 }
 
 fn preparation_session(user_id: String) -> BatchGenerationRuntimeSession {
@@ -3352,6 +3348,116 @@ fn retry_plan_for_running_task() -> super::BatchGenerationRetryPersistencePlan {
         "transient",
         super::BatchGenerationRetryPersistenceContract::Generic,
     )
+}
+
+#[tokio::test]
+async fn retry_backoff_stops_on_remote_cancellation_or_takeover() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    assert_retry_backoff_stops(&db).await;
+}
+
+async fn assert_retry_backoff_stops(db: &DatabaseConnection) {
+    use super::follow_up_analysis_owner::FollowUpAnalysisError;
+    use tokio::time::{timeout, Duration};
+
+    for (scenario, event, expected_retry) in [
+        ("generic", "chapter_retry", 3),
+        ("quality", "chapter_retry", 3),
+        ("analysis", "analysis_retry", 1),
+    ] {
+        let id = format!("backoff-{scenario}");
+        let task = seed_cancel_runtime_owner_fixture(db, &id, "user-backoff").await;
+        let mut active: batch_generation_task::ActiveModel = task.into();
+        active.current_retry_count = Set(if scenario == "analysis" { 1 } else { 2 });
+        let task = active.update(db).await.unwrap();
+        let started_at = task.started_at.unwrap();
+        let attempt = attempt_for_task(&task);
+        let wait = async {
+            if scenario == "analysis" {
+                let plan = super::BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
+                    3,
+                    "timeout".into(),
+                    1,
+                );
+                assert!(matches!(
+                    plan.persist_and_resolve(db, &attempt).await,
+                    Err(FollowUpAnalysisError::Checkpoint)
+                ));
+                return;
+            }
+            let mut chapter =
+                crate::services::chapters::test_support::prerequisite_test_chapter(3, None);
+            chapter.id = attempt.chapter_id.into();
+            let progress = BatchGenerationStepProgress::new(1, 3);
+            let outcome = if scenario == "quality" {
+                super::BatchGenerationQualityGateRoutingPlan::from_terminal_semantics(
+                    &chapter,
+                    &progress,
+                    None,
+                    attempt.retry,
+                    task.max_retries,
+                    BatchGenerationFailedTerminalSemantics {
+                        kind: BatchGenerationFailedTerminalKind::Retry,
+                        reason: "retry",
+                        label: "自动修复后重试".into(),
+                        review_required: false,
+                        can_resume: true,
+                    },
+                )
+                .unwrap()
+                .persist_and_resolve(db, &attempt)
+                .await
+            } else {
+                super::BatchGenerationGenericFailureRoutingPlan::from_step_error(
+                    &chapter,
+                    &progress,
+                    attempt.retry,
+                    task.max_retries,
+                    BatchGenerationFailureKind::GenerationError,
+                    "timeout",
+                )
+                .persist_and_resolve(db, &attempt)
+                .await
+            };
+            assert_eq!(
+                outcome,
+                BatchGenerationAttemptProgression::Driver(
+                    BatchGenerationRuntimeDriverProgression::Stop
+                )
+            );
+        };
+        let read = || batch_generation_task::Entity::find_by_id(&id).one(db);
+        let snapshot = || super::load_chapter_generation_snapshot(db, &id);
+        let replace = async {
+            // 不通知本地令牌，等重试事务提交后再模拟别的进程取消或接管。
+            let checkpoint = loop {
+                let row = snapshot().await.unwrap().unwrap();
+                if row.workflow_runtime_state.as_ref().unwrap()["last_event"] == event {
+                    break row;
+                }
+                tokio::task::yield_now().await;
+            };
+            let current = read().await.unwrap().unwrap();
+            assert_eq!(current.current_retry_count, expected_retry);
+            let mut active: batch_generation_task::ActiveModel = current.into();
+            if scenario == "generic" {
+                active.status = Set("cancelled".into());
+            } else {
+                active.started_at = Set(Some(started_at + chrono::Duration::seconds(1)));
+            }
+            (active.update(db).await.unwrap(), checkpoint)
+        };
+        let (_, (current, checkpoint)) = timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                super::chapter_commit::RUN_STARTED_AT.scope(started_at, wait),
+                replace
+            )
+        })
+        .await
+        .expect("退避时应主动识别执行权变化");
+        assert_eq!(read().await.unwrap(), Some(current));
+        assert_eq!(snapshot().await.unwrap(), Some(checkpoint));
+    }
 }
 
 #[tokio::test]
@@ -3884,10 +3990,14 @@ async fn cross_process_cancel_and_reclaim_fences_the_previous_run() {
         assert!(output.status.success(), "{output:?}");
         std::future::pending::<Result<(), String>>().await
     });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
-        .await
-        .unwrap();
+    let backoff = GenerationAttempt::Batch(&attempt).wait_for_backoff(&db, 10);
+    let (result, retry) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(wait, backoff)
+    })
+    .await
+    .unwrap();
     assert_eq!(result.unwrap_err(), super::chapter_commit::STALE);
+    assert_eq!(retry.unwrap_err(), super::chapter_commit::STALE);
     // 两进程不共享令牌，且两轮章节、进度、重试都相同，只能靠启动时间拒绝迟到写入。
     assert!(!registration.token().is_cancelled());
     let task = || batch_generation_task::Entity::find_by_id(id).one(&db);
@@ -4323,6 +4433,7 @@ async fn postgres_batch_generation_races_and_late_progress() {
     assert_late_steps_rejected(&db).await;
     assert_superseded_analysis_rejected(&db).await;
     assert_cancel_preserves_progress(&db).await;
+    assert_retry_backoff_stops(&db).await;
     for i in 0..8 {
         assert_single_terminal_owner(db.clone(), &format!("pg-terminal-{i}")).await;
     }
@@ -6846,7 +6957,19 @@ fn should_keep_batch_generation_post_analysis_terminal_plan_owner_contract() {
 
 #[tokio::test]
 async fn should_build_batch_generation_retry_progression_plan_owner_contract() {
-    let outcome = BatchGenerationRetryProgressionPlan::new(2).execute().await;
+    let db = crate::services::chapters::test_support::task_db().await;
+    let task = seed_cancel_runtime_owner_fixture(&db, "backoff-completed", "user-1").await;
+    let mut active: batch_generation_task::ActiveModel = task.into();
+    active.current_retry_count = Set(1);
+    let previous = active.update(&db).await.unwrap();
+    let mut active: batch_generation_task::ActiveModel = previous.clone().into();
+    active.current_retry_count = Set(2);
+    active.update(&db).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let outcome = BatchGenerationRetryProgressionPlan::new(2)
+        .execute(&db, &attempt_for_task(&previous))
+        .await;
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4));
 
     assert_eq!(outcome, BatchGenerationAttemptProgression::Retry(2));
 }

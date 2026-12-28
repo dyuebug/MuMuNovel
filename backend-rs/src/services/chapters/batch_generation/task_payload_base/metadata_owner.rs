@@ -70,6 +70,8 @@ pub(crate) fn checkpoint_with_runtime_metadata(
         .cloned()
         .unwrap_or_default();
     checkpoint.remove(QueuedGeneration::KEY);
+    checkpoint
+        .remove(crate::services::chapters::single_generation::runtime_state::chapter_commit::KEY);
     checkpoint.insert("stage_code".to_string(), json!(stage_code));
     checkpoint.insert("execution_mode".to_string(), json!(execution_mode));
     checkpoint

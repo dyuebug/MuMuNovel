@@ -60,7 +60,19 @@ pub(crate) struct ChapterAttempt<'a> {
     pub retry: i32,
 }
 
-impl ChapterAttempt<'_> {
+impl<'a> ChapterAttempt<'a> {
+    // 准备阶段可能尚未切换到目标章，重试提交时才把它写入任务行。
+    pub(crate) fn from_task(task: &'a batch_generation_task::Model, chapter_id: &'a str) -> Self {
+        Self {
+            task_id: &task.id,
+            user_id: &task.user_id,
+            chapter_id,
+            started_at: task.started_at,
+            completed: task.completed_chapters,
+            retry: task.current_retry_count,
+        }
+    }
+
     pub(super) async fn begin_progress(
         &self,
         db: &impl TransactionTrait,

@@ -6,6 +6,7 @@ use crate::services::chapters::generation::runtime::story_repair_quality_context
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::single_generation::prepare::check_chapter_generation_prerequisites;
 
+use super::chapter_commit::ChapterAttempt;
 use super::follow_up_analysis_owner::{FollowUpAnalysisError, MAX_ANALYSIS_ATTEMPTS};
 use super::{
     build_batch_generation_selected_candidate_event_snapshot, load_chapter_generation_snapshot,
@@ -204,7 +205,7 @@ impl PreparedBatchGenerationStepExecution {
             task.max_retries.max(0),
             kind,
         )
-        .persist_and_resolve(db, task_id)
+        .persist_and_resolve(db, &ChapterAttempt::from_task(&task, chapter_id))
         .await)
     }
 
@@ -230,7 +231,7 @@ impl PreparedBatchGenerationStepExecution {
                 return BatchGenerationRuntimeDriverProgression::Stop;
             }
 
-            let attempt = super::chapter_commit::ChapterAttempt {
+            let attempt = ChapterAttempt {
                 task_id,
                 user_id: &session.user_id,
                 chapter_id: &self.chapter_model.id,
@@ -249,7 +250,7 @@ impl PreparedBatchGenerationStepExecution {
                         BatchGenerationFailureKind::GenerationError,
                         &error,
                     )
-                    .persist_and_resolve(db, task_id)
+                    .persist_and_resolve(db, &attempt)
                     .await
                 }
             };
@@ -264,7 +265,7 @@ impl PreparedBatchGenerationStepExecution {
     async fn execute_attempt(
         &self,
         db: &DatabaseConnection,
-        attempt: &super::chapter_commit::ChapterAttempt<'_>,
+        attempt: &ChapterAttempt<'_>,
         session: &BatchGenerationRuntimeSession,
         progress: &BatchGenerationStepProgress,
     ) -> Result<BatchGenerationAttemptProgression, String> {
@@ -433,7 +434,10 @@ pub(super) async fn resolve_non_applied_generated_result_quality_gate_outcome(
     };
     let state = build_non_applied_generated_result_quality_runtime_state(generated_result);
     let plan = quality_retry_plan(chapter_model, progress, &task, None, Some(&state))?;
-    Some(plan.persist_and_resolve(db, task_id).await)
+    Some(
+        plan.persist_and_resolve(db, &ChapterAttempt::from_task(&task, &chapter_model.id))
+            .await,
+    )
 }
 
 // 缺少执行权或读取失败时停止，不能把未知预算解释成重试已耗尽。
@@ -721,7 +725,12 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             snapshot.as_ref(),
             current_state,
         ) {
-            return plan.persist_and_resolve(db, task_id).await;
+            return plan
+                .persist_and_resolve(
+                    db,
+                    &ChapterAttempt::from_task(&task, &self.chapter_model.id),
+                )
+                .await;
         }
 
         let context = BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot);

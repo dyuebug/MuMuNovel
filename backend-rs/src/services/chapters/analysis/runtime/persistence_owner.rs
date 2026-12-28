@@ -322,6 +322,9 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
         )
         .await?;
     }
+    if let GenerationAttempt::Single(run) = attempt {
+        run.link_analysis(txn, &saved_analysis, now).await?;
+    }
     Ok((current_chapter, saved_analysis, derivatives))
 }
 
@@ -576,6 +579,7 @@ mod tests {
         let db = setup_persistence_db().await;
         seed_persistence_context(&db, "running").await;
         let run = SingleGenerationRun {
+            project_id: PROJECT_ID.into(),
             task_id: "single-before-analysis".into(),
             user_id: USER_ID.into(),
             chapter_id: CHAPTER_ID.into(),
@@ -611,6 +615,7 @@ mod tests {
         crate::services::chapters::test_support::create_task_tables(&db).await;
         let chapter = seed_persistence_context(&db, "running").await;
         let run = SingleGenerationRun {
+            project_id: PROJECT_ID.into(),
             task_id: "single-analysis".into(),
             user_id: USER_ID.into(),
             chapter_id: CHAPTER_ID.into(),

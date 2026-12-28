@@ -1,4 +1,4 @@
-use super::SingleGenerationRun;
+use super::{chapter_commit, SingleGenerationRun};
 use crate::services::chapters::batch_generation::runtime_state::QueuedGeneration;
 use crate::services::chapters::generation::GenerationAttempt;
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -136,7 +136,7 @@ impl SingleGenerationRuntimeLifecyclePlan {
     }
 
     async fn execute(self, db: &DatabaseConnection) -> Result<(), String> {
-        let run = SingleGenerationTaskStage::persist_runtime_preparation(
+        let (run, pending) = SingleGenerationTaskStage::persist_runtime_preparation(
             db,
             &self.queued,
             &self.runtime_input.chapter_id,
@@ -151,18 +151,54 @@ impl SingleGenerationRuntimeLifecyclePlan {
                 .compat_options
                 .enable_analysis(),
         };
-        match self
+        if pending.is_some() {
+            return outcome
+                .persist_failed_generation(db, chapter_commit::CHANGED.into())
+                .await;
+        }
+        let result = self
             .runtime_input
             .execute_generation_with_gateway_config(
                 db,
                 Some(&outcome.run),
                 self.candidate_gateway_config,
             )
-            .await
-        {
-            Ok(result) => outcome.persist_generated_result(db, &result).await,
-            Err(error) => outcome.persist_failed_generation(db, error).await,
+            .await;
+        outcome.finish(db, result).await
+    }
+
+    pub(crate) async fn resume_committed(
+        db: &DatabaseConnection,
+        queued: &QueuedGeneration,
+        chapter_id: &str,
+        user_id: &str,
+        enable_analysis: bool,
+        expected_commit: &Value,
+    ) -> Result<(), String> {
+        let (run, pending) =
+            SingleGenerationTaskStage::persist_runtime_preparation(db, queued, chapter_id, user_id)
+                .await?;
+        let outcome = SingleGenerationRuntimeOutcome {
+            run,
+            enable_analysis: enable_analysis && expected_commit.get("analysis_id").is_none(),
+        };
+        if pending.as_ref() != Some(expected_commit) {
+            return outcome
+                .persist_failed_generation(db, chapter_commit::CHANGED.into())
+                .await;
         }
+        let run = &outcome.run;
+        let result = chapter_commit::restore(
+            db,
+            &run.task_id,
+            &run.project_id,
+            &run.chapter_id,
+            expected_commit,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result.ok_or_else(|| chapter_commit::CHANGED.to_owned()));
+        outcome.finish(db, result).await
     }
 }
 
@@ -173,6 +209,17 @@ pub(crate) struct SingleGenerationRuntimeOutcome {
 }
 
 impl SingleGenerationRuntimeOutcome {
+    async fn finish(
+        &self,
+        db: &DatabaseConnection,
+        result: Result<GeneratedChapterResult, String>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(result) => self.persist_generated_result(db, &result).await,
+            Err(error) => self.persist_failed_generation(db, error).await,
+        }
+    }
+
     async fn persist_generated_result(
         &self,
         db: &DatabaseConnection,
@@ -299,7 +346,7 @@ impl SingleGenerationRuntimeOutcome {
             error_message,
             failed_entry,
         } = terminal_state;
-        let merged_checkpoint_payload =
+        let mut merged_checkpoint_payload =
             build_single_generation_runtime_terminal_checkpoint_projection(
                 SingleGenerationSnapshotStage::Failed,
                 chapter_id,
@@ -308,6 +355,10 @@ impl SingleGenerationRuntimeOutcome {
                 Some(checkpoint_payload),
                 generated_result,
             );
+        // 质量门已给出明确终态，用户下次主动重试可以重新生成。恢复校验失败则保留凭据。
+        if generated_result.is_some() {
+            merged_checkpoint_payload[chapter_commit::KEY] = Value::Null;
+        }
         SingleGenerationTaskStage::Failed
             .persist_with_checkpoint_payload(
                 db,
@@ -338,15 +389,17 @@ impl SingleGenerationRuntimeOutcome {
             None,
             Some(generated_result),
         );
-        let completed_checkpoint = build_single_generation_runtime_terminal_checkpoint_projection(
-            SingleGenerationSnapshotStage::Completed,
-            chapter_id,
-            Some(*chapter_number),
-            Some(*word_count),
-            None,
-            Some(generated_result),
-        );
+        let mut completed_checkpoint =
+            build_single_generation_runtime_terminal_checkpoint_projection(
+                SingleGenerationSnapshotStage::Completed,
+                chapter_id,
+                Some(*chapter_number),
+                Some(*word_count),
+                None,
+                Some(generated_result),
+            );
 
+        completed_checkpoint[chapter_commit::KEY] = Value::Null;
         SingleGenerationTaskStage::Completed
             .persist_with_checkpoint_payload(
                 db,

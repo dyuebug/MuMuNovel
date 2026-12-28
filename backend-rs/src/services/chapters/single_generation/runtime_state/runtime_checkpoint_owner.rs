@@ -271,7 +271,7 @@ impl SingleGenerationTaskStage {
         queued: &QueuedGeneration,
         chapter_id: &str,
         user_id: &str,
-    ) -> Result<SingleGenerationRun, String> {
+    ) -> Result<(SingleGenerationRun, Option<Value>), String> {
         let txn = db.begin().await.map_err(|error| error.to_string())?;
         let task_id = queued.task_id.as_str();
         let task = locked_task(&txn, batch_generation_task::Entity::find_by_id(task_id)).await?;
@@ -288,20 +288,30 @@ impl SingleGenerationTaskStage {
         let saved = active.update(&txn).await.map_err(|e| e.to_string())?;
         let run = SingleGenerationRun {
             task_id: saved.id,
+            project_id: saved.project_id,
             user_id: saved.user_id,
             chapter_id: chapter_id.to_owned(),
             started_at: saved.started_at.ok_or(SingleGenerationRun::STALE)?,
         };
-        for stage in [
-            SingleGenerationSnapshotStage::Preparing,
-            SingleGenerationSnapshotStage::Generating,
-        ] {
-            let checkpoint =
-                build_single_generation_runtime_checkpoint_for_stage(stage, chapter_id, None, None);
-            upsert_chapter_generation_runtime_snapshot(&txn, task_id, checkpoint, now).await?;
-        }
+        let checkpoint = |stage| {
+            build_single_generation_runtime_checkpoint_for_stage(stage, chapter_id, None, None)
+        };
+        upsert_chapter_generation_runtime_snapshot(
+            &txn,
+            task_id,
+            checkpoint(SingleGenerationSnapshotStage::Preparing),
+            now,
+        )
+        .await?;
+        let snapshot = upsert_chapter_generation_runtime_snapshot(
+            &txn,
+            task_id,
+            checkpoint(SingleGenerationSnapshotStage::Generating),
+            now,
+        )
+        .await?;
         txn.commit().await.map_err(|e| e.to_string())?;
-        Ok(run)
+        Ok((run, super::chapter_commit::pending(&snapshot).cloned()))
     }
 
     pub(crate) async fn persist_with_checkpoint_payload(
@@ -349,6 +359,7 @@ async fn locked_task(
 #[derive(Debug, Clone)]
 pub(crate) struct SingleGenerationRun {
     pub(crate) task_id: String,
+    pub(crate) project_id: String,
     pub(crate) chapter_id: String,
     pub(crate) user_id: String,
     pub(crate) started_at: NaiveDateTime,
@@ -363,6 +374,7 @@ impl SingleGenerationRun {
         batch_generation_task::Entity::find_by_id(&self.task_id)
             .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
             .filter(Column::UserId.eq(&self.user_id))
+            .filter(Column::ProjectId.eq(&self.project_id))
             .filter(Column::CurrentChapterId.eq(&self.chapter_id))
     }
 

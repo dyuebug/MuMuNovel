@@ -375,7 +375,7 @@ pub(crate) async fn persist_generation_attempt(
     match attempt {
         GenerationAttempt::Direct => {}
         GenerationAttempt::Batch(batch) => batch.guard(&txn, chapter_model).await?,
-        GenerationAttempt::Single(run) => run.lock_chapter(&txn, chapter_model).await?,
+        GenerationAttempt::Single(run) => run.guard_generation(&txn, chapter_model).await?,
     }
     let previous_word_count = chapter_model.word_count.max(0);
     let should_persist_content = result.writes_chapter_content();
@@ -388,6 +388,7 @@ pub(crate) async fn persist_generation_attempt(
         generation_execution_audit,
         now,
     )?;
+    let history_id = history.id.as_ref().clone();
     let deferred_history = if should_persist_content {
         persist_applied_chapter_content(
             &txn,
@@ -454,8 +455,12 @@ pub(crate) async fn persist_generation_attempt(
             .map_err(|error| error.to_string())?;
     }
 
-    if let GenerationAttempt::Batch(attempt) = attempt {
-        attempt.record(&txn, &result).await?;
+    match attempt {
+        GenerationAttempt::Batch(batch) => batch.record(&txn, &result).await?,
+        GenerationAttempt::Single(run) if should_persist_content => {
+            run.record_commit(&txn, &history_id, &result, now).await?;
+        }
+        _ => {}
     }
     txn.commit().await.map_err(|error| error.to_string())?;
 

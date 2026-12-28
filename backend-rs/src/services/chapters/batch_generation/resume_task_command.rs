@@ -113,8 +113,8 @@ impl From<PrepareOwnedBatchGenerationResumeError> for ResumeBatchGenerationTaskC
 mod tests {
     use chrono::Utc;
     use sea_orm::{
-        ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-        IntoActiveModel, Schema, Set,
+        ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
+        Schema, Set,
     };
 
     use crate::models::batch_generation_snapshot;
@@ -133,11 +133,12 @@ mod tests {
     use crate::services::chapters::batch_generation::runtime_state::prepare_batch_generation_resume_restored_runtime_state;
     use crate::services::chapters::batch_generation::runtime_state::{
         build_batch_generation_execution_input, build_pending_batch_generation_runtime_checkpoint,
-        BatchGenerationAttemptProgression, BatchGenerationFailedChapterContext,
-        BatchGenerationFailureKind, BatchGenerationGenericFailureRoutingPlan,
-        BatchGenerationResumeResetPersistencePlan, BatchGenerationRuntimePersistencePlan,
-        BatchGenerationStepProgress, RestoredResumeRuntimeStateProjection,
-        ResumeBatchGenerationCommandState, ResumeExecutionSelection, ResumeResetSemantics,
+        chapter_commit::ChapterAttempt, BatchGenerationAttemptProgression,
+        BatchGenerationFailedChapterContext, BatchGenerationFailureKind,
+        BatchGenerationGenericFailureRoutingPlan, BatchGenerationResumeResetPersistencePlan,
+        BatchGenerationRuntimePersistencePlan, BatchGenerationStepProgress,
+        RestoredResumeRuntimeStateProjection, ResumeBatchGenerationCommandState,
+        ResumeExecutionSelection, ResumeResetSemantics,
     };
     use crate::services::chapters::batch_generation::task_payload_base::BatchGenerationTaskKind;
     use crate::services::chapters::batch_generation::task_payload_base::{
@@ -157,6 +158,7 @@ mod tests {
     use crate::services::chapters::single_generation::prepare::{
         PrepareSingleChapterGenerationRequestError, SingleChapterGenerationTarget,
     };
+    use crate::services::chapters::single_generation::runtime_state::SingleGenerationRun;
     use crate::services::chapters::single_generation::runtime_state::SingleGenerationRuntimeLaunchInput;
     use crate::services::chapters::test_support::seed_resume_settings;
     use crate::services::generation::contract::{
@@ -451,7 +453,12 @@ mod tests {
 
     async fn setup_resume_settings_db() -> DatabaseConnection {
         let db = crate::services::chapters::test_support::task_db().await;
-        let builder = DbBackend::Sqlite;
+        create_resume_tables(&db).await;
+        db
+    }
+
+    async fn create_resume_tables(db: &DatabaseConnection) {
+        let builder = db.get_database_backend();
         let schema = Schema::new(builder);
         db.execute(builder.build(&schema.create_table_from_entity(settings::Entity)))
             .await
@@ -477,7 +484,6 @@ mod tests {
         db.execute(builder.build(&schema.create_table_from_entity(foreshadow::Entity)))
             .await
             .expect("create foreshadows table");
-        db
     }
 
     async fn seed_resume_project_and_chapters(db: &DatabaseConnection, user_id: &str) {
@@ -972,7 +978,8 @@ mod tests {
                     crate::ai::AIConfig::default().provider
                 );
             }
-            ResumeExecutionDispatchPlan::Batch { .. } => {
+            ResumeExecutionDispatchPlan::Batch { .. }
+            | ResumeExecutionDispatchPlan::CommittedSingle { .. } => {
                 panic!("expected single chapter dispatch plan");
             }
         }
@@ -1079,7 +1086,8 @@ mod tests {
                     crate::ai::AIConfig::default().provider
                 );
             }
-            ResumeExecutionDispatchPlan::SingleChapter { .. } => {
+            ResumeExecutionDispatchPlan::SingleChapter { .. }
+            | ResumeExecutionDispatchPlan::CommittedSingle { .. } => {
                 panic!("expected batch dispatch plan");
             }
         }
@@ -1189,7 +1197,8 @@ mod tests {
                 );
                 assert_eq!(runtime_input.ai_config.model, "owner-model");
             }
-            ResumeExecutionDispatchPlan::SingleChapter { .. } => {
+            ResumeExecutionDispatchPlan::SingleChapter { .. }
+            | ResumeExecutionDispatchPlan::CommittedSingle { .. } => {
                 panic!("expected batch dispatch plan");
             }
         }
@@ -1789,6 +1798,484 @@ mod tests {
         ));
     }
 
+    const SINGLE_TASK: &str = "batch-resume-db-smoke";
+    const SINGLE_USER: &str = "user-resume-db-smoke";
+    const SINGLE_COMMIT: &str = "single_chapter_commit_v1";
+
+    async fn single_commit_db(db: &DatabaseConnection) -> SingleGenerationRun {
+        use crate::models::{chapter_draft_attempt, generation_history, plot_analysis};
+        let builder = db.get_database_backend();
+        let schema = Schema::new(builder);
+        crate::services::chapters::test_support::create_task_tables(db).await;
+        create_resume_tables(db).await;
+        for table in [
+            schema.create_table_from_entity(generation_history::Entity),
+            schema.create_table_from_entity(chapter_draft_attempt::Entity),
+            schema.create_table_from_entity(plot_analysis::Entity),
+        ] {
+            db.execute(builder.build(&table)).await.unwrap();
+        }
+        // 已提交的正文不再依赖原模型配置。
+        seed_resume_project_and_chapters(db, SINGLE_USER).await;
+        seed_owned_resume_task_and_snapshot(db, SINGLE_USER).await;
+        let mut task = batch_generation_task::Entity::find_by_id(SINGLE_TASK)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        task.chapter_count = Set(1);
+        task.total_chapters = Set(1);
+        task.completed_chapters = Set(0);
+        task.chapter_ids = Set(json!([{"id":"chapter-1","chapter_number":1}]));
+        task.current_chapter_id = Set(Some("chapter-1".into()));
+        task.current_chapter_number = Set(Some(1));
+        task.failed_chapters = Set(json!([]));
+        task.current_retry_count = Set(0);
+        task.status = Set("running".into());
+        task.completed_at = Set(None);
+        let task = task.update(db).await.unwrap();
+        SingleGenerationRun {
+            project_id: task.project_id,
+            task_id: task.id,
+            user_id: task.user_id,
+            chapter_id: task.current_chapter_id.unwrap(),
+            started_at: task.started_at.unwrap(),
+        }
+    }
+
+    async fn save_single(
+        db: &DatabaseConnection,
+        run: &SingleGenerationRun,
+        provisional: bool,
+    ) -> Result<(), String> {
+        use crate::services::chapters::generation::{
+            history_persistence::persistence_owner::persist_generation_attempt,
+            runtime::GeneratedChapterResult, GenerationAttempt,
+        };
+        let chapter = chapter::Entity::find_by_id(&run.chapter_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = GeneratedChapterResult {
+            chapter_id: chapter.id.clone(),
+            chapter_number: chapter.chapter_number,
+            title: chapter.title.clone(),
+            content: "  原文不能被覆盖  ".into(),
+            word_count: 7,
+            chapter_status: "completed".into(),
+            content_applied: !provisional,
+            provisional_draft_saved: provisional,
+            quality_gate_message: provisional.then(|| "保留原质量提示".into()),
+            candidate_gateway_metadata: Some(json!({"route":"kept"})),
+            ..Default::default()
+        };
+        persist_generation_attempt(
+            db,
+            &chapter,
+            "prompt".into(),
+            result,
+            None,
+            None,
+            GenerationAttempt::Single(run),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn single_state(db: &DatabaseConnection) -> Value {
+        batch_generation_snapshot::Entity::find_by_id("snapshot-resume-db-smoke")
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .workflow_runtime_state
+            .unwrap()
+    }
+
+    async fn cancel_single(db: &DatabaseConnection) {
+        let response = crate::services::chapters::batch_generation::runtime_state::cancel_owned_batch_generation_runtime_command(
+            db, SINGLE_TASK, SINGLE_USER).await.unwrap();
+        assert!(!response.to_string().contains(SINGLE_COMMIT));
+    }
+
+    async fn prepare_single_resume(
+        db: &DatabaseConnection,
+    ) -> Result<BatchGenerationResumeLaunchPersistencePlan, PrepareOwnedBatchGenerationResumeError>
+    {
+        super::prepare_owned_batch_generation_resume(
+            db,
+            SINGLE_TASK,
+            SINGLE_USER,
+            test_single_generation_gateway_config(),
+        )
+        .await
+    }
+
+    async fn assert_invalid_single_commit(db: &DatabaseConnection) {
+        assert_eq!(
+            prepare_single_resume(db).await.unwrap_err(),
+            PrepareOwnedBatchGenerationResumeError::Domain(
+                ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint
+            )
+        );
+    }
+
+    async fn wait_single_terminal(db: &DatabaseConnection) -> batch_generation_task::Model {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let task = batch_generation_task::Entity::find_by_id(SINGLE_TASK)
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(task.status.as_str(), "completed" | "failed") {
+                    break task;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn commit_single_analysis(
+        db: &DatabaseConnection,
+        run: &SingleGenerationRun,
+    ) -> Result<String, String> {
+        use crate::services::chapters::{
+            analysis::runtime::persistence_owner::write_chapter_analysis_result,
+            content_digest::chapter_content_digest, generation::GenerationAttempt,
+        };
+        use sea_orm::TransactionTrait;
+        let chapter = chapter::Entity::find_by_id(&run.chapter_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let digest = chapter_content_digest(chapter.content.as_deref().unwrap());
+        let txn = db.begin().await.unwrap();
+        let (_, analysis, _) = write_chapter_analysis_result(
+            &txn,
+            SINGLE_USER,
+            &chapter,
+            "",
+            &digest,
+            &json!({"scores":{"overall":8.5}}),
+            GenerationAttempt::Single(run),
+        )
+        .await?;
+        txn.commit().await.unwrap();
+        Ok(analysis.id)
+    }
+
+    #[tokio::test]
+    async fn single_commit_analysis_link_is_atomic_and_required_for_reuse() {
+        use crate::models::{generation_history, plot_analysis};
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let run = single_commit_db(&db).await;
+        save_single(&db, &run, false).await.unwrap();
+        let original = generation_history::Entity::find().all(&db).await.unwrap();
+        db.execute_unprepared("CREATE TRIGGER reject_link BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_link'); END").await.unwrap();
+        assert!(commit_single_analysis(&db, &run)
+            .await
+            .unwrap_err()
+            .contains("reject_link"));
+        assert!(plot_analysis::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            generation_history::Entity::find().all(&db).await.unwrap(),
+            original
+        );
+        db.execute_unprepared("DROP TRIGGER reject_link")
+            .await
+            .unwrap();
+        let id = commit_single_analysis(&db, &run).await.unwrap();
+        assert!(commit_single_analysis(&db, &run).await.is_err());
+        cancel_single(&db).await;
+        let original = single_state(&db).await;
+        assert_eq!(original[SINGLE_COMMIT]["analysis_id"], id);
+        for bad in [json!("missing"), json!(null), json!(1)] {
+            let mut state = original.clone();
+            state[SINGLE_COMMIT]["analysis_id"] = bad;
+            replace_resume_snapshot_runtime_state(&db, state).await;
+            assert_invalid_single_commit(&db).await;
+        }
+        assert_eq!(
+            plot_analysis::Entity::find().all(&db).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn single_commit_timeout_can_finish_without_generation_settings() {
+        use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed;
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let run = single_commit_db(&db).await;
+        save_single(&db, &run, false).await.unwrap();
+
+        let old = Utc::now() - chrono::Duration::minutes(20);
+        let mut task = batch_generation_task::Entity::find_by_id(SINGLE_TASK)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        task.started_at = Set(Some(old.naive_utc()));
+        task.enable_analysis = Set(false);
+        let task = task.update(&db).await.unwrap();
+        let mut state = single_state(&db).await;
+        state["updated_at"] = json!(old);
+        state["batch_request_runtime_state"]["compat_options"]["enable_analysis"] = json!(false);
+        let mut snapshot =
+            batch_generation_snapshot::Entity::find_by_id("snapshot-resume-db-smoke")
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_active_model();
+        snapshot.updated_at = Set(Some(old.naive_utc()));
+        snapshot.workflow_runtime_state = Set(Some(state));
+        snapshot.update(&db).await.unwrap();
+
+        let (failed, recovered) = recover_generation_task_if_needed(&db, task).await.unwrap();
+        assert!(recovered);
+        assert_eq!(failed.status, "failed");
+        let plan = prepare_single_resume(&db).await.unwrap();
+        plan.persist_and_dispatch(&db).await.unwrap();
+        assert_eq!(wait_single_terminal(&db).await.status, "completed");
+        assert!(single_state(&db).await[SINGLE_COMMIT].is_null());
+        assert_eq!(
+            crate::models::generation_history::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn single_commit_missing_or_replaced_at_claim_never_regenerates() {
+        use crate::models::generation_history;
+        for missing in [false, true] {
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            let run = single_commit_db(&db).await;
+            save_single(&db, &run, false).await.unwrap();
+            cancel_single(&db).await;
+            let history = generation_history::Entity::find().all(&db).await.unwrap();
+            let plan = prepare_single_resume(&db).await.unwrap();
+            let queued = plan
+                .reset_persistence_plan()
+                .clone()
+                .persist(&db)
+                .await
+                .unwrap();
+            let mut runtime = single_state(&db).await;
+            if missing {
+                runtime.as_object_mut().unwrap().remove(SINGLE_COMMIT);
+            } else {
+                runtime[SINGLE_COMMIT]["quality_gate_action"] = json!("retry");
+            }
+            replace_resume_snapshot_runtime_state(&db, runtime).await;
+            plan.dispatch_plan().clone().dispatch(
+                db.clone(),
+                queued,
+                test_single_generation_gateway_config(),
+            );
+            let task = wait_single_terminal(&db).await;
+            assert_eq!(task.status, "failed");
+            assert!(task.error_message.unwrap().contains("单章正文"));
+            assert_eq!(
+                generation_history::Entity::find().all(&db).await.unwrap(),
+                history
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn single_commit_rechecks_edit_after_resume_preparation() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let run = single_commit_db(&db).await;
+        save_single(&db, &run, false).await.unwrap();
+        cancel_single(&db).await;
+        let plan = prepare_single_resume(&db).await.unwrap();
+        mark_resume_chapter_content(&db, "chapter-1", Some("排队前编辑")).await;
+        plan.persist_and_dispatch(&db).await.unwrap();
+        let task = wait_single_terminal(&db).await;
+        assert_eq!(task.status, "failed");
+        assert!(task.error_message.unwrap().contains("单章正文"));
+        assert!(single_state(&db).await[SINGLE_COMMIT].is_object());
+        assert_eq!(
+            chapter::Entity::find_by_id("chapter-1")
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("排队前编辑")
+        );
+    }
+
+    async fn assert_single_resume(db: DatabaseConnection, provisional: bool) {
+        use crate::models::generation_history;
+        let run = single_commit_db(&db).await;
+        save_single(&db, &run, provisional).await.unwrap();
+        let state = single_state(&db).await;
+        assert!(state[SINGLE_COMMIT]["history_id"].is_string(), "{state}");
+        assert!(!state[SINGLE_COMMIT].to_string().contains("原文不能被覆盖"));
+        assert!(save_single(&db, &run, provisional).await.is_err());
+        if !provisional {
+            let id = commit_single_analysis(&db, &run).await.unwrap();
+            assert_eq!(single_state(&db).await[SINGLE_COMMIT]["analysis_id"], id);
+        }
+        cancel_single(&db).await;
+        let plan = prepare_single_resume(&db).await.unwrap();
+        assert!(!plan.response_payload().to_string().contains(SINGLE_COMMIT));
+        plan.persist_and_dispatch(&db).await.unwrap();
+        let saved = wait_single_terminal(&db).await;
+        if provisional {
+            assert_eq!(saved.status, "failed");
+            assert!(saved.error_message.unwrap().contains("保留原质量提示"));
+        } else {
+            assert_eq!(saved.status, "completed", "{saved:?}");
+            assert_eq!(
+                crate::models::plot_analysis::Entity::find()
+                    .all(&db)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let final_state = single_state(&db).await;
+        assert!(final_state[SINGLE_COMMIT].is_null());
+        assert_eq!(final_state["candidate_gateway"]["route"], "kept");
+        assert_eq!(
+            generation_history::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            project::Entity::find_by_id("project-1")
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .current_words,
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn single_commit_resume_keeps_body_and_quality_retry() {
+        for provisional in [false, true] {
+            assert_single_resume(
+                sea_orm::Database::connect("sqlite::memory:").await.unwrap(),
+                provisional,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_single_commit_resume() {
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        assert_single_resume(db, false).await;
+    }
+
+    #[tokio::test]
+    async fn single_commit_rejects_edits_and_invalid_receipts_before_reset() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let run = single_commit_db(&db).await;
+        save_single(&db, &run, false).await.unwrap();
+        cancel_single(&db).await;
+        let original = single_state(&db).await;
+
+        for bad in [json!({}), json!({"chapter_id":"chapter-2"}), json!(false)] {
+            let mut state = original.clone();
+            state[SINGLE_COMMIT] = bad;
+            replace_resume_snapshot_runtime_state(&db, state).await;
+            assert_invalid_single_commit(&db).await;
+        }
+        let mut incomplete = original.clone();
+        incomplete[SINGLE_COMMIT]
+            .as_object_mut()
+            .unwrap()
+            .remove("quality_gate_action");
+        replace_resume_snapshot_runtime_state(&db, incomplete).await;
+        assert_invalid_single_commit(&db).await;
+        let mut mixed = original.clone();
+        mixed["batch_last_completed_chapter_id"] = json!("chapter-1");
+        replace_resume_snapshot_runtime_state(&db, mixed).await;
+        assert_invalid_single_commit(&db).await;
+        replace_resume_snapshot_runtime_state(&db, original.clone()).await;
+        replace_resume_task_chapter_ids(&db, json!(["chapter-2"])).await;
+        assert_invalid_single_commit(&db).await;
+        replace_resume_task_chapter_ids(&db, json!(["chapter-1"])).await;
+        mark_resume_chapter_content(&db, "chapter-1", Some("原文不能被覆盖")).await;
+        assert_invalid_single_commit(&db).await;
+        assert_eq!(single_state(&db).await, original);
+        assert_eq!(
+            batch_generation_task::Entity::find_by_id(SINGLE_TASK)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_commit_snapshot_failure_rolls_back_body_draft_history_and_words() {
+        use crate::models::{chapter_draft_attempt, generation_history};
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let run = single_commit_db(&db).await;
+        db.execute_unprepared("CREATE TRIGGER reject_receipt BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_receipt'); END").await.unwrap();
+        assert!(save_single(&db, &run, true)
+            .await
+            .unwrap_err()
+            .contains("reject_receipt"));
+        assert!(generation_history::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(chapter_draft_attempt::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            project::Entity::find_by_id("project-1")
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .current_words,
+            0
+        );
+        assert!(chapter::Entity::find_by_id("chapter-1")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .is_none());
+    }
+
     async fn resumable_db() -> DatabaseConnection {
         let db = setup_resume_settings_db().await;
         seed_resume_settings(&db, "user-resume-db-smoke").await;
@@ -2003,6 +2490,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let running_task = batch_generation_task::Entity::find_by_id("batch-resume-db-smoke")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
         let progress = BatchGenerationStepProgress::new(1, 2);
         let retry = BatchGenerationGenericFailureRoutingPlan::from_step_error(
             &chapter_two,
@@ -2012,7 +2504,10 @@ mod tests {
             BatchGenerationFailureKind::GenerationError,
             "transient provider error",
         )
-        .persist_and_resolve(&db, "batch-resume-db-smoke")
+        .persist_and_resolve(
+            &db,
+            &ChapterAttempt::from_task(&running_task, &chapter_two.id),
+        )
         .await;
         assert_eq!(retry, BatchGenerationAttemptProgression::Retry(1));
 
@@ -2405,6 +2900,7 @@ mod tests {
                 "user-8",
                 execution_plan,
                 restored_runtime_state,
+                None,
                 normalize_chapter_generation_target_word_count(Some(
                     command_state.target_word_count,
                 )),
@@ -2464,6 +2960,7 @@ mod tests {
                 "user-8",
                 execution_plan,
                 restored_runtime_state,
+                None,
                 normalize_chapter_generation_target_word_count(Some(
                     command_state.target_word_count,
                 )),
@@ -2888,7 +3385,8 @@ mod tests {
                     crate::ai::AIConfig::default().provider
                 );
             }
-            ResumeExecutionDispatchPlan::Batch { .. } => {
+            ResumeExecutionDispatchPlan::Batch { .. }
+            | ResumeExecutionDispatchPlan::CommittedSingle { .. } => {
                 panic!("expected single chapter dispatch plan");
             }
         }
@@ -2956,7 +3454,8 @@ mod tests {
                 assert_eq!(runtime_input.target_word_count, 3100);
                 assert!(runtime_input.compat_options.enable_analysis);
             }
-            ResumeExecutionDispatchPlan::SingleChapter { .. } => {
+            ResumeExecutionDispatchPlan::SingleChapter { .. }
+            | ResumeExecutionDispatchPlan::CommittedSingle { .. } => {
                 panic!("expected batch dispatch plan");
             }
         }
@@ -3113,7 +3612,8 @@ mod tests {
                 assert_eq!(runtime_input.target_word_count, 2900);
                 assert!(runtime_input.compat_options.enable_analysis);
             }
-            ResumeExecutionDispatchPlan::SingleChapter { .. } => {
+            ResumeExecutionDispatchPlan::SingleChapter { .. }
+            | ResumeExecutionDispatchPlan::CommittedSingle { .. } => {
                 panic!("expected batch dispatch plan");
             }
         }

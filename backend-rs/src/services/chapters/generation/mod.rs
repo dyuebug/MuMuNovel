@@ -13,7 +13,9 @@ pub(crate) mod history_persistence;
 pub(crate) mod prompt;
 pub(crate) mod runtime;
 
-/// 同一份执行凭据用于模型等待和写入事务。直接生成没有后台任务。
+const OWNERSHIP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 同一份执行凭据用于模型等待、重试退避和写入事务。直接生成没有后台任务。
 #[derive(Clone, Copy)]
 pub(crate) enum GenerationAttempt<'a> {
     Direct,
@@ -22,14 +24,46 @@ pub(crate) enum GenerationAttempt<'a> {
 }
 
 impl GenerationAttempt<'_> {
-    /// 仅包裹模型调用。等待期间的无锁读取不能代替提交时的事务校验。
     pub(crate) async fn wait_for_model<T>(
         self,
         db: &DatabaseConnection,
         model: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
+        self.wait_while_current(db, model, true).await
+    }
+
+    /// 退避刚提交过检查点，短等待直接交给下一步的事务复核。
+    pub(crate) async fn wait_for_backoff(
+        self,
+        db: &DatabaseConnection,
+        seconds: u64,
+    ) -> Result<(), String> {
+        let duration = Duration::from_secs(seconds);
+        let delay = sleep(duration);
+        if duration <= OWNERSHIP_POLL_INTERVAL {
+            delay.await;
+            return Ok(());
+        }
+        self.wait_while_current(
+            db,
+            async {
+                delay.await;
+                Ok(())
+            },
+            false,
+        )
+        .await
+    }
+
+    /// 等待期间的无锁读取不能代替提交时的事务校验。
+    async fn wait_while_current<T>(
+        self,
+        db: &DatabaseConnection,
+        operation: impl Future<Output = Result<T, String>>,
+        check_before_start: bool,
+    ) -> Result<T, String> {
         let (query, started_at, stale) = match self {
-            Self::Direct => return model.await,
+            Self::Direct => return operation.await,
             Self::Single(run) => (
                 run.current_task_query(),
                 Some(run.started_at),
@@ -51,12 +85,14 @@ impl GenerationAttempt<'_> {
                 .one(db)
         };
         // 启动前先确认归属，尤其是经历准备、退避和恢复后的请求。
-        if read_start().await.map_err(|error| error.to_string())? != Some(started_at) {
+        if check_before_start
+            && read_start().await.map_err(|error| error.to_string())? != Some(started_at)
+        {
             return Err(stale.into());
         }
         let superseded = async {
             loop {
-                sleep(Duration::from_secs(2)).await;
+                sleep(OWNERSHIP_POLL_INTERVAL).await;
                 match read_start().await {
                     Ok(current) if current != Some(started_at) => return Err(stale.into()),
                     Ok(_) => {}
@@ -68,7 +104,7 @@ impl GenerationAttempt<'_> {
         tokio::select! {
             biased;
             result = superseded => result,
-            result = model => result,
+            result = operation => result,
         }
     }
 }

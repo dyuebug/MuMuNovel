@@ -1,8 +1,8 @@
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use serde_json::{json, Value};
-use tokio::time::{sleep, Duration};
 
 use super::chapter_commit::{self, pending_commit};
+use super::retry_routing_owner::batch_generation_retry_backoff_seconds;
 use crate::models::{batch_generation_snapshot, plot_analysis};
 use crate::services::chapters::analysis::runtime::trigger_runtime_owner::PreparedChapterAnalysisTriggerExecution;
 use crate::services::chapters::analysis::runtime::{
@@ -247,7 +247,7 @@ impl BatchGenerationAnalysisRoutingPlan {
 
         if analysis_retry_count < MAX_ANALYSIS_ATTEMPTS - 1 {
             let next_retry_count = analysis_retry_count + 1;
-            let wait_seconds = 2_i32.pow(next_retry_count as u32).min(10) as u64;
+            let wait_seconds = batch_generation_retry_backoff_seconds(next_retry_count);
             return Self::Retry {
                 retry_snapshot: json!({
                     "last_event": "analysis_retry",
@@ -282,8 +282,11 @@ impl BatchGenerationAnalysisRoutingPlan {
                 persist_running_snapshot(db, attempt, retry_snapshot)
                     .await
                     .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
-                sleep(Duration::from_secs(wait_seconds)).await;
-                Ok(())
+                // 分析只推进快照内的分析次数，任务行仍是原生成尝试。
+                GenerationAttempt::Batch(attempt)
+                    .wait_for_backoff(db, wait_seconds)
+                    .await
+                    .map_err(FollowUpAnalysisError::progress)
             }
             BatchGenerationAnalysisRoutingPlan::Stop { error_message } => {
                 Err(FollowUpAnalysisError::Analysis(error_message))

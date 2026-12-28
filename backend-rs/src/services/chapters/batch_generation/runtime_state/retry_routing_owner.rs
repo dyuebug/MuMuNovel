@@ -1,12 +1,13 @@
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde_json::{json, Value};
-use tokio::time::{sleep, Duration};
 
 use crate::models::{batch_generation_task, chapter};
 use crate::services::chapters::batch_generation::task_payload_base::{
     BatchGenerationFailedTerminalKind, BatchGenerationFailedTerminalSemantics,
 };
+use crate::services::chapters::generation::GenerationAttempt;
 
+use super::chapter_commit::ChapterAttempt;
 use super::{
     build_batch_generation_runtime_checkpoint_for_stage,
     build_retry_quality_runtime_patch_contract_from_workflow_state,
@@ -318,9 +319,10 @@ impl BatchGenerationRetryPersistencePlan {
     async fn persist_and_wait(
         self,
         db: &DatabaseConnection,
-        task_id: &str,
+        attempt: &ChapterAttempt<'_>,
         quality_patch: Option<Value>,
     ) -> BatchGenerationAttemptProgression {
+        let task_id = attempt.task_id;
         if let Err(error) = self.persist(db, task_id, quality_patch).await {
             if error == super::chapter_commit::CHANGED {
                 let progress =
@@ -342,7 +344,7 @@ impl BatchGenerationRetryPersistencePlan {
             );
         }
         BatchGenerationRetryProgressionPlan::new(self.next_retry_count)
-            .execute()
+            .execute(db, attempt)
             .await
     }
 }
@@ -467,14 +469,14 @@ impl BatchGenerationGenericFailureRoutingPlan {
     pub(crate) async fn persist_and_resolve(
         self,
         db: &DatabaseConnection,
-        task_id: &str,
+        attempt: &ChapterAttempt<'_>,
     ) -> BatchGenerationAttemptProgression {
         match self {
             BatchGenerationGenericFailureRoutingPlan::Retry(plan) => {
-                plan.persist_and_wait(db, task_id, None).await
+                plan.persist_and_wait(db, attempt, None).await
             }
             BatchGenerationGenericFailureRoutingPlan::Stop(plan) => {
-                persist_batch_generation_runtime_plan(db, task_id, plan).await;
+                persist_batch_generation_runtime_plan(db, attempt.task_id, plan).await;
                 BatchGenerationAttemptProgression::Driver(
                     BatchGenerationRuntimeDriverProgression::Stop,
                 )
@@ -557,7 +559,7 @@ impl BatchGenerationQualityGateRoutingPlan {
     pub(crate) async fn persist_and_resolve(
         self,
         db: &DatabaseConnection,
-        task_id: &str,
+        attempt: &ChapterAttempt<'_>,
     ) -> BatchGenerationAttemptProgression {
         match self {
             BatchGenerationQualityGateRoutingPlan::Retry {
@@ -566,7 +568,7 @@ impl BatchGenerationQualityGateRoutingPlan {
                 ..
             } => {
                 persistence_plan
-                    .persist_and_wait(db, task_id, Some(runtime_state_patch))
+                    .persist_and_wait(db, attempt, Some(runtime_state_patch))
                     .await
             }
         }
@@ -583,11 +585,25 @@ impl BatchGenerationRetryProgressionPlan {
         Self { next_retry_count }
     }
 
-    pub(crate) async fn execute(self) -> BatchGenerationAttemptProgression {
-        sleep(Duration::from_secs(batch_generation_retry_backoff_seconds(
-            self.next_retry_count,
-        )))
-        .await;
-        BatchGenerationAttemptProgression::Retry(self.next_retry_count)
+    pub(crate) async fn execute(
+        self,
+        db: &DatabaseConnection,
+        previous: &ChapterAttempt<'_>,
+    ) -> BatchGenerationAttemptProgression {
+        // 退避检查点已经推进生成重试计数，轮次、章节和完成数保持不变。
+        let next = ChapterAttempt {
+            retry: self.next_retry_count,
+            ..*previous
+        };
+        let seconds = batch_generation_retry_backoff_seconds(next.retry);
+        match GenerationAttempt::Batch(&next)
+            .wait_for_backoff(db, seconds)
+            .await
+        {
+            Ok(()) => BatchGenerationAttemptProgression::Retry(next.retry),
+            Err(_) => BatchGenerationAttemptProgression::Driver(
+                BatchGenerationRuntimeDriverProgression::Stop,
+            ),
+        }
     }
 }

@@ -200,6 +200,7 @@ mod tests {
         let single = |started_at| {
             let run =
                 crate::services::chapters::single_generation::runtime_state::SingleGenerationRun {
+                    project_id: chapter.project_id.clone(),
                     task_id: "batch".into(),
                     user_id: "history-owner".into(),
                     chapter_id: chapter.id.clone(),

@@ -1,3 +1,4 @@
+pub(crate) mod chapter_commit;
 mod lifecycle_owner;
 mod runtime_checkpoint_owner;
 mod terminal_state_owner;
@@ -428,7 +429,8 @@ mod tests {
         );
         let (a, b) = tokio::join!(start(), start());
         assert_ne!(a.is_ok(), b.is_ok());
-        let run = a.or(b).unwrap();
+        let (run, pending) = a.or(b).unwrap();
+        assert!(pending.is_none());
         run.save_contract(&db, json!({"contract":"original"}))
             .await
             .unwrap();
@@ -1257,6 +1259,7 @@ mod tests {
         };
         let outcome = SingleGenerationRuntimeOutcome {
             run: super::SingleGenerationRun {
+                project_id: "project-1".into(),
                 task_id: "task-1".to_string(),
                 chapter_id: runtime_input.chapter_id.clone(),
                 user_id: runtime_input.user_id.clone(),

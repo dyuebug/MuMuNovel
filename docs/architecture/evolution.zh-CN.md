@@ -48,6 +48,10 @@ React 浏览器端
 
 [章节状态](../../backend-rs/src/services/chapters/task_status.rs)统一控制活动查询和命令条件。仅 pending、running 可取消，仅 failed、cancelled 可申请恢复，未知历史值保留读取能力。恢复还要核对原终态和完成时间。单章后台执行从 pending 领取，写入前锁定任务并核对用户、章节、running 和数据库回读的启动时间。批量还校验进度和重试轮次。[正文写入事务](../../backend-rs/src/services/chapters/generation/history_persistence/persistence_owner.rs)协调章节、历史和项目字数。单章完成或失败与相应快照在后续同一事务提交。取消会阻止后续执行写入，已提交的正文仍保留。
 
+[后台单章正文凭据](../../backend-rs/src/services/chapters/single_generation/runtime_state/chapter_commit.rs)随正式正文或临时草稿、历史和字数一起提交。`single_chapter_commit_v1` 保存历史 ID、未裁剪正文摘要和质量门信息，不复制正文。后续分析成功时，分析 ID 与分析记录、衍生数据在同一事务写入。该凭据不进入对外检查点。
+
+取消或超时后申请恢复时，排队前和领取后均校验任务、章节、项目、历史、正文和更新时间。已提交的正文跳过生成模型配置、调研和生成。已关联的分析只认原记录及其正文摘要，尚未关联时沿用原分析开关和可选分析语义。凭据损坏或领取时发生变化会停止执行。成功或质量门给出明确终态时同步清空凭据，保留质量失败后主动重试的能力。仅候选、直接生成和无凭据的历史快照沿用原路径。
+
 [业务事件](../../backend-rs/src/utils/generation.rs)由 [SSE 适配器](../../backend-rs/src/utils/sse.rs)编码。批量订阅断开即停止该连接的查询和心跳，后台任务继续。单章直接生成和整章重写保留已启动的写入流程，局部重写预览断开时停止等待模型输出。用户需要终止后台任务时应调用取消接口。
 
 [模型调用](../../backend-rs/src/services/generation/client.rs)封装配置、文本生成和 JSON 解析。[角色与组织](../../backend-rs/src/services/cast/cast_generation.rs)共用项目上下文和提示词渲染。向导世界观、职业、角色、大纲、基础设定与大纲展开共用[流收集](../../backend-rs/src/services/generation/stream.rs)，分离推理和正文，按正文字符更新进度。各用例决定部分输出是否可用、重试、审计与保存。[灵感服务](../../backend-rs/src/services/story/inspiration.rs)供 HTTP 和后台任务调用，流结束前任何错误都会使本次输出失效。研究结果以实际状态和素材为准。自动创作复用生成能力，继续独立管理运行版本、步骤、预算和人工决策。
@@ -58,7 +62,7 @@ React 浏览器端
 | --- | --- |
 | [手动编辑](../../backend-rs/src/services/chapters/crud/service_owner.rs)和整章重生成对比 | 新客户端将原始正文和版本一起保留。确认时传入原版本，服务端在行锁内比较版本。冲突保留待采纳内容，不能重新取最新版本后静默重试 |
 | [候选、自动修订草稿](../../backend-rs/src/services/chapters/draft/apply.rs) | 两种来源分别校验文本和准备历史，共用提交事务。允许旧草稿仅放宽草稿创建时间判断。条件更新始终匹配本次请求的章节快照，再写字数差和历史。相同快照的第二次写入发生冲突 |
-| [单章和批量生成](../../backend-rs/src/services/chapters/generation/history_persistence/persistence_owner.rs) | 后台执行者先在事务内复核执行权。只保留候选时同样校验章节快照，批次正文提交和凭据原子写入 |
+| [单章和批量生成](../../backend-rs/src/services/chapters/generation/history_persistence/persistence_owner.rs) | 后台执行者先在事务内复核执行权。只保留候选时同样校验章节快照，单章和批次正文与各自凭据原子写入 |
 | [全书创作](../../backend-rs/src/services/novel_autopilot/chapter_repository.rs) | 保留独立的运行版本、执行轮次、步骤和章节业务快照检查，复用正文、项目字数、历史写入 |
 
 批量生成在正文提交和分析之间保留[正文凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。生成前用同一次快照读取决定复用正文或准备生成输入。有凭据时，章节成功和质量重试在各自事务内先锁任务、再锁章节，核对所属项目、当前章节、正文摘要和采纳标记。若正文已变化，保留凭据并尝试将当前批次标为失败。没有凭据的历史任务仍按原路径处理。该校验截至清除凭据的事务提交，不覆盖之后的用户编辑。
@@ -71,6 +75,8 @@ React 浏览器端
 
 章节准备重试在退避结束后核对已提交的重试次数。单次执行依次检查前置章节、生成结果、质量门、正文写入和分析结果，外层循环统一决定重试或退出。[普通生成与质量修复](../../backend-rs/src/services/chapters/batch_generation/runtime_state/retry_routing_owner.rs)共用生成重试上限，计数无法再递增时停止重试。分析仍有独立的三次尝试预算。
 
+批量重试提交检查点后，超过 2 秒的退避复用模型等待的执行权复查。普通生成和质量修复核对已递增的生成重试次数，分析退避仍核对原生成轮次。即使本地未收到取消通知，确认其他进程已取消或接管后也会提前退出。短退避不额外查询，后续步骤仍须校验执行权。
+
 正文提交、候选事件和分析进度共用 [ChapterAttempt](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs) 的任务行锁校验，核对运行状态、用户、启动时间、当前章节、完成数和生成重试次数。[章节状态迁移](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_persistence_owner.rs)在锁内复核进度和预期生成轮次。成功只能确认当前章节一次，并清零生成重试次数。分析失败记录的分析次数与写入前核对的生成重试次数分开处理。
 
 [分析检查点](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)使用本次分析返回的已保存记录，避免同章并发分析串用评分。[质量摘要与最新指标](../../backend-rs/src/services/chapters/batch_generation/runtime_state/quality_payload_owner.rs)共用最弱项、修复建议和质量门判断。质量结果和分析完成事件一次提交。分析启动或重试检查点写入失败时停止推进。分析失败诊断随任务失败一同提交，下一章修复提示随本章成功一同提交。
@@ -79,7 +85,7 @@ React 浏览器端
 
 [分析任务状态迁移](../../backend-rs/src/services/chapters/analysis/analyze/analysis_owner.rs)按任务、用户、项目、章节和允许的前态共同更新。[分析落库](../../backend-rs/src/services/chapters/analysis/runtime/persistence_owner.rs)在事务内复核章节所属项目、当前正文和项目所有者。后台单章和批量分析先锁定本轮生成任务。单章已写入正文时，构造分析输入前还要确认库内正文与未裁剪的生成原文相同，避免把旧分析写到用户刚编辑的章节。仅保留候选时仍可使用独立分析输入。单章后续分析沿用可选语义，分析失败不会撤销已提交正文。批次有正文凭据时还核对启动检查点与分析任务 ID。直接分析回退要求检查点的任务 ID 为空。
 
-有正文凭据时，分析记录、衍生数据、分析任务完成状态和 `batch_chapter_commit_v1.analysis` 关联一起提交。恢复时按关联 ID 读取原分析，复核项目、章节、正文摘要和分析重试次数。尚未发布的评分随完成事件和发布标记一起提交，已发布的结果直接沿用快照，避免重复追加质量历史。关联损坏或记录缺失时停止推进。无关联的历史凭据仍走原分析流程，结果事务提交前的中断仍可能导致模型重复调用。
+批量任务有正文凭据时，分析记录、衍生数据、分析任务完成状态和 `batch_chapter_commit_v1.analysis` 关联一起提交。恢复时按关联 ID 读取原分析，复核项目、章节、正文摘要和分析重试次数。尚未发布的评分随完成事件和发布标记一起提交，已发布的结果直接沿用快照，避免重复追加质量历史。关联损坏或记录缺失时停止推进。无关联的历史凭据仍走原分析流程，结果事务提交前的中断仍可能导致模型重复调用。
 
 [恢复准备](../../backend-rs/src/services/chapters/batch_generation/resume_task_command/resume_launch_owner.rs)在重新排队前检查已有分析关联。记录缺失、归属或正文摘要不符、分析轮次或发布标记无效时，保留原任务和快照，返回已有的检查点错误。数据库读取失败按内部错误处理。执行器取得任务行锁后再次校验，防止预检后的数据变化被忽略。
 
@@ -124,7 +130,7 @@ React 浏览器端
 - 同用户、项目、类型和非空请求指纹的活动记录共享一项任务。数据库时间控制 30 秒租约，执行者每 2 秒续租。接管使用行锁和新令牌，过期执行者不能提交进度、结果或分片。远程取消的协作信号由续租检测，已完成的外部调用无法撤销。
 - 仅单段润色和三个灵感生成入口允许自动重跑。带可识别凭据字段的请求不保存重放参数。其他任务按恢复策略标记中断，整书任务通过 Run 的版本和 epoch 对账。过期任务记录无法解析时，用独立列重建失败提示并要求人工检查，后续任务可继续领取。模型调用可能重复计费。任务结果、检查点和可重放输入按敏感业务数据保护，终态清空重放输入。
 - 共享 SSE 先订阅 PostgreSQL 通知再读快照，任务变化后按用户和游标重读，350 毫秒轮询兜底。短期分片保存在 PostgreSQL UNLOGGED 表，每项最多 200 条，仅读取最近 60 秒，定期清理。分片可能因断流、接管或数据库重启丢失。重连重读当前状态，不能依赖完整分片回放。已结束的任务收到迟到的进度更新时，向所属用户返回当前状态并保留终态。清理器每 30 秒按两小时及总量 2,000 条清理终态任务，保留活动任务。两次清理间总量可暂时高于 2,000 条。
-- 批量章节使用[正文提交凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。正文、历史、字数与凭据一起提交，分析完成后更新检查点。中断后从已保存章节继续分析，用户修改正文时阻止自动覆盖。历史快照沿用原有兼容路径。运行中断仍需通过业务入口恢复，通用租约不接管独立批次。
+- 批量章节使用[正文提交凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。正文、历史、字数与凭据一起提交，分析完成后更新检查点。中断后从已保存章节继续分析，用户修改正文时阻止自动覆盖。历史快照沿用原有兼容路径。运行中断仍需通过业务入口恢复，通用租约不接管独立批次。单章后台任务同样通过章节恢复入口继续，见上文的单章正文凭据。
 
 ### 正文安全与运行保护
 
