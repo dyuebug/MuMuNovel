@@ -171,6 +171,7 @@ mod tests {
         let attempt = ChapterAttempt {
             task_id: "batch",
             user_id: "history-owner",
+            chapter_id: &chapter.id,
             started_at: Some(started),
             completed: 0,
             retry: 0,

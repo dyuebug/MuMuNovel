@@ -63,7 +63,11 @@ React 浏览器端
 
 批量生成在正文提交和分析之间保留[正文凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。生成前用同一次快照读取决定复用正文或准备生成输入。有凭据时，章节成功和质量重试在各自事务内先锁任务、再锁章节，核对所属项目、当前章节、正文摘要和采纳标记。若正文已变化，保留凭据并尝试将当前批次标为失败。没有凭据的历史任务仍按原路径处理。该校验截至清除凭据的事务提交，不覆盖之后的用户编辑。
 
-[分析检查点](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)一次写入本章质量结果和分析完成事件。分析启动或重试检查点写入失败时停止推进。分析失败诊断随任务失败一同提交，下一章修复提示随本章成功一同提交。已写入的正文、独立分析任务与批次终态仍分属不同事务。如果数据库持续不可写，批次可能保留 running 状态，沿用下文的超时恢复规则。
+正文提交、候选事件和分析进度共用 [ChapterAttempt](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs) 的任务行锁校验，核对运行状态、用户、启动时间、当前章节、完成数和生成重试次数。[章节状态迁移](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_persistence_owner.rs)在锁内复核进度和预期生成轮次。成功只能确认当前章节一次，并清零生成重试次数。分析失败记录的分析次数与写入前核对的生成重试次数分开处理。
+
+[分析检查点](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)使用本次分析返回的已保存记录，避免同章并发分析串用评分。[质量摘要与最新指标](../../backend-rs/src/services/chapters/batch_generation/runtime_state/quality_payload_owner.rs)共用最弱项、修复建议和质量门判断。质量结果和分析完成事件一次提交。分析启动或重试检查点写入失败时停止推进。分析失败诊断随任务失败一同提交，下一章修复提示随本章成功一同提交。
+
+已写入的正文、独立分析任务与批次终态仍分属不同事务。若进程在分析任务创建后、启动检查点提交前退出，进程内的失败清理可能来不及执行。如果数据库持续不可写，批次可能保留 running 状态，沿用下文的超时恢复规则。
 
 草稿快照保护覆盖一次读取到提交之间的竞争。用户刷新后主动再次强制应用会产生新的请求快照，不能用草稿 ID 当作永久去重键。导入新章节、单段润色的生成历史和正式章节更新也有不同的写入含义。
 

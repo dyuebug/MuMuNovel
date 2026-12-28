@@ -152,43 +152,37 @@ pub(crate) fn build_current_chapter_quality_summary_from_plot_analysis(
         .map(|label| vec![json!({"label": label})])
         .unwrap_or_default();
 
+    let gate = json!({
+        "status": quality_gate_status,
+        "decision": quality_gate_decision,
+        "label": quality_gate_label,
+        "summary": repair_summary,
+        "failed_metrics": failed_metrics,
+    });
+    // 历史条目只保留修复建议，最弱项明细仅用于本章摘要与最新指标。
+    let guidance = json!({
+        "summary": repair_summary,
+        "repair_targets": suggestions,
+        "preserve_strengths": preserve_strengths,
+        "focus_areas": focus_areas,
+    });
+    let mut current_guidance = guidance.clone();
+    current_guidance["weakest_metric_key"] = json!(weakest_metric_key);
+    current_guidance["weakest_metric_label"] = json!(weakest_metric_label);
+    current_guidance["weakest_metric_value"] = json!(weakest_metric_value);
+
     Some(json!({
         "overall_score": overall_score,
         "chapter_count": 1,
-        "repair_guidance": {
-            "summary": repair_summary,
-            "repair_targets": suggestions,
-            "preserve_strengths": preserve_strengths,
-            "focus_areas": focus_areas,
-            "weakest_metric_key": weakest_metric_key,
-            "weakest_metric_label": weakest_metric_label,
-            "weakest_metric_value": weakest_metric_value,
-        },
-        "quality_gate": {
-            "status": quality_gate_status,
-            "decision": quality_gate_decision,
-            "label": quality_gate_label,
-            "summary": repair_summary,
-            "failed_metrics": failed_metrics,
-        },
+        "repair_guidance": current_guidance,
+        "quality_gate": gate,
         "quality_runtime_context": {
             "scope": "batch",
             "recent_metrics": [{
                 "history_index": 0,
                 "overall_score": overall_score,
-                "repair_guidance": {
-                    "summary": repair_summary,
-                    "repair_targets": suggestions,
-                    "preserve_strengths": preserve_strengths,
-                    "focus_areas": focus_areas,
-                },
-                "quality_gate": {
-                    "status": quality_gate_status,
-                    "decision": quality_gate_decision,
-                    "label": quality_gate_label,
-                    "summary": repair_summary,
-                    "failed_metrics": failed_metrics,
-                }
+                "repair_guidance": guidance,
+                "quality_gate": gate,
             }]
         }
     }))
@@ -196,94 +190,20 @@ pub(crate) fn build_current_chapter_quality_summary_from_plot_analysis(
 
 pub(crate) fn build_current_chapter_latest_quality_metrics_from_plot_analysis(
     analysis: &plot_analysis::Model,
-) -> Option<Value> {
-    let overall_score = analysis.overall_quality_score?;
-    let pacing_score = analysis.pacing_score;
-    let engagement_score = analysis.engagement_score;
-    let coherence_score = analysis.coherence_score;
-    let suggestions = normalized_quality_guidance_items(analysis.suggestions.as_ref(), 4);
-
-    let metric_pairs = [
-        ("pacing", "节奏", pacing_score),
-        ("engagement", "吸引力", engagement_score),
-        ("coherence", "连贯性", coherence_score),
-    ];
-    let weakest_metric = metric_pairs
-        .into_iter()
-        .filter_map(|(key, label, value)| value.map(|score| (key, label, score)))
-        .min_by(|left, right| left.2.total_cmp(&right.2));
-    let weakest_metric_key = weakest_metric.map(|item| item.0.to_string());
-    let weakest_metric_label = weakest_metric.map(|item| item.1.to_string());
-    let weakest_metric_value = weakest_metric.map(|item| item.2);
-
-    let mut focus_areas = Vec::new();
-    if pacing_score.is_some_and(|score| score < 8.0) {
-        focus_areas.push("节奏".to_string());
-    }
-    if engagement_score.is_some_and(|score| score < 8.0) {
-        focus_areas.push("吸引力".to_string());
-    }
-    if coherence_score.is_some_and(|score| score < 8.0) {
-        focus_areas.push("连贯性".to_string());
-    }
-
-    let mut preserve_strengths = Vec::new();
-    if pacing_score.is_some_and(|score| score >= 8.5) {
-        preserve_strengths.push("节奏稳定".to_string());
-    }
-    if engagement_score.is_some_and(|score| score >= 8.5) {
-        preserve_strengths.push("追读牵引".to_string());
-    }
-    if coherence_score.is_some_and(|score| score >= 8.5) {
-        preserve_strengths.push("逻辑连贯".to_string());
-    }
-    if preserve_strengths.is_empty() && analysis.hooks_count > 0 {
-        preserve_strengths.push("钩子密度".to_string());
-    }
-
-    let repair_summary = suggestions
-        .first()
-        .cloned()
-        .or_else(|| analysis.analysis_report.clone())
-        .unwrap_or_else(|| "当前章节质量分析已完成，建议继续按分析结果微调正文。".to_string());
-
-    let (quality_gate_status, quality_gate_decision, quality_gate_label) = if overall_score < 8.0 {
-        ("warning", "auto_repair", "建议继续修复")
-    } else {
-        ("passed", "passed", "当前章节通过")
-    };
-
-    let failed_metrics = weakest_metric_label
-        .as_ref()
-        .map(|label| vec![json!({"label": label})])
-        .unwrap_or_default();
-
-    Some(json!({
-        "overall_score": overall_score,
-        "pacing_score": pacing_score,
-        "engagement_score": engagement_score,
-        "coherence_score": coherence_score,
-        "repair_guidance": {
-            "summary": repair_summary,
-            "repair_targets": suggestions,
-            "preserve_strengths": preserve_strengths,
-            "focus_areas": focus_areas,
-            "weakest_metric_key": weakest_metric_key,
-            "weakest_metric_label": weakest_metric_label,
-            "weakest_metric_value": weakest_metric_value,
-        },
-        "quality_gate": {
-            "status": quality_gate_status,
-            "decision": quality_gate_decision,
-            "label": quality_gate_label,
-            "summary": repair_summary,
-            "failed_metrics": failed_metrics,
-        },
+    summary: &Value,
+) -> Value {
+    json!({
+        "overall_score": summary["overall_score"],
+        "pacing_score": analysis.pacing_score,
+        "engagement_score": analysis.engagement_score,
+        "coherence_score": analysis.coherence_score,
+        "repair_guidance": summary["repair_guidance"],
+        "quality_gate": summary["quality_gate"],
         "quality_runtime_context": {
             "scope": "batch",
             "source": "plot_analysis",
         }
-    }))
+    })
 }
 
 pub(crate) fn build_batch_generation_runtime_state_payload_preserving_quality_state(

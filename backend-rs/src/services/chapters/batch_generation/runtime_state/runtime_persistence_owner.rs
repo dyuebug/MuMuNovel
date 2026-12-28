@@ -583,6 +583,8 @@ pub(crate) struct BatchGenerationRuntimePersistencePlan {
     pub(crate) current_chapter_number: Option<i32>,
     pub(crate) completed_chapters: i32,
     pub(crate) total_chapters: i32,
+    // 成功会清零重试次数，分析失败则记录分析次数。两者都要先核对原生成轮次。
+    pub(super) expected_retry_count: Option<i32>,
     pub(crate) current_retry_count: Option<i32>,
     pub(crate) error_message: Option<String>,
     pub(crate) failed_chapter_entry: Option<Value>,
@@ -595,6 +597,7 @@ impl BatchGenerationRuntimePersistencePlan {
         Self {
             task_stage: BatchGenerationTaskStage::Preparing,
             checkpoint_stage: BatchGenerationSnapshotStage::Preparing,
+            expected_retry_count: None,
             current_chapter_id: None,
             current_chapter_number: None,
             completed_chapters: 0,
@@ -611,6 +614,7 @@ impl BatchGenerationRuntimePersistencePlan {
         Self {
             task_stage: BatchGenerationTaskStage::Cancelled,
             checkpoint_stage: BatchGenerationSnapshotStage::Cancelled,
+            expected_retry_count: None,
             current_chapter_id: None,
             current_chapter_number: None,
             completed_chapters,
@@ -631,6 +635,7 @@ impl BatchGenerationRuntimePersistencePlan {
         Self {
             task_stage: BatchGenerationTaskStage::ChapterStarted,
             checkpoint_stage: BatchGenerationSnapshotStage::ChapterStarted,
+            expected_retry_count: Some(retry_count),
             current_chapter_id: Some(chapter_model.id.clone()),
             current_chapter_number: Some(chapter_model.chapter_number),
             completed_chapters,
@@ -646,10 +651,12 @@ impl BatchGenerationRuntimePersistencePlan {
         chapter_model: &chapter::Model,
         completed_chapters: i32,
         total_chapters: i32,
+        retry_count: i32,
     ) -> Self {
         Self {
             task_stage: BatchGenerationTaskStage::ChapterSucceeded,
             checkpoint_stage: BatchGenerationSnapshotStage::ChapterSucceeded,
+            expected_retry_count: Some(retry_count),
             current_chapter_id: Some(chapter_model.id.clone()),
             current_chapter_number: Some(chapter_model.chapter_number),
             completed_chapters,
@@ -677,6 +684,7 @@ impl BatchGenerationRuntimePersistencePlan {
         Self {
             task_stage: BatchGenerationTaskStage::Failed,
             checkpoint_stage: BatchGenerationSnapshotStage::Failed(failure_kind),
+            expected_retry_count: Some(context.retry_count),
             current_chapter_id: context.chapter_id.map(str::to_string),
             current_chapter_number: context.chapter_number,
             completed_chapters: context.progress.completed,
@@ -709,6 +717,7 @@ impl BatchGenerationRuntimePersistencePlan {
             checkpoint_stage: BatchGenerationSnapshotStage::Failed(
                 BatchGenerationFailureKind::QualityGateBlocked,
             ),
+            expected_retry_count: Some(context.retry_count),
             current_chapter_id: context.chapter_id.map(str::to_string),
             current_chapter_number: context.chapter_number,
             completed_chapters: context.progress.completed,
@@ -717,6 +726,33 @@ impl BatchGenerationRuntimePersistencePlan {
             error_message: Some(task_error_message),
             failed_chapter_entry,
             runtime_patch: None,
+        }
+    }
+
+    // 同一轮执行中，旧章节的迟到结果也不能回退进度或重复确认成功。
+    fn accepts_task(&self, task: &batch_generation_task::Model) -> bool {
+        use BatchGenerationTaskStage::*;
+        if self.task_stage == Preparing {
+            return task.status == ChapterTaskStatus::PENDING;
+        }
+        if task.status != ChapterTaskStatus::RUNNING
+            || !super::chapter_commit::matches_run(task.started_at)
+            || self
+                .expected_retry_count
+                .is_some_and(|count| task.current_retry_count != count)
+        {
+            return false;
+        }
+        match self.task_stage {
+            ChapterSucceeded => {
+                task.completed_chapters.checked_add(1) == Some(self.completed_chapters)
+                    && task.current_chapter_id == self.current_chapter_id
+            }
+            // 章节加载失败也会进入此处，此时任务可能仍指向上一章。
+            ChapterStarted | Failed | Cancelled => {
+                task.completed_chapters == self.completed_chapters
+            }
+            Preparing | ResumeReset => false,
         }
     }
 
@@ -734,19 +770,20 @@ impl BatchGenerationRuntimePersistencePlan {
             .ok_or_else(|| {
                 "Batch generation task not found during runtime persistence".to_string()
             })?;
+        const TERMINAL: &str =
+            "Batch generation runtime persistence rejected by terminal task status";
+        if !ChapterTaskStatus::ACTIVE.contains(&task_model.status.as_str()) {
+            return Err(TERMINAL.into());
+        }
+        if !self.accepts_task(&task_model) {
+            return Err(super::chapter_commit::STALE.into());
+        }
         let recorded_at = Utc::now();
         let now = if matches!(self.task_stage, BatchGenerationTaskStage::Preparing) {
-            if task_model.status == "running" {
-                return Err(super::chapter_commit::STALE.into());
-            }
             super::chapter_commit::run_timestamp().unwrap_or_else(|| recorded_at.naive_utc())
         } else {
-            if !super::chapter_commit::matches_run(task_model.started_at) {
-                return Err(super::chapter_commit::STALE.into());
-            }
             recorded_at.naive_utc()
         };
-        let existing_snapshot = load_chapter_generation_snapshot(&transaction, task_id).await?;
         let mut runtime_checkpoint = build_batch_generation_runtime_checkpoint_for_stage(
             self.checkpoint_stage,
             self.current_chapter_id.as_deref(),
@@ -755,6 +792,7 @@ impl BatchGenerationRuntimePersistencePlan {
             self.total_chapters,
         );
         if matches!(self.task_stage, BatchGenerationTaskStage::ChapterSucceeded) {
+            let existing_snapshot = load_chapter_generation_snapshot(&transaction, task_id).await?;
             super::chapter_commit::verify_before_clear(
                 &transaction,
                 &task_model,
@@ -781,6 +819,9 @@ impl BatchGenerationRuntimePersistencePlan {
             }
         }
 
+        let update = batch_generation_task::Entity::update_many()
+            .filter(batch_generation_task::Column::Id.eq(task_id))
+            .filter(batch_generation_task::Column::Status.eq(&task_model.status));
         let existing_failed_chapters = task_model.failed_chapters.clone();
         let mut active: batch_generation_task::ActiveModel = task_model.into();
         self.task_stage.apply_to_active_model(
@@ -803,17 +844,13 @@ impl BatchGenerationRuntimePersistencePlan {
             ));
         }
 
-        let update_result = batch_generation_task::Entity::update_many()
+        let update_result = update
             .set(active)
-            .filter(batch_generation_task::Column::Id.eq(task_id))
-            .filter(batch_generation_task::Column::Status.is_in(ChapterTaskStatus::ACTIVE))
             .exec(&transaction)
             .await
             .map_err(|error| error.to_string())?;
         if update_result.rows_affected == 0 {
-            return Err(
-                "Batch generation runtime persistence rejected by terminal task status".to_string(),
-            );
+            return Err(TERMINAL.into());
         }
 
         let snapshot =

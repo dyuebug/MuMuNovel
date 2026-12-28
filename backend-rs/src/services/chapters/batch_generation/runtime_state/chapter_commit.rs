@@ -7,6 +7,7 @@ use super::{load_chapter_generation_snapshot, upsert_batch_generation_runtime_sn
 use crate::models::{batch_generation_snapshot, batch_generation_task, chapter};
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
+use crate::services::chapters::task_status::ChapterTaskStatus;
 
 pub(crate) const STALE: &str = "batch_chapter_attempt_superseded";
 pub(crate) const KEY: &str = "batch_chapter_commit_v1";
@@ -14,31 +15,46 @@ pub(crate) const KEY: &str = "batch_chapter_commit_v1";
 pub(crate) struct ChapterAttempt<'a> {
     pub task_id: &'a str,
     pub user_id: &'a str,
+    pub chapter_id: &'a str,
     pub started_at: Option<NaiveDateTime>,
     pub completed: i32,
     pub retry: i32,
 }
 
 impl ChapterAttempt<'_> {
+    /// 正文和进度写入都要持有当前尝试的任务行锁，避免迟到事件覆盖后续重试。
+    pub(super) async fn lock_current_task(
+        &self,
+        txn: &impl ConnectionTrait,
+    ) -> Result<String, String> {
+        use batch_generation_task::Column;
+        let (project_id, started_at) = batch_generation_task::Entity::find_by_id(self.task_id)
+            .select_only()
+            .columns([Column::ProjectId, Column::StartedAt])
+            .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
+            .filter(Column::UserId.eq(self.user_id))
+            .filter(Column::CurrentChapterId.eq(self.chapter_id))
+            .filter(Column::CompletedChapters.eq(self.completed))
+            .filter(Column::CurrentRetryCount.eq(self.retry))
+            .lock_exclusive()
+            .into_tuple::<(String, Option<NaiveDateTime>)>()
+            .one(txn)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(STALE)?;
+        if started_at != self.started_at || !matches_run(started_at) {
+            return Err(STALE.into());
+        }
+        Ok(project_id)
+    }
+
     pub async fn guard(
         &self,
         txn: &impl ConnectionTrait,
         chapter: &chapter::Model,
     ) -> Result<(), String> {
-        let task = batch_generation_task::Entity::find_by_id(self.task_id)
-            .lock_exclusive()
-            .one(txn)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or(STALE)?;
-        if task.status != "running"
-            || task.user_id != self.user_id
-            || task.project_id != chapter.project_id
-            || task.started_at != self.started_at
-            || task.current_chapter_id.as_deref() != Some(chapter.id.as_str())
-            || task.current_retry_count != self.retry
-            || task.completed_chapters != self.completed
-        {
+        let project_id = self.lock_current_task(txn).await?;
+        if project_id != chapter.project_id || self.chapter_id != chapter.id {
             return Err(STALE.into());
         }
         let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;

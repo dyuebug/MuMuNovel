@@ -180,7 +180,7 @@ impl PreparedBatchGenerationStepExecution {
         chapter_id: &str,
         progress: &BatchGenerationStepProgress,
     ) -> Result<Self, BatchGenerationAttemptProgression> {
-        let Some(task_model) = running_task(db, task_id).await else {
+        let Some(task_model) = running_task(db, task_id, None).await else {
             return Err(BatchGenerationAttemptProgression::Driver(
                 BatchGenerationRuntimeDriverProgression::Stop,
             ));
@@ -325,6 +325,7 @@ impl PreparedBatchGenerationStepExecution {
             let attempt = super::chapter_commit::ChapterAttempt {
                 task_id,
                 user_id: &session.user_id,
+                chapter_id: &chapter_model.id,
                 started_at,
                 completed: progress.completed,
                 retry: retry_count,
@@ -341,7 +342,7 @@ impl PreparedBatchGenerationStepExecution {
                     {
                         let _ = persist_running_snapshot(
                             db,
-                            task_id,
+                            &attempt,
                             selected_candidate_event_snapshot,
                         )
                         .await;
@@ -351,6 +352,7 @@ impl PreparedBatchGenerationStepExecution {
                         resolve_non_applied_generated_result_quality_gate_outcome(
                             db,
                             task_id,
+                            retry_count,
                             &chapter_model,
                             progress,
                             &generated_result,
@@ -402,7 +404,7 @@ impl PreparedBatchGenerationStepExecution {
                     let analysis = BatchGenerationFollowUpAnalysisPlan::from_generated_result(
                         &generated_result,
                     )
-                    .execute(db, task_id, session)
+                    .execute(db, &attempt, session)
                     .await;
                     let terminal = match analysis {
                         Ok(state) => BatchGenerationPostAnalysisTerminalPlan::on_success(
@@ -422,7 +424,7 @@ impl PreparedBatchGenerationStepExecution {
                             )
                         }
                     };
-                    match terminal.execute(db, task_id).await {
+                    match terminal.execute(db, task_id, retry_count).await {
                         BatchGenerationAttemptProgression::Retry(next) => retry_count = next,
                         BatchGenerationAttemptProgression::Driver(progression) => {
                             return progression
@@ -544,6 +546,7 @@ pub(crate) fn build_non_applied_generated_result_quality_runtime_state(
 pub(super) async fn resolve_non_applied_generated_result_quality_gate_outcome(
     db: &DatabaseConnection,
     task_id: &str,
+    retry_count: i32,
     chapter_model: &chapter::Model,
     progress: &BatchGenerationStepProgress,
     generated_result: &GeneratedChapterResult,
@@ -552,7 +555,7 @@ pub(super) async fn resolve_non_applied_generated_result_quality_gate_outcome(
         return None;
     }
 
-    let Some(task) = running_task(db, task_id).await else {
+    let Some(task) = running_task(db, task_id, Some(retry_count)).await else {
         return Some(BatchGenerationAttemptProgression::Driver(
             BatchGenerationRuntimeDriverProgression::Stop,
         ));
@@ -566,13 +569,16 @@ pub(super) async fn resolve_non_applied_generated_result_quality_gate_outcome(
 async fn running_task(
     db: &DatabaseConnection,
     task_id: &str,
+    expected_retry_count: Option<i32>,
 ) -> Option<batch_generation_task::Model> {
     match batch_generation_task::Entity::find_by_id(task_id)
         .one(db)
         .await
     {
         Ok(Some(task))
-            if task.status == "running" && super::chapter_commit::matches_run(task.started_at) =>
+            if task.status == "running"
+                && super::chapter_commit::matches_run(task.started_at)
+                && expected_retry_count.is_none_or(|count| count == task.current_retry_count) =>
         {
             Some(task)
         }
@@ -784,19 +790,22 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         self,
         db: &DatabaseConnection,
         task_id: &str,
+        retry_count: i32,
     ) -> BatchGenerationAttemptProgression {
         let current_state = match &self.outcome {
             BatchGenerationPostAnalysisTerminalOutcome::Success {
                 current_quality_runtime_state,
             } => current_quality_runtime_state.as_ref(),
             BatchGenerationPostAnalysisTerminalOutcome::Failure { analysis_error } => {
-                return self.fail_after_analysis(db, task_id, analysis_error).await;
+                return self
+                    .fail_after_analysis(db, task_id, retry_count, analysis_error)
+                    .await;
             }
         };
         let stop = BatchGenerationAttemptProgression::Driver(
             BatchGenerationRuntimeDriverProgression::Stop,
         );
-        let Some(task) = running_task(db, task_id).await else {
+        let Some(task) = running_task(db, task_id, Some(retry_count)).await else {
             return stop;
         };
         let Ok(snapshot) = load_chapter_generation_snapshot(db, task_id).await else {
@@ -819,6 +828,7 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             &self.chapter_model,
             next.completed,
             next.total_chapters,
+            retry_count,
         );
         success.runtime_patch = self.story_repair_patch(db, task_id, context).await;
         match success.persist(db, task_id).await {
@@ -847,6 +857,7 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         &self,
         db: &DatabaseConnection,
         task_id: &str,
+        retry_count: i32,
         analysis_error: &str,
     ) -> BatchGenerationAttemptProgression {
         let mut failure = BatchGenerationRuntimePersistencePlan::failed(
@@ -864,6 +875,7 @@ impl BatchGenerationPostAnalysisTerminalPlan {
                 self.chapter_model.chapter_number, analysis_error
             ),
         );
+        failure.expected_retry_count = Some(retry_count);
         failure.runtime_patch = Some(json!({
             "analysis_last_error": analysis_error,
             "analysis_retry_count": 3,

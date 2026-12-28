@@ -133,7 +133,8 @@ mod tests {
     use crate::services::chapters::batch_generation::runtime_state::prepare_batch_generation_resume_restored_runtime_state;
     use crate::services::chapters::batch_generation::runtime_state::{
         build_batch_generation_execution_input, build_pending_batch_generation_runtime_checkpoint,
-        BatchGenerationFailedChapterContext, BatchGenerationFailureKind,
+        BatchGenerationAttemptProgression, BatchGenerationFailedChapterContext,
+        BatchGenerationFailureKind, BatchGenerationGenericFailureRoutingPlan,
         BatchGenerationResumeResetPersistencePlan, BatchGenerationRuntimePersistencePlan,
         BatchGenerationStepProgress, RestoredResumeRuntimeStateProjection,
         ResumeBatchGenerationCommandState, ResumeExecutionSelection, ResumeResetSemantics,
@@ -1977,6 +1978,10 @@ mod tests {
             .expect("checkpoint resume task exists");
         let mut active_task = task.into_active_model();
         active_task.status = Set("running".to_string());
+        active_task.completed_chapters = Set(0);
+        active_task.current_chapter_id = Set(Some("chapter-1".into()));
+        active_task.current_chapter_number = Set(Some(1));
+        active_task.current_retry_count = Set(0);
         active_task.completed_at = Set(None);
         active_task.error_message = Set(None);
         active_task
@@ -1989,7 +1994,7 @@ mod tests {
             .await
             .expect("load first resume chapter")
             .expect("first resume chapter exists");
-        BatchGenerationRuntimePersistencePlan::chapter_succeeded(&chapter_one, 1, 2)
+        BatchGenerationRuntimePersistencePlan::chapter_succeeded(&chapter_one, 1, 2, 0)
             .persist(&db, "batch-resume-db-smoke")
             .await
             .expect("persist chapter success checkpoint");
@@ -2019,12 +2024,30 @@ mod tests {
         );
         let persisted_idempotency_key = persisted_checkpoint.idempotency_key.clone();
 
+        let chapter_two = chapter::Entity::find_by_id("chapter-2")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let progress = BatchGenerationStepProgress::new(1, 2);
+        let retry = BatchGenerationGenericFailureRoutingPlan::from_step_error(
+            &chapter_two,
+            &progress,
+            0,
+            1,
+            BatchGenerationFailureKind::GenerationError,
+            "transient provider error",
+        )
+        .persist_and_resolve(&db, "batch-resume-db-smoke")
+        .await;
+        assert_eq!(retry, BatchGenerationAttemptProgression::Retry(1));
+
         BatchGenerationRuntimePersistencePlan::failed(
             BatchGenerationFailedChapterContext::new(
                 Some("chapter-2"),
                 Some(2),
                 Some("第二章"),
-                BatchGenerationStepProgress::new(1, 2),
+                progress,
                 1,
             ),
             BatchGenerationFailureKind::GenerationError,

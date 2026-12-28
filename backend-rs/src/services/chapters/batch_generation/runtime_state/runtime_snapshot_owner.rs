@@ -4,7 +4,7 @@ use crate::tasks::batch_capacity::{self, AdmissionError};
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    Set, TransactionTrait,
 };
 use serde_json::{json, Value};
 
@@ -98,25 +98,12 @@ pub(crate) fn project_merged_batch_generation_runtime_state(
 /// 仅用于没有伴随任务更新的进度通知，与取消、完成采用相同的加锁顺序。
 pub(super) async fn persist_running_snapshot(
     db: &DatabaseConnection,
-    task_id: &str,
+    attempt: &super::chapter_commit::ChapterAttempt<'_>,
     patch: Value,
 ) -> Result<(), String> {
     let txn = db.begin().await.map_err(|error| error.to_string())?;
-    let task = batch_generation_task::Entity::find_by_id(task_id)
-        .select_only()
-        .column(batch_generation_task::Column::Status)
-        .column(batch_generation_task::Column::StartedAt)
-        .lock_exclusive()
-        .into_tuple::<(String, Option<chrono::NaiveDateTime>)>()
-        .one(&txn)
-        .await
-        .map_err(|error| error.to_string())?;
-    if !task.is_some_and(|(status, started)| {
-        status == "running" && super::chapter_commit::matches_run(started)
-    }) {
-        return Err("Batch generation progress rejected by inactive task status".into());
-    }
-    upsert_batch_generation_runtime_snapshot(&txn, task_id, patch).await?;
+    attempt.lock_current_task(&txn).await?;
+    upsert_batch_generation_runtime_snapshot(&txn, attempt.task_id, patch).await?;
     txn.commit().await.map_err(|error| error.to_string())
 }
 
