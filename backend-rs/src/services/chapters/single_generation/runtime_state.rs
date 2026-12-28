@@ -399,6 +399,7 @@ mod tests {
 
     async fn assert_single_run(db: sea_orm::DatabaseConnection) {
         use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
+        use crate::services::chapters::generation::GenerationAttempt;
         use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
         use SingleGenerationTaskStage as Stage;
         let task = || batch_generation_task::Entity::find_by_id("task-1").one(&db);
@@ -434,7 +435,15 @@ mod tests {
         let initial = snapshot().await.unwrap().unwrap();
         let mut row = task().await.unwrap().unwrap().into_active_model();
         row.status = Set("cancelled".into());
-        let mut cancelled = row.update(&db).await.unwrap().into_active_model();
+        let wait = GenerationAttempt::Single(&run).wait_for_model(&db, async {
+            row.update(&db).await.unwrap();
+            std::future::pending::<Result<(), String>>().await
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8), wait)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err(), super::SingleGenerationRun::STALE);
+        let mut cancelled = task().await.unwrap().unwrap().into_active_model();
         let finish = || {
             Stage::Completed.persist_with_checkpoint_payload(
                 &db,
@@ -462,6 +471,19 @@ mod tests {
             started_at: resumed.started_at.unwrap(),
             ..run.clone()
         };
+        assert_eq!(
+            GenerationAttempt::Single(&run)
+                .wait_for_model::<()>(&db, async { panic!("旧轮次不应发起模型请求") })
+                .await
+                .unwrap_err(),
+            super::SingleGenerationRun::STALE
+        );
+        assert_eq!(
+            GenerationAttempt::Single(&current)
+                .wait_for_model(&db, async { Ok(42) })
+                .await,
+            Ok(42)
+        );
         let succeed = || {
             Stage::Completed.persist_with_checkpoint_payload(
                 &db,

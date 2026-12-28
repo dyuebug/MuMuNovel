@@ -1,3 +1,4 @@
+use crate::services::chapters::generation::GenerationAttempt;
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
@@ -355,15 +356,9 @@ pub(crate) async fn persist_single_generation_generated_result_with_contract_and
         result,
         generation_contract_snapshot,
         generation_execution_audit,
-        GenerationWrite::Direct,
+        GenerationAttempt::Direct,
     )
     .await
-}
-
-pub(crate) enum GenerationWrite<'a> {
-    Direct,
-    Single(&'a crate::services::chapters::single_generation::runtime_state::SingleGenerationRun),
-    Batch(&'a crate::services::chapters::batch_generation::runtime_state::chapter_commit::ChapterAttempt<'a>),
 }
 
 pub(crate) async fn persist_generation_attempt(
@@ -373,22 +368,17 @@ pub(crate) async fn persist_generation_attempt(
     mut result: GeneratedChapterResult,
     generation_contract_snapshot: Option<&GenerationContractSnapshotV1>,
     generation_execution_audit: Option<&GenerationExecutionAuditV1>,
-    attempt: GenerationWrite<'_>,
+    attempt: GenerationAttempt<'_>,
 ) -> Result<GeneratedChapterResult, String> {
     let now = Utc::now().naive_utc();
     let txn = db.begin().await.map_err(|error| error.to_string())?;
     match attempt {
-        GenerationWrite::Direct => {}
-        GenerationWrite::Batch(batch) => batch.guard(&txn, chapter_model).await?,
-        GenerationWrite::Single(run) => {
-            let task = run.lock(&txn).await?;
-            if task.project_id != chapter_model.project_id || run.chapter_id != chapter_model.id {
-                return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.to_owned());
-            }
-        }
+        GenerationAttempt::Direct => {}
+        GenerationAttempt::Batch(batch) => batch.guard(&txn, chapter_model).await?,
+        GenerationAttempt::Single(run) => run.lock_chapter(&txn, chapter_model).await?,
     }
     let previous_word_count = chapter_model.word_count.max(0);
-    let should_persist_content = result.content_applied || result.provisional_draft_saved;
+    let should_persist_content = result.writes_chapter_content();
 
     let history = build_generated_history_active_model(
         chapter_model,
@@ -464,7 +454,7 @@ pub(crate) async fn persist_generation_attempt(
             .map_err(|error| error.to_string())?;
     }
 
-    if let GenerationWrite::Batch(attempt) = attempt {
+    if let GenerationAttempt::Batch(attempt) = attempt {
         attempt.record(&txn, &result).await?;
     }
     txn.commit().await.map_err(|error| error.to_string())?;

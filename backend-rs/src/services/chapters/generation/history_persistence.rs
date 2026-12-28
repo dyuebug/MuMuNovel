@@ -129,11 +129,12 @@ mod tests {
     }
 
     async fn assert_batch_commit(db: sea_orm::DatabaseConnection) {
-        use super::persistence_owner::{persist_generation_attempt, GenerationWrite};
+        use super::persistence_owner::persist_generation_attempt;
         use crate::models::batch_generation_task as task;
         use crate::services::chapters::batch_generation::runtime_state::chapter_commit::{
             restore, ChapterAttempt, STALE,
         };
+        use crate::services::chapters::generation::GenerationAttempt;
         create_persistence_tables(&db).await;
         crate::services::chapters::test_support::create_task_tables(&db).await;
         insert_project(&db).await;
@@ -193,7 +194,7 @@ mod tests {
                 result.clone(),
                 None,
                 None,
-                GenerationWrite::Batch(&attempt),
+                GenerationAttempt::Batch(&attempt),
             )
         };
         let single = |started_at| {
@@ -213,7 +214,7 @@ mod tests {
                     result,
                     None,
                     None,
-                    GenerationWrite::Single(&run),
+                    GenerationAttempt::Single(&run),
                 )
                 .await
                 .unwrap_err()
@@ -244,7 +245,7 @@ mod tests {
                 result.clone(),
                 None,
                 None,
-                GenerationWrite::Batch(&old)
+                GenerationAttempt::Batch(&old)
             )
             .await
             .unwrap_err(),

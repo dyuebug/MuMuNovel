@@ -19,11 +19,11 @@ use crate::services::chapters::analysis::runtime::state_sync_owner::{
     sync_analysis_character_states_after_persist, sync_analysis_organization_states_after_persist,
 };
 use crate::services::chapters::batch_generation::runtime_state::{
-    chapter_commit::{self, ChapterAttempt},
-    upsert_batch_generation_runtime_snapshot,
+    chapter_commit, upsert_batch_generation_runtime_snapshot,
 };
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
+use crate::services::chapters::generation::GenerationAttempt;
 use crate::services::chapters::single_generation::result_lifecycle::update_latest_generated_chapter_history_quality_metrics;
 
 pub(crate) fn build_plot_analysis_active_model(
@@ -176,7 +176,7 @@ pub(crate) async fn persist_chapter_analysis_result(
     task_id: &str,
     expected_persisted_content_digest: &str,
     payload: &Value,
-    batch: Option<&ChapterAttempt<'_>>,
+    attempt: GenerationAttempt<'_>,
 ) -> Result<Value, String> {
     let txn = db.begin().await.map_err(|error| error.to_string())?;
     let (analysis_chapter_model, saved_analysis, derivatives) = write_chapter_analysis_result(
@@ -186,7 +186,7 @@ pub(crate) async fn persist_chapter_analysis_result(
         task_id,
         expected_persisted_content_digest,
         payload,
-        batch,
+        attempt,
     )
     .await?;
     txn.commit().await.map_err(|error| error.to_string())?;
@@ -218,16 +218,22 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
     task_id: &str,
     expected_persisted_content_digest: &str,
     payload: &Value,
-    batch: Option<&ChapterAttempt<'_>>,
+    attempt: GenerationAttempt<'_>,
 ) -> Result<(chapter::Model, plot_analysis::Model, Value), String> {
     let now = Utc::now().naive_utc();
-    let pending = if let Some(attempt) = batch {
-        attempt
+    let pending = match attempt {
+        GenerationAttempt::Direct => None,
+        GenerationAttempt::Single(run) => {
+            if user_id != run.user_id {
+                return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.into());
+            }
+            run.lock_chapter(txn, chapter_model).await?;
+            None
+        }
+        GenerationAttempt::Batch(batch) => batch
             .analysis_commit(txn, user_id, chapter_model, task_id)
             .await?
-            .map(|commit| (attempt.task_id, commit))
-    } else {
-        None
+            .map(|commit| (batch.task_id, commit)),
     };
     let changed = if pending.is_some() {
         chapter_commit::CHANGED
@@ -365,6 +371,7 @@ mod tests {
     use crate::services::chapters::analysis::analyze::AnalysisTaskStage;
     use crate::services::chapters::content_digest::chapter_content_digest;
     use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
+    use crate::services::chapters::generation::GenerationAttempt;
 
     const CHAPTER_ID: &str = "chapter-analysis-fence";
     const PROJECT_ID: &str = "project-analysis-fence";
@@ -542,7 +549,7 @@ mod tests {
             TASK_ID,
             &expected_digest,
             &json!({}),
-            None,
+            GenerationAttempt::Direct,
         )
         .await
         .expect("analysis should use the current chapter snapshot");
@@ -557,6 +564,107 @@ mod tests {
             analysis.source_content_digest.as_deref(),
             Some(expected_digest.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn single_analysis_rejects_edits_before_prompt_preparation() {
+        use crate::services::chapters::analysis::analyze::CreateChapterAnalysisTaskError;
+        use crate::services::chapters::analysis::runtime::analyze_generated_chapter_follow_up;
+        use crate::services::chapters::generation::runtime::GeneratedChapterResult;
+        use crate::services::chapters::single_generation::runtime_state::SingleGenerationRun;
+
+        let db = setup_persistence_db().await;
+        seed_persistence_context(&db, "running").await;
+        let run = SingleGenerationRun {
+            task_id: "single-before-analysis".into(),
+            user_id: USER_ID.into(),
+            chapter_id: CHAPTER_ID.into(),
+            started_at: test_now(),
+        };
+        // 分析覆盖会 trim 输入，但实际写入和版本校验都必须用原文。
+        let generated = GeneratedChapterResult {
+            chapter_id: CHAPTER_ID.into(),
+            content: format!(" {INITIAL_CONTENT} "),
+            ..Default::default()
+        };
+        let result = analyze_generated_chapter_follow_up(
+            &db,
+            USER_ID,
+            &generated,
+            GenerationAttempt::Single(&run),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(CreateChapterAnalysisTaskError::Internal(error))
+            if error == SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR),
+            "{result:?}"
+        );
+        assert_no_analysis_side_effects(&db, "running").await;
+    }
+
+    #[tokio::test]
+    async fn single_analysis_rechecks_run_even_when_content_is_unchanged() {
+        use crate::models::batch_generation_task;
+        use crate::services::chapters::single_generation::runtime_state::SingleGenerationRun;
+
+        let db = setup_persistence_db().await;
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let chapter = seed_persistence_context(&db, "running").await;
+        let run = SingleGenerationRun {
+            task_id: "single-analysis".into(),
+            user_id: USER_ID.into(),
+            chapter_id: CHAPTER_ID.into(),
+            started_at: test_now(),
+        };
+        let task = batch_generation_task::ActiveModel {
+            id: Set(run.task_id.clone()),
+            project_id: Set(PROJECT_ID.into()),
+            user_id: Set(USER_ID.into()),
+            start_chapter_number: Set(1),
+            chapter_count: Set(1),
+            chapter_ids: Set(json!([CHAPTER_ID])),
+            target_word_count: Set(2000),
+            enable_analysis: Set(true),
+            status: Set("cancelled".into()),
+            total_chapters: Set(1),
+            completed_chapters: Set(0),
+            failed_chapters: Set(json!([])),
+            current_chapter_id: Set(Some(CHAPTER_ID.into())),
+            current_retry_count: Set(0),
+            max_retries: Set(3),
+            started_at: Set(Some(run.started_at)),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let digest = chapter_content_digest(INITIAL_CONTENT);
+        let payload = json!({});
+        let save = |run| {
+            persist_chapter_analysis_result(
+                &db,
+                USER_ID,
+                &chapter,
+                "",
+                &digest,
+                &payload,
+                GenerationAttempt::Single(run),
+            )
+        };
+        assert_eq!(save(&run).await.unwrap_err(), SingleGenerationRun::STALE);
+        assert_no_analysis_side_effects(&db, "running").await;
+        let mut next: batch_generation_task::ActiveModel = task.into();
+        next.status = Set("running".into());
+        next.started_at = Set(Some(run.started_at + chrono::Duration::seconds(1)));
+        let resumed = next.update(&db).await.unwrap();
+        assert_eq!(save(&run).await.unwrap_err(), SingleGenerationRun::STALE);
+        assert_no_analysis_side_effects(&db, "running").await;
+        let current = SingleGenerationRun {
+            started_at: resumed.started_at.unwrap(),
+            ..run.clone()
+        };
+        save(&current).await.unwrap();
+        assert_eq!(plot_analysis::Entity::find().count(&db).await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -575,7 +683,7 @@ mod tests {
             TASK_ID,
             &expected_digest,
             &json!({}),
-            None,
+            GenerationAttempt::Direct,
         )
         .await
         .expect_err("stale chapter analysis must be rejected");
@@ -608,7 +716,7 @@ mod tests {
                 TASK_ID,
                 &chapter_content_digest(INITIAL_CONTENT),
                 &json!({}),
-                None,
+                GenerationAttempt::Direct,
             )
             .await;
             assert_eq!(
@@ -642,7 +750,7 @@ mod tests {
                 task_id,
                 &chapter_content_digest(INITIAL_CONTENT),
                 &json!({}),
-                None,
+                GenerationAttempt::Direct,
             )
             .await;
             assert_eq!(
@@ -674,16 +782,24 @@ mod tests {
                 task_id,
                 &digest,
                 &json!({}),
-                None,
+                GenerationAttempt::Direct,
             )
             .await
             .unwrap_err();
             assert_eq!(error, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR);
             assert_no_analysis_side_effects(&db, "running").await;
         }
-        persist_chapter_analysis_result(&db, "new-owner", &source, "", &digest, &json!({}), None)
-            .await
-            .unwrap();
+        persist_chapter_analysis_result(
+            &db,
+            "new-owner",
+            &source,
+            "",
+            &digest,
+            &json!({}),
+            GenerationAttempt::Direct,
+        )
+        .await
+        .unwrap();
         assert_eq!(plot_analysis::Entity::find().count(&db).await.unwrap(), 1);
         assert_eq!(
             analysis_task::Entity::find_by_id(TASK_ID)
@@ -710,7 +826,7 @@ mod tests {
                 TASK_ID,
                 &expected_digest,
                 &json!({}),
-                None,
+                GenerationAttempt::Direct,
             )
             .await
             .expect_err("terminal task must reject late analysis");

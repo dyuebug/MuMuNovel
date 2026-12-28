@@ -9,6 +9,7 @@ use crate::services::chapters::analysis::runtime::{
     analyze_generated_chapter_follow_up, prepare_chapter_analysis_execution,
 };
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
+use crate::services::chapters::generation::GenerationAttempt;
 
 use super::{
     build_current_chapter_latest_quality_metrics_from_plot_analysis,
@@ -414,7 +415,7 @@ impl BatchGenerationAnalysisAttemptPlan {
                 db,
                 attempt.user_id,
                 &generated_result,
-                Some(attempt),
+                GenerationAttempt::Batch(attempt),
             )
             .await
             .map_err(|error| format_analysis_error_message(&error))

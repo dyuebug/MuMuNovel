@@ -7,7 +7,8 @@ use sea_orm::{
 };
 use serde_json::{json, Value};
 
-use crate::models::batch_generation_task;
+use crate::models::{batch_generation_task, chapter};
+use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
     build_chapter_generation_snapshot_owner_contract, upsert_chapter_generation_runtime_snapshot,
 };
@@ -273,13 +274,13 @@ impl SingleGenerationTaskStage {
     ) -> Result<SingleGenerationRun, String> {
         let txn = db.begin().await.map_err(|error| error.to_string())?;
         let task_id = queued.task_id.as_str();
-        let task = locked_task(&txn, task_id).await?;
+        let task = locked_task(&txn, batch_generation_task::Entity::find_by_id(task_id)).await?;
         if task.status != ChapterTaskStatus::PENDING
             || task.user_id != user_id
             || task.current_chapter_id.as_deref() != Some(chapter_id)
             || !queued.matches_snapshot(&txn).await?
         {
-            return Err(STALE_RUN.to_owned());
+            return Err(SingleGenerationRun::STALE.to_owned());
         }
         let mut active = task.into();
         let now = Utc::now().naive_utc();
@@ -289,7 +290,7 @@ impl SingleGenerationTaskStage {
             task_id: saved.id,
             user_id: saved.user_id,
             chapter_id: chapter_id.to_owned(),
-            started_at: saved.started_at.ok_or(STALE_RUN)?,
+            started_at: saved.started_at.ok_or(SingleGenerationRun::STALE)?,
         };
         for stage in [
             SingleGenerationSnapshotStage::Preparing,
@@ -332,18 +333,16 @@ impl SingleGenerationTaskStage {
     }
 }
 
-const STALE_RUN: &str = "single_chapter_attempt_superseded";
-
 async fn locked_task(
     txn: &DatabaseTransaction,
-    task_id: &str,
+    query: sea_orm::Select<batch_generation_task::Entity>,
 ) -> Result<batch_generation_task::Model, String> {
-    batch_generation_task::Entity::find_by_id(task_id)
+    query
         .lock_exclusive()
         .one(txn)
         .await
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| STALE_RUN.to_owned())
+        .ok_or_else(|| SingleGenerationRun::STALE.to_owned())
 }
 
 /// 以数据库回读的时间标识本轮执行，避免不同数据库时间精度造成误判。
@@ -356,17 +355,36 @@ pub(crate) struct SingleGenerationRun {
 }
 
 impl SingleGenerationRun {
+    pub(crate) const STALE: &'static str = "single_chapter_attempt_superseded";
+
+    pub(crate) fn current_task_query(&self) -> sea_orm::Select<batch_generation_task::Entity> {
+        use batch_generation_task::Column;
+        use sea_orm::{ColumnTrait, QueryFilter};
+        batch_generation_task::Entity::find_by_id(&self.task_id)
+            .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
+            .filter(Column::UserId.eq(&self.user_id))
+            .filter(Column::CurrentChapterId.eq(&self.chapter_id))
+    }
+
+    pub(crate) async fn lock_chapter(
+        &self,
+        txn: &DatabaseTransaction,
+        chapter: &chapter::Model,
+    ) -> Result<(), String> {
+        let task = self.lock(txn).await?;
+        if task.project_id != chapter.project_id || self.chapter_id != chapter.id {
+            return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn lock(
         &self,
         txn: &DatabaseTransaction,
     ) -> Result<batch_generation_task::Model, String> {
-        let task = locked_task(txn, &self.task_id).await?;
-        if task.status != ChapterTaskStatus::RUNNING
-            || task.started_at != Some(self.started_at)
-            || task.user_id != self.user_id
-            || task.current_chapter_id.as_deref() != Some(&self.chapter_id)
-        {
-            return Err(STALE_RUN.to_owned());
+        let task = locked_task(txn, self.current_task_query()).await?;
+        if task.started_at != Some(self.started_at) {
+            return Err(SingleGenerationRun::STALE.to_owned());
         }
         Ok(task)
     }

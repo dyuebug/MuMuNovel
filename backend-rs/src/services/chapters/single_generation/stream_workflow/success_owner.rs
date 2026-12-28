@@ -11,6 +11,7 @@ use crate::services::chapters::generation::history_persistence::persist_single_g
 use crate::services::chapters::generation::runtime::quality_runtime_context_owner::apply_generation_quality_runtime_context_from_current_quality;
 use crate::services::chapters::generation::runtime::story_repair_quality_context_owner::resolve_active_story_repair_payload_with_quality_fallback;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
+use crate::services::chapters::generation::GenerationAttempt;
 use crate::services::chapters::single_generation::result_lifecycle::{
     build_single_generation_followup_draft_result, single_generation_candidate_draft_lifecycle_view,
 };
@@ -406,9 +407,14 @@ impl SingleGenerationStreamSuccessArtifacts {
                     analysis_task_id = Some(prepared.task_id().to_string());
                     prepared.execute(db, runtime_user_id, None).await.ok()
                 }
-                Err(_) => analyze_generated_chapter_follow_up(db, runtime_user_id, generated, None)
-                    .await
-                    .ok(),
+                Err(_) => analyze_generated_chapter_follow_up(
+                    db,
+                    runtime_user_id,
+                    generated,
+                    GenerationAttempt::Direct,
+                )
+                .await
+                .ok(),
             };
 
         let quality_metrics = analysis_payload

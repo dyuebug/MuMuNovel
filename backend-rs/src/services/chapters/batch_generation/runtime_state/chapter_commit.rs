@@ -70,17 +70,23 @@ impl ChapterAttempt<'_> {
         Ok(txn)
     }
 
-    /// 正文和进度写入都要持有当前尝试的任务行锁，避免迟到事件覆盖后续重试。
-    async fn lock_current_task(&self, txn: &impl ConnectionTrait) -> Result<String, String> {
+    pub(crate) fn current_task_query(&self) -> sea_orm::Select<batch_generation_task::Entity> {
         use batch_generation_task::Column;
-        let (project_id, started_at) = batch_generation_task::Entity::find_by_id(self.task_id)
-            .select_only()
-            .columns([Column::ProjectId, Column::StartedAt])
+        batch_generation_task::Entity::find_by_id(self.task_id)
             .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
             .filter(Column::UserId.eq(self.user_id))
             .filter(Column::CurrentChapterId.eq(self.chapter_id))
             .filter(Column::CompletedChapters.eq(self.completed))
             .filter(Column::CurrentRetryCount.eq(self.retry))
+    }
+
+    /// 正文和进度写入都要持有当前尝试的任务行锁，避免迟到事件覆盖后续重试。
+    async fn lock_current_task(&self, txn: &impl ConnectionTrait) -> Result<String, String> {
+        use batch_generation_task::Column;
+        let (project_id, started_at) = self
+            .current_task_query()
+            .select_only()
+            .columns([Column::ProjectId, Column::StartedAt])
             .lock_exclusive()
             .into_tuple::<(String, Option<NaiveDateTime>)>()
             .one(txn)

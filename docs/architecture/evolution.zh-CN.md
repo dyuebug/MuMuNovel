@@ -65,7 +65,9 @@ React 浏览器端
 
 [单章和批量入队](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_snapshot_owner.rs)在创建和每次恢复时生成新的 `generation_dispatch_id`，随任务和运行快照一起提交。执行器使用该次提交返回的任务 ID 和派发标识。领取时先锁定任务，再校验用户、pending 状态和快照中的派发标识，单章还校验章节 ID。即使取消后用完全相同的输入重新排队，旧派发也不能领取。单章和批量共用[对外检查点投影](../../backend-rs/src/services/chapters/batch_generation/task_payload_base/metadata_owner.rs)，响应不包含该内部标识。
 
-[批量执行器](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs)在领取事务中写入运行状态和准备检查点。仅领取成功的执行者在释放任务写锁前注册本进程的取消令牌，提交后才开始逐章执行。重复派发不能替换正在运行的令牌。不同进程不共享令牌，跨进程取消或接管后，旧执行者仍可能等到模型返回，后续写入必须继续校验数据库中的运行状态和启动时间。
+[批量执行器](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs)在领取事务中写入运行状态和准备检查点。仅领取成功的执行者在释放任务写锁前注册本进程的取消令牌，提交后才开始逐章执行。重复派发不能替换正在运行的令牌。不同进程不共享令牌。
+
+[后台单章和批量生成](../../backend-rs/src/services/chapters/generation/mod.rs)在调用正文或后续分析模型前，按任务、用户、运行状态、当前章节查询启动时间，批量还匹配完成数和生成重试次数。启动前读取失败时不发起请求。等待期间每隔 2 秒复查一次，确认取消、记录消失或轮次变化后结束本地等待。复查失败时保留正在等待的请求，稍后再查。实际发现时间还受数据库响应和调度影响。复查与模型调用一起结束，不写心跳，不替代事务内校验。直接调用不查询后台任务。停止等待无法撤销供应商已经收到的请求或保证不计费。
 
 章节准备重试在退避结束后核对已提交的重试次数。单次执行依次检查前置章节、生成结果、质量门、正文写入和分析结果，外层循环统一决定重试或退出。[普通生成与质量修复](../../backend-rs/src/services/chapters/batch_generation/runtime_state/retry_routing_owner.rs)共用生成重试上限，计数无法再递增时停止重试。分析仍有独立的三次尝试预算。
 
@@ -75,7 +77,7 @@ React 浏览器端
 
 批次在当前生成尝试的任务行锁内创建分析任务，与 `analysis_started` 检查点一起提交。分析任务准备失败时，先回滚，再重新校验执行权并写入无任务 ID 的启动检查点，沿用直接分析路径。两条路径都在提交后才调用模型。正文写入、分析结果与批次终态仍分阶段提交，进程退出后不能据此推断模型是否已执行或计费。
 
-[分析任务状态迁移](../../backend-rs/src/services/chapters/analysis/analyze/analysis_owner.rs)按任务、用户、项目、章节和允许的前态共同更新。[分析落库](../../backend-rs/src/services/chapters/analysis/runtime/persistence_owner.rs)在事务内复核章节所属项目、当前正文和项目所有者。批次分析先锁定本次执行的任务，有正文凭据时还核对启动检查点与分析任务 ID。直接分析回退要求检查点的任务 ID 为空。
+[分析任务状态迁移](../../backend-rs/src/services/chapters/analysis/analyze/analysis_owner.rs)按任务、用户、项目、章节和允许的前态共同更新。[分析落库](../../backend-rs/src/services/chapters/analysis/runtime/persistence_owner.rs)在事务内复核章节所属项目、当前正文和项目所有者。后台单章和批量分析先锁定本轮生成任务。单章已写入正文时，构造分析输入前还要确认库内正文与未裁剪的生成原文相同，避免把旧分析写到用户刚编辑的章节。仅保留候选时仍可使用独立分析输入。单章后续分析沿用可选语义，分析失败不会撤销已提交正文。批次有正文凭据时还核对启动检查点与分析任务 ID。直接分析回退要求检查点的任务 ID 为空。
 
 有正文凭据时，分析记录、衍生数据、分析任务完成状态和 `batch_chapter_commit_v1.analysis` 关联一起提交。恢复时按关联 ID 读取原分析，复核项目、章节、正文摘要和分析重试次数。尚未发布的评分随完成事件和发布标记一起提交，已发布的结果直接沿用快照，避免重复追加质量历史。关联损坏或记录缺失时停止推进。无关联的历史凭据仍走原分析流程，结果事务提交前的中断仍可能导致模型重复调用。
 

@@ -11,7 +11,6 @@ use crate::services::chapters::analysis::analyze::{
 };
 use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
     build_analysis_runtime_chapter_model, build_generated_chapter_analysis_overrides,
-    ChapterAnalysisRuntimeOverrides,
 };
 use crate::services::chapters::analysis::runtime::persistence_owner::persist_chapter_analysis_result;
 use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
@@ -23,8 +22,10 @@ use crate::services::chapters::generation::contract_prepare::{
     project_story_packet_to_analysis_prompt_context,
 };
 use crate::services::chapters::generation::execution_contract::prepare_role_aware_generation_execution_config_with_provider_payload;
+use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
 use crate::services::chapters::generation::prompt::build_placeholder_prompt_context_provider_payload;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
+use crate::services::chapters::generation::GenerationAttempt;
 use crate::services::generation::contract::GenerationIntentKind;
 use crate::services::generation::controlled_generation_guidance::append_controlled_generation_guidance;
 use crate::services::generation::execution_audit::{
@@ -336,12 +337,16 @@ async fn execute_and_persist_chapter_review(
     project_model: &project::Model,
     task_id: &str,
     expected_persisted_content_digest: &str,
-    batch: Option<&ChapterAttempt<'_>>,
+    attempt: GenerationAttempt<'_>,
 ) -> Result<Value, String> {
     let prompt = build_chapter_analysis_prompt(db, chapter_model, project_model).await?;
-    let executed = execute_chapter_review_prompt(db, user_id, prompt, None)
-        .await
-        .map_err(ChapterAnalysisAutopilotRuntimeError::into_legacy_message)?;
+    let executed = attempt
+        .wait_for_model(db, async {
+            execute_chapter_review_prompt(db, user_id, prompt, None)
+                .await
+                .map_err(ChapterAnalysisAutopilotRuntimeError::into_legacy_message)
+        })
+        .await?;
     let cleaned = clean_json_response(&executed.content);
     let parsed: Value =
         serde_json::from_str(&cleaned).map_err(|error| format!("JSON解析失败: {}", error))?;
@@ -352,7 +357,7 @@ async fn execute_and_persist_chapter_review(
         task_id,
         expected_persisted_content_digest,
         &parsed,
-        batch,
+        attempt,
     )
     .await?;
     attach_chapter_review_execution_audit(&mut persisted, &executed.audit)?;
@@ -495,22 +500,16 @@ pub async fn analyze_chapter_now(
     user_id: &str,
     chapter_id: &str,
 ) -> Result<Value, CreateChapterAnalysisTaskError> {
-    analyze_chapter_now_with_overrides(
-        db,
-        user_id,
-        chapter_id,
-        ChapterAnalysisRuntimeOverrides::default(),
-        None,
-    )
-    .await
+    analyze_chapter_now_with_overrides(db, user_id, chapter_id, None, GenerationAttempt::Direct)
+        .await
 }
 
 pub async fn analyze_chapter_now_with_overrides(
     db: &DatabaseConnection,
     user_id: &str,
     chapter_id: &str,
-    overrides: ChapterAnalysisRuntimeOverrides,
-    batch: Option<&ChapterAttempt<'_>>,
+    generated: Option<&GeneratedChapterResult>,
+    attempt: GenerationAttempt<'_>,
 ) -> Result<Value, CreateChapterAnalysisTaskError> {
     let chapter_model = ChapterService::get(db, chapter_id, user_id)
         .await
@@ -518,9 +517,26 @@ pub async fn analyze_chapter_now_with_overrides(
         .ok_or(CreateChapterAnalysisTaskError::ProjectMissing)?;
     let expected_persisted_content_digest =
         chapter_content_digest(chapter_model.content.as_deref().unwrap_or_default());
+    // 生成提交后、分析读取前也可能发生编辑。先比较未裁剪的落库原文，候选稿允许独立输入。
+    if matches!(attempt, GenerationAttempt::Single(_))
+        && generated.is_some_and(|result| {
+            result.writes_chapter_content()
+                && chapter_model.content.as_deref() != Some(result.content.as_str())
+        })
+    {
+        return Err(CreateChapterAnalysisTaskError::Internal(
+            SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.into(),
+        ));
+    }
+    let overrides = generated
+        .map(build_generated_chapter_analysis_overrides)
+        .unwrap_or_default();
     let effective_chapter_model = build_analysis_runtime_chapter_model(&chapter_model, &overrides);
 
-    let chapter_content = effective_chapter_model.content.clone().unwrap_or_default();
+    let chapter_content = effective_chapter_model
+        .content
+        .as_deref()
+        .unwrap_or_default();
     if chapter_content.trim().is_empty() {
         return Err(CreateChapterAnalysisTaskError::ChapterEmpty);
     }
@@ -541,7 +557,7 @@ pub async fn analyze_chapter_now_with_overrides(
         &project_model,
         "",
         &expected_persisted_content_digest,
-        batch,
+        attempt,
     )
     .await
     .map_err(CreateChapterAnalysisTaskError::Internal)?;
@@ -563,16 +579,10 @@ pub(crate) async fn analyze_generated_chapter_follow_up(
     db: &DatabaseConnection,
     user_id: &str,
     generated: &GeneratedChapterResult,
-    batch: Option<&ChapterAttempt<'_>>,
+    attempt: GenerationAttempt<'_>,
 ) -> Result<Value, CreateChapterAnalysisTaskError> {
-    analyze_chapter_now_with_overrides(
-        db,
-        user_id,
-        &generated.chapter_id,
-        build_generated_chapter_analysis_overrides(generated),
-        batch,
-    )
-    .await
+    analyze_chapter_now_with_overrides(db, user_id, &generated.chapter_id, Some(generated), attempt)
+        .await
 }
 
 async fn perform_prepared_chapter_analysis_trigger(
@@ -615,7 +625,7 @@ async fn perform_prepared_chapter_analysis_trigger(
         &project_model,
         task_id,
         &expected_persisted_content_digest,
-        batch,
+        batch.map_or(GenerationAttempt::Direct, GenerationAttempt::Batch),
     )
     .await
 }

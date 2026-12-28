@@ -71,6 +71,12 @@ pub(crate) struct GeneratedChapterResult {
     pub(crate) selected_candidate_event_source: Option<Value>,
 }
 
+impl GeneratedChapterResult {
+    pub(crate) fn writes_chapter_content(&self) -> bool {
+        self.content_applied || self.provisional_draft_saved
+    }
+}
+
 impl Default for GeneratedChapterResult {
     fn default() -> Self {
         Self {

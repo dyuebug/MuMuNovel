@@ -52,6 +52,7 @@ use crate::services::chapters::generation::runtime::quality_runtime_context_owne
     normalize_terminal_quality_history_context as shared_normalize_terminal_quality_history_context,
 };
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
+use crate::services::chapters::generation::GenerationAttempt;
 use crate::services::generation::contract::{
     build_generation_contract_snapshot, merge_generation_contract_runtime_snapshot,
     read_generation_contract_runtime_snapshot, GenerationContractSnapshotRead,
@@ -3774,6 +3775,43 @@ async fn assert_late_steps_rejected(db: &DatabaseConnection) {
 }
 
 #[tokio::test]
+async fn model_wait_distinguishes_read_failure_from_supersession() {
+    use sea_orm::ConnectionTrait;
+    use tokio::time::{sleep, Duration};
+
+    let db = crate::services::chapters::test_support::task_db().await;
+    let task = seed_cancel_runtime_owner_fixture(&db, "model-read-error", "user-1").await;
+    let attempt = attempt_for_task(&task);
+    let generation = GenerationAttempt::Batch(&attempt);
+    let result = generation
+        .wait_for_model(&db, async {
+            // 在隔离的 SQLite 表中让启动时间暂时无法解码，跨过一次复查。
+            db.execute_unprepared("UPDATE batch_generation_tasks SET started_at = 'invalid'")
+                .await
+                .unwrap();
+            assert!(batch_generation_task::Entity::find_by_id(&task.id)
+                .one(&db)
+                .await
+                .is_err());
+            sleep(Duration::from_secs(3)).await;
+            Ok(42)
+        })
+        .await;
+    assert_eq!(result, Ok(42));
+    let error = generation
+        .wait_for_model::<()>(&db, async { panic!("读取失败不能启动模型") })
+        .await
+        .unwrap_err();
+    assert_ne!(error, super::chapter_commit::STALE);
+    assert_eq!(
+        GenerationAttempt::Direct
+            .wait_for_model(&db, async { Ok(7) })
+            .await,
+        Ok(7)
+    );
+}
+
+#[tokio::test]
 async fn cross_process_cancel_and_reclaim_fences_the_previous_run() {
     use super::BatchGenerationRuntimePersistencePlan as Plan;
     use std::{env, process};
@@ -3831,17 +3869,25 @@ async fn cross_process_cancel_and_reclaim_fences_the_previous_run() {
     let old = active.update(&db).await.unwrap();
     let registration = global_cooperative_cancellation_registry()
         .register(CooperativeCancellationScope::BatchGeneration, id);
-    let output = process::Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            std::thread::current().name().unwrap(),
-            "--nocapture",
-        ])
-        .current_dir(&dir)
-        .env(CHILD, "1")
-        .output()
+    let attempt = attempt_for_task(&old);
+    let wait = GenerationAttempt::Batch(&attempt).wait_for_model(&db, async {
+        let output = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .current_dir(&dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::future::pending::<Result<(), String>>().await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(result.unwrap_err(), super::chapter_commit::STALE);
     // 两进程不共享令牌，且两轮章节、进度、重试都相同，只能靠启动时间拒绝迟到写入。
     assert!(!registration.token().is_cancelled());
     let task = || batch_generation_task::Entity::find_by_id(id).one(&db);
@@ -5198,7 +5244,7 @@ async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! 
             &child.id,
             &digest,
             &payload,
-            Some(&attempt),
+            GenerationAttempt::Batch(&attempt),
         )
         .await
         .unwrap();
@@ -5211,7 +5257,7 @@ async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! 
         &child.id,
         &digest,
         &payload,
-        Some(&attempt),
+        GenerationAttempt::Batch(&attempt),
     )
     .await
     .unwrap();
@@ -5634,7 +5680,7 @@ async fn save_test_analysis(
         task_id,
         &chapter_content_digest(chapter.content.as_deref().unwrap()),
         &json!({"scores":{"overall":7.5}}),
-        Some(attempt),
+        GenerationAttempt::Batch(attempt),
     )
     .await
 }

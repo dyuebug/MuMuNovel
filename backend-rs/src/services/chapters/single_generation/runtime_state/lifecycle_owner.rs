@@ -1,5 +1,6 @@
 use super::SingleGenerationRun;
 use crate::services::chapters::batch_generation::runtime_state::QueuedGeneration;
+use crate::services::chapters::generation::GenerationAttempt;
 use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde_json::Value;
 
@@ -231,17 +232,22 @@ impl SingleGenerationRuntimeOutcome {
             return None;
         }
 
-        analyze_generated_chapter_follow_up(db, &self.run.user_id, generated_result, None)
-            .await
-            .ok()
-            .and_then(|payload| {
-                resolve_single_generation_manual_review_label_from_analysis_payload(&payload).map(
-                    |manual_review_label| SingleGenerationFollowUpAnalysisDecision {
-                        manual_review_label,
-                        quality_metrics: payload.get("quality_metrics").cloned(),
-                    },
-                )
-            })
+        analyze_generated_chapter_follow_up(
+            db,
+            &self.run.user_id,
+            generated_result,
+            GenerationAttempt::Single(&self.run),
+        )
+        .await
+        .ok()
+        .and_then(|payload| {
+            resolve_single_generation_manual_review_label_from_analysis_payload(&payload).map(
+                |manual_review_label| SingleGenerationFollowUpAnalysisDecision {
+                    manual_review_label,
+                    quality_metrics: payload.get("quality_metrics").cloned(),
+                },
+            )
+        })
     }
 
     async fn persist_quality_gate_terminal_generation(

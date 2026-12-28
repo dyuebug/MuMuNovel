@@ -7,9 +7,7 @@ use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGa
 use crate::services::chapters::generation::contract_prepare::build_chapter_story_packet_contract;
 use crate::services::chapters::generation::execution_contract::PreparedRoleModelPolicyContext;
 use crate::services::chapters::generation::history_payload::payload_owner::generated_history_runtime_snapshot_from_payload;
-use crate::services::chapters::generation::history_persistence::persistence_owner::{
-    persist_generation_attempt, GenerationWrite,
-};
+use crate::services::chapters::generation::history_persistence::persistence_owner::persist_generation_attempt;
 use crate::services::chapters::generation::prompt::{
     build_previous_chapter_prompt_context, resolve_prompt_preference,
     ChapterGenerationPromptOverrides, PreviousChapterPromptContext, PromptContextProviderPayload,
@@ -28,6 +26,7 @@ use crate::services::chapters::generation::runtime::{
     execute_single_generation_candidate_runtime_with_guidance, ChapterCandidateRuntimeError,
     GeneratedChapterResult, SingleGenerationCandidateRuntimeRequest,
 };
+use crate::services::chapters::generation::GenerationAttempt;
 use crate::services::chapters::single_generation::runtime_state::SingleGenerationRun;
 use crate::services::generation::contract::{
     apply_generation_intent_overrides, build_generation_contract_snapshot, fill_missing_continuity,
@@ -125,7 +124,7 @@ impl ChapterGenerationRuntimeContext {
                 .map_err(|error| error.to_string())?;
             run.save_contract(db, runtime_state).await?;
         }
-        let write = run.map_or(GenerationWrite::Direct, GenerationWrite::Single);
+        let write = run.map_or(GenerationAttempt::Direct, GenerationAttempt::Single);
         self.generate_and_persist(db, request, Some(snapshot), write)
             .await
     }
@@ -324,11 +323,12 @@ impl ChapterGenerationRuntimeContext {
         db: &DatabaseConnection,
         request: ChapterGenerationRuntimeRequest<'_>,
         generation_contract_snapshot: Option<GenerationContractSnapshotV1>,
-        write: GenerationWrite<'_>,
+        write: GenerationAttempt<'_>,
     ) -> Result<GeneratedChapterResult, String> {
-        let (prompt, result, generation_contract_snapshot, generation_execution_audit) = self
-            .generate_candidate_with_optional_contract(request, generation_contract_snapshot)
-            .await?;
+        let candidate =
+            self.generate_candidate_with_optional_contract(request, generation_contract_snapshot);
+        let (prompt, result, generation_contract_snapshot, generation_execution_audit) =
+            write.wait_for_model(db, candidate).await?;
         persist_generation_attempt(
             db,
             &self.chapter_model,
@@ -761,7 +761,7 @@ pub(crate) async fn generate_and_persist_batch_chapter_content_with_candidate_ro
             db,
             request,
             attempt_contract_snapshot,
-            GenerationWrite::Batch(attempt),
+            GenerationAttempt::Batch(attempt),
         )
         .await
 }
