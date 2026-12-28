@@ -172,33 +172,42 @@ pub(super) fn committed_resume_ids(
     state: &ResumeBatchGenerationCommandState,
     runtime: Option<&Value>,
 ) -> Result<Option<Vec<String>>, ResumeBatchGenerationDomainError> {
-    use crate::services::chapters::batch_generation::runtime_state::chapter_commit::KEY;
+    use crate::services::chapters::batch_generation::runtime_state::chapter_commit::{
+        KEY, LAST_COMPLETED,
+    };
+    use ResumeBatchGenerationDomainError::{
+        BusinessCheckpointOutputOutOfScope, InvalidBusinessCheckpoint,
+    };
     let Some(runtime) = runtime else {
         return Ok(None);
     };
     let pending = runtime.get(KEY).filter(|v| !v.is_null());
-    let (id, skip) = if let Some(commit) = pending {
-        (
-            commit["chapter_id"]
-                .as_str()
-                .ok_or(ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint)?,
-            0,
-        )
-    } else if let Some(last) = runtime["batch_last_completed_chapter_id"].as_str() {
-        (last, 1)
-    } else {
+    let last = runtime.get(LAST_COMPLETED).filter(|v| !v.is_null());
+    if pending.is_none() && last.is_none() {
         return Ok(None);
-    };
+    }
     // 批次进度和单章正文凭据不能同时决定恢复位置。
     if single_commit::from_runtime(runtime).is_some() {
-        return Err(ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint);
+        return Err(InvalidBusinessCheckpoint);
     }
     let ids = state.parsed_chapter_ids();
-    let pos = ids
-        .iter()
-        .position(|item| item == id)
-        .ok_or(ResumeBatchGenerationDomainError::BusinessCheckpointOutputOutOfScope)?;
-    let remaining = ids[pos + skip..].to_vec();
+    let position = |id: &Value| {
+        let id = id.as_str().ok_or(InvalidBusinessCheckpoint)?;
+        ids.iter()
+            .position(|item| item == id)
+            .ok_or(BusinessCheckpointOutputOutOfScope)
+    };
+    let next = last.map(position).transpose()?.map(|pos| pos + 1);
+    let start = if let Some(commit) = pending {
+        let pos = position(&commit["chapter_id"])?;
+        if next.is_some_and(|expected| expected != pos) {
+            return Err(InvalidBusinessCheckpoint);
+        }
+        pos
+    } else {
+        next.ok_or(InvalidBusinessCheckpoint)?
+    };
+    let remaining = ids[start..].to_vec();
     if remaining.is_empty() {
         return Err(ResumeBatchGenerationDomainError::NoResumableChaptersFound);
     }

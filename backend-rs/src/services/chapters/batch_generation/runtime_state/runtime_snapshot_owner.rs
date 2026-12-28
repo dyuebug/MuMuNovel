@@ -14,7 +14,8 @@ use crate::services::chapters::generation::runtime::snapshot_persistence_owner::
     ChapterGenerationSnapshotWriteMode,
 };
 
-use super::BatchGenerationRuntimePersistencePlan;
+use super::{chapter_commit, BatchGenerationRuntimePersistencePlan};
+use crate::services::chapters::single_generation::runtime_state::chapter_commit as single_commit;
 
 pub(crate) fn build_batch_generation_runtime_snapshot_owner_contract() -> Value {
     json!({
@@ -103,6 +104,8 @@ pub(super) async fn persist_running_snapshot(
     patch: Value,
 ) -> Result<(), String> {
     let txn = attempt.begin_progress(db).await?;
+    let snapshot = super::load_chapter_generation_snapshot(&txn, attempt.task_id).await?;
+    chapter_commit::verify_generation_stage(snapshot.as_ref())?;
     upsert_batch_generation_runtime_snapshot(&txn, attempt.task_id, patch).await?;
     txn.commit().await.map_err(|error| error.to_string())
 }
@@ -184,21 +187,31 @@ impl BatchGenerationTaskPersistenceSeed {
 pub(crate) struct QueuedGeneration {
     pub(crate) task_id: String,
     dispatch_id: String,
+    // 仅在本次派发内保存预检依据。旧快照的缺省字段与显式 null 等价。
+    pub(super) batch_commit: Value,
+    last_completed: Value,
 }
 
 impl QueuedGeneration {
     pub(crate) const KEY: &'static str = "generation_dispatch_id";
 
-    fn new(task_id: &str) -> Self {
+    fn new(task_id: &str, state: &Value) -> Self {
         Self {
             task_id: task_id.to_owned(),
             dispatch_id: uuid::Uuid::new_v4().to_string(),
+            batch_commit: state[chapter_commit::KEY].clone(),
+            last_completed: state[chapter_commit::LAST_COMPLETED].clone(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(task_id: &str) -> Self {
-        Self::new(task_id)
+        Self::new(task_id, &Value::Null)
+    }
+
+    fn matches_position(&self, state: &Value) -> bool {
+        self.batch_commit == state[chapter_commit::KEY]
+            && self.last_completed == state[chapter_commit::LAST_COMPLETED]
     }
 
     // 先锁任务，与取消和恢复保持相同的锁顺序。
@@ -207,12 +220,14 @@ impl QueuedGeneration {
         txn: &sea_orm::DatabaseTransaction,
     ) -> Result<bool, String> {
         let snapshot = super::load_chapter_generation_snapshot(txn, &self.task_id).await?;
-        Ok(snapshot
+        let Some(state) = snapshot
             .as_ref()
             .and_then(|row| row.workflow_runtime_state.as_ref())
-            .and_then(|state| state.get(Self::KEY))
-            .and_then(Value::as_str)
-            == Some(self.dispatch_id.as_str()))
+        else {
+            return Ok(false);
+        };
+        Ok(state[Self::KEY].as_str() == Some(self.dispatch_id.as_str())
+            && self.matches_position(state))
     }
 }
 
@@ -235,6 +250,7 @@ impl GenerationTaskWrite {
     ) -> Result<QueuedGeneration, AdmissionError> {
         use batch_generation_task::Column;
         let txn = db.begin().await?;
+        let queued = QueuedGeneration::new(task_id, &runtime_state);
         let mode = match self {
             Self::Create => {
                 active.insert(&txn).await?;
@@ -259,11 +275,22 @@ impl GenerationTaskWrite {
                 if update.rows_affected != 1 {
                     return Err("Batch generation task changed before resume".into());
                 }
+                // 已锁定任务。预检后若正文或恢复位置变化，回滚重置，保留库内的新检查点。
+                let current = super::load_chapter_generation_snapshot(&txn, task_id).await?;
+                let state = current
+                    .as_ref()
+                    .and_then(|row| row.workflow_runtime_state.as_ref())
+                    .unwrap_or(&Value::Null);
+                // 单章领取后由 resume_committed 写入具体的失败诊断。
+                if !queued.matches_position(state)
+                    || state[single_commit::KEY] != runtime_state[single_commit::KEY]
+                {
+                    return Err("Batch generation checkpoint changed before resume".into());
+                }
                 ChapterGenerationSnapshotWriteMode::ReplaceRuntimeState
             }
         };
         batch_capacity::check(&txn, task_id).await?;
-        let queued = QueuedGeneration::new(task_id);
         runtime_state
             .as_object_mut()
             .ok_or("Invalid generation queue snapshot")?

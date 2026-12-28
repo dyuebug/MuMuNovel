@@ -588,7 +588,7 @@ pub(crate) struct BatchGenerationRuntimePersistencePlan {
     pub(crate) current_chapter_number: Option<i32>,
     pub(crate) completed_chapters: i32,
     pub(crate) total_chapters: i32,
-    // 成功会清零重试次数，分析失败则记录分析次数。两者都要先核对原生成轮次。
+    // 成功会清零重试次数，失败则保留原生成计数。写入前都要核对原生成轮次。
     pub(super) expected_retry_count: Option<i32>,
     pub(crate) current_retry_count: Option<i32>,
     pub(crate) error_message: Option<String>,
@@ -601,6 +601,7 @@ pub(crate) struct BatchGenerationRuntimePersistencePlan {
 enum CheckpointGuard<'a> {
     Running,
     Claim(&'a super::QueuedGeneration, &'a str),
+    GenerationFailure(Option<&'a str>),
     AnalysisFailure {
         key: &'a super::chapter_commit::AnalysisAttemptKey,
         changed: super::BatchGenerationStepFailureContext<'a>,
@@ -803,6 +804,23 @@ impl BatchGenerationRuntimePersistencePlan {
             .map_err(|error| error.to_string())
     }
 
+    pub(super) async fn persist_generation_failure(
+        self,
+        db: &DatabaseConnection,
+        task_id: &str,
+        expected_chapter_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.write_checkpoint(
+            db,
+            task_id,
+            CheckpointGuard::GenerationFailure(expected_chapter_id),
+        )
+        .await?
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn persist_analysis_failure(
         self,
         db: &DatabaseConnection,
@@ -858,7 +876,24 @@ impl BatchGenerationRuntimePersistencePlan {
             CheckpointGuard::Running if self.task_stage == BatchGenerationTaskStage::Preparing => {
                 return Err(STALE.into());
             }
+            CheckpointGuard::Running
+                if self.task_stage == BatchGenerationTaskStage::ChapterStarted =>
+            {
+                let snapshot = load_chapter_generation_snapshot(&transaction, task_id).await?;
+                super::chapter_commit::verify_generation_stage(snapshot.as_ref())?;
+            }
             CheckpointGuard::Running => {}
+            CheckpointGuard::GenerationFailure(expected) => {
+                if self.task_stage != BatchGenerationTaskStage::Failed {
+                    return Err(STALE.into());
+                }
+                let snapshot = load_chapter_generation_snapshot(&transaction, task_id).await?;
+                super::chapter_commit::verify_generation_failure(
+                    &task_model,
+                    expected,
+                    snapshot.as_ref(),
+                )?;
+            }
             CheckpointGuard::AnalysisFailure { key, changed } => {
                 let chapter_id = self.current_chapter_id.as_deref().ok_or(STALE)?;
                 if self.task_stage != BatchGenerationTaskStage::Failed
@@ -902,7 +937,8 @@ impl BatchGenerationRuntimePersistencePlan {
             )
             .await?;
             runtime_checkpoint[super::chapter_commit::KEY] = Value::Null;
-            runtime_checkpoint["batch_last_completed_chapter_id"] = json!(self.current_chapter_id);
+            runtime_checkpoint[super::chapter_commit::LAST_COMPLETED] =
+                json!(self.current_chapter_id);
             if let Some(workflow_runtime_state) = existing_snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.workflow_runtime_state.as_ref())

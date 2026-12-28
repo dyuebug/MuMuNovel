@@ -1,4 +1,6 @@
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::models::{batch_generation_task, chapter};
@@ -131,6 +133,11 @@ pub(crate) struct BatchGenerationRetryPersistencePlan {
     pub(crate) retry_contract: BatchGenerationRetryPersistenceContract,
 }
 
+pub(super) enum RetryCause<'a> {
+    Generation(Option<&'a str>),
+    Quality(Value),
+}
+
 impl BatchGenerationRetryPersistencePlan {
     pub(crate) fn new(
         chapter_model: &chapter::Model,
@@ -260,32 +267,38 @@ impl BatchGenerationRetryPersistencePlan {
         &self,
         db: &DatabaseConnection,
         task_id: &str,
-        quality_patch: Option<Value>,
+        cause: RetryCause<'_>,
     ) -> Result<(), String> {
         let txn = db.begin().await.map_err(|e| e.to_string())?;
-        if quality_patch.is_some() {
-            use sea_orm::QuerySelect;
-            let task = batch_generation_task::Entity::find_by_id(task_id)
-                .lock_exclusive()
-                .one(&txn)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or(super::chapter_commit::STALE)?;
-            if task.status != "running"
-                || !super::chapter_commit::matches_run(task.started_at)
-                || task.completed_chapters != self.completed_chapters
-                || task.current_retry_count != self.next_retry_count.saturating_sub(1)
-            {
-                return Err(super::chapter_commit::STALE.into());
-            }
-            let snapshot = super::load_chapter_generation_snapshot(&txn, task_id).await?;
-            super::chapter_commit::verify_before_clear(
-                &txn,
+        let task = batch_generation_task::Entity::find_by_id(task_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(super::chapter_commit::STALE)?;
+        if task.status != "running"
+            || !super::chapter_commit::matches_run(task.started_at)
+            || task.completed_chapters != self.completed_chapters
+            || task.current_retry_count != self.next_retry_count.saturating_sub(1)
+        {
+            return Err(super::chapter_commit::STALE.into());
+        }
+        let snapshot = super::load_chapter_generation_snapshot(&txn, task_id).await?;
+        match &cause {
+            RetryCause::Generation(expected) => super::chapter_commit::verify_generation_failure(
                 &task,
-                Some(&self.current_chapter_id),
+                *expected,
                 snapshot.as_ref(),
-            )
-            .await?;
+            )?,
+            RetryCause::Quality(_) => {
+                super::chapter_commit::verify_before_clear(
+                    &txn,
+                    &task,
+                    Some(&self.current_chapter_id),
+                    snapshot.as_ref(),
+                )
+                .await?
+            }
         }
         let mut active = batch_generation_task::ActiveModel::default();
         self.apply_to_active_model(&mut active);
@@ -307,7 +320,7 @@ impl BatchGenerationRetryPersistencePlan {
             return Err("Batch generation retry rejected by task progress".into());
         }
         let mut waiting = self.build_waiting_snapshot();
-        if let Some(patch) = quality_patch {
+        if let RetryCause::Quality(patch) = cause {
             waiting = super::merge_batch_generation_runtime_state(Some(waiting), patch);
             // 只有质量门明确要求重新生成时，才允许下一次尝试替换已保存的正文。
             waiting[super::chapter_commit::KEY] = Value::Null;
@@ -320,10 +333,10 @@ impl BatchGenerationRetryPersistencePlan {
         self,
         db: &DatabaseConnection,
         attempt: &ChapterAttempt<'_>,
-        quality_patch: Option<Value>,
+        cause: RetryCause<'_>,
     ) -> BatchGenerationAttemptProgression {
         let task_id = attempt.task_id;
-        if let Err(error) = self.persist(db, task_id, quality_patch).await {
+        if let Err(error) = self.persist(db, task_id, cause).await {
             if error == super::chapter_commit::CHANGED {
                 let progress =
                     BatchGenerationStepProgress::new(self.completed_chapters, self.total_chapters);
@@ -470,13 +483,21 @@ impl BatchGenerationGenericFailureRoutingPlan {
         self,
         db: &DatabaseConnection,
         attempt: &ChapterAttempt<'_>,
+        expected_chapter_id: Option<&str>,
     ) -> BatchGenerationAttemptProgression {
         match self {
-            BatchGenerationGenericFailureRoutingPlan::Retry(plan) => {
-                plan.persist_and_wait(db, attempt, None).await
+            Self::Retry(plan) => {
+                plan.persist_and_wait(db, attempt, RetryCause::Generation(expected_chapter_id))
+                    .await
             }
-            BatchGenerationGenericFailureRoutingPlan::Stop(plan) => {
-                persist_batch_generation_runtime_plan(db, attempt.task_id, plan).await;
+            Self::Stop(plan) => {
+                if plan
+                    .persist_generation_failure(db, attempt.task_id, expected_chapter_id)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("批量生成失败检查点未提交，停止推进");
+                }
                 BatchGenerationAttemptProgression::Driver(
                     BatchGenerationRuntimeDriverProgression::Stop,
                 )
@@ -568,7 +589,7 @@ impl BatchGenerationQualityGateRoutingPlan {
                 ..
             } => {
                 persistence_plan
-                    .persist_and_wait(db, attempt, Some(runtime_state_patch))
+                    .persist_and_wait(db, attempt, RetryCause::Quality(runtime_state_patch))
                     .await
             }
         }

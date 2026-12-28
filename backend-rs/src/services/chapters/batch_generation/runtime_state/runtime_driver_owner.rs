@@ -143,15 +143,16 @@ pub(crate) enum BatchGenerationAttemptProgression {
 impl PreparedBatchGenerationStepExecution {
     pub(crate) async fn start(
         db: &DatabaseConnection,
-        task_id: &str,
+        queued: &super::QueuedGeneration,
         session: &BatchGenerationRuntimeSession,
         chapter_id: &str,
         progress: &BatchGenerationStepProgress,
     ) -> BatchGenerationRuntimeDriverProgression {
+        let task_id = &queued.task_id;
         let mut expected_retry = None;
         loop {
             match Self::prepare(db, task_id, chapter_id, progress, expected_retry).await {
-                Ok(step) => return step.execute(db, task_id, session, progress).await,
+                Ok(step) => return step.execute(db, queued, session, progress).await,
                 Err(BatchGenerationAttemptProgression::Retry(next)) => expected_retry = Some(next),
                 Err(BatchGenerationAttemptProgression::Driver(outcome)) => return outcome,
             }
@@ -205,17 +206,24 @@ impl PreparedBatchGenerationStepExecution {
             task.max_retries.max(0),
             kind,
         )
-        .persist_and_resolve(db, &ChapterAttempt::from_task(&task, chapter_id))
+        .persist_and_resolve(
+            db,
+            &ChapterAttempt::from_task(&task, chapter_id),
+            task.current_chapter_id.as_deref(),
+        )
         .await)
     }
 
     async fn execute(
         mut self,
         db: &DatabaseConnection,
-        task_id: &str,
+        queued: &super::QueuedGeneration,
         session: &BatchGenerationRuntimeSession,
         progress: &BatchGenerationStepProgress,
     ) -> BatchGenerationRuntimeDriverProgression {
+        let task_id = queued.task_id.as_str();
+        let mut expected_commit = (progress.completed == 0 && !queued.batch_commit.is_null())
+            .then_some(&queued.batch_commit);
         loop {
             if BatchGenerationRuntimePersistencePlan::chapter_started(
                 &self.chapter_model,
@@ -240,7 +248,15 @@ impl PreparedBatchGenerationStepExecution {
                 retry: self.retry_count,
                 analysis: None,
             };
-            let progression = match self.execute_attempt(db, &attempt, session, progress).await {
+            let progression = match self
+                .execute_attempt(db, &attempt, session, progress, expected_commit)
+                .await
+            {
+                // 仅质量门重试会在事务内清除正文凭据。普通错误重试仍须恢复原结果。
+                Ok(BatchGenerationAttemptProgression::Retry(next)) => {
+                    expected_commit = None;
+                    BatchGenerationAttemptProgression::Retry(next)
+                }
                 Ok(progression) => progression,
                 Err(error) => {
                     BatchGenerationGenericFailureRoutingPlan::from_step_error(
@@ -251,7 +267,7 @@ impl PreparedBatchGenerationStepExecution {
                         BatchGenerationFailureKind::GenerationError,
                         &error,
                     )
-                    .persist_and_resolve(db, &attempt)
+                    .persist_and_resolve(db, &attempt, Some(attempt.chapter_id))
                     .await
                 }
             };
@@ -269,6 +285,7 @@ impl PreparedBatchGenerationStepExecution {
         attempt: &ChapterAttempt<'_>,
         session: &BatchGenerationRuntimeSession,
         progress: &BatchGenerationStepProgress,
+        expected_commit: Option<&Value>,
     ) -> Result<BatchGenerationAttemptProgression, String> {
         use BatchGenerationAttemptProgression::Driver;
         use BatchGenerationRuntimeDriverProgression::Stop;
@@ -279,20 +296,27 @@ impl PreparedBatchGenerationStepExecution {
             return Err(format!("章节生成失败: {}", prerequisite.error_message));
         }
 
-        let generated =
-            match BatchGenerationAttemptInputPlan::execute(db, attempt, session, chapter).await {
-                Ok(result) => result,
-                Err(error) if error == super::chapter_commit::CHANGED => {
-                    return Ok(Driver(
-                        fail_changed_chapter(db, task_id, chapter, progress, attempt.retry).await,
-                    ));
-                }
-                Err(error) if error == super::chapter_commit::STALE => {
-                    tracing::warn!(task_id, "批量章节写入已过期或内容已变更，停止执行");
-                    return Ok(Driver(Stop));
-                }
-                Err(error) => return Err(error),
-            };
+        let generated = match BatchGenerationAttemptInputPlan::execute(
+            db,
+            attempt,
+            session,
+            chapter,
+            expected_commit,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) if error == super::chapter_commit::CHANGED => {
+                return Ok(Driver(
+                    fail_changed_chapter(db, task_id, chapter, progress, attempt.retry).await,
+                ));
+            }
+            Err(error) if error == super::chapter_commit::STALE => {
+                tracing::warn!(task_id, "批量章节写入已过期或内容已变更，停止执行");
+                return Ok(Driver(Stop));
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(snapshot) = build_batch_generation_selected_candidate_event_snapshot(
             &generated,
             session.total_chapters == 1,
@@ -555,17 +579,17 @@ impl BatchGenerationRuntimeLifecyclePlan {
         tokio::select! {
             biased;
             _ = token.cancelled() => {}
-            _ = self.run_chapters(db, task_id) => {}
+            _ = self.run_chapters(db, queued) => {}
         }
     }
 
-    async fn run_chapters(self, db: &DatabaseConnection, task_id: &str) {
+    async fn run_chapters(self, db: &DatabaseConnection, queued: &super::QueuedGeneration) {
         let mut progress = BatchGenerationStepProgress::new(0, self.session.total_chapters);
 
         for chapter_id in &self.chapter_ids {
             match PreparedBatchGenerationStepExecution::start(
                 db,
-                task_id,
+                queued,
                 &self.session,
                 chapter_id,
                 &progress,

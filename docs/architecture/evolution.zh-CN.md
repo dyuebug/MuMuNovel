@@ -73,6 +73,10 @@ React 浏览器端
 
 [单章和批量入队](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_snapshot_owner.rs)在创建和每次恢复时生成新的 `generation_dispatch_id`，随任务和运行快照一起提交。执行器使用该次提交返回的任务 ID 和派发标识。领取时先锁定任务，再校验用户、pending 状态和快照中的派发标识，单章还校验章节 ID。即使取消后用完全相同的输入重新排队，旧派发也不能领取。单章和批量共用[对外检查点投影](../../backend-rs/src/services/chapters/batch_generation/task_payload_base/metadata_owner.rs)，响应不包含该内部标识。
 
+[批量恢复](../../backend-rs/src/services/chapters/batch_generation/resume_task_command/resume_launch_owner.rs)按原任务章节顺序定位。若同时存在最后完成章和待分析正文，待分析章必须紧随最后完成章。恢复排队在任务锁内复核预检时的正文凭据和最后完成章，发生变化时回滚重置。领取时再次比对批量凭据和位置，拒绝时保留等待中的任务和快照。派发对象只在进程内携带这些值，不向外增加字段。
+
+领取后，首个恢复章节在构建模型输入前用同一份快照比对待分析正文凭据。凭据消失或被替换时按正文冲突处理。普通错误重试继续核对原凭据，质量门成功提交重新生成请求后解除本次约束。
+
 [批量执行器](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs)在领取事务中写入运行状态和准备检查点。仅领取成功的执行者在释放任务写锁前注册本进程的取消令牌，提交后才开始逐章执行。重复派发不能替换正在运行的令牌。不同进程不共享令牌。
 
 [后台单章和批量生成](../../backend-rs/src/services/chapters/generation/mod.rs)在调用正文或后续分析模型前，按任务、用户、运行状态、当前章节查询启动时间，批量还匹配完成数和生成重试次数。启动前读取失败时不发起请求。等待期间每隔 2 秒复查一次，确认取消、记录消失或轮次变化后结束本地等待。复查失败时保留正在等待的请求，稍后再查。实际发现时间还受数据库响应和调度影响。复查与模型调用一起结束，不写心跳，不替代事务内校验。直接调用不查询后台任务。停止等待无法撤销供应商已经收到的请求或保证不计费。
@@ -86,6 +90,8 @@ React 浏览器端
 [分析检查点](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)使用本次分析返回的已保存记录，避免同章并发分析串用评分。[质量摘要与最新指标](../../backend-rs/src/services/chapters/batch_generation/runtime_state/quality_payload_owner.rs)共用最弱项、修复建议和质量门判断。质量结果和分析完成事件一次提交。分析启动或重试检查点写入失败时停止推进。分析失败诊断随任务失败一同提交，下一章修复提示随本章成功一同提交。
 
 批次在当前生成尝试的任务行锁内创建分析任务，与 `analysis_started` 检查点一起提交。分析任务准备失败时，先回滚，再重新校验执行权并写入无任务 ID 的启动检查点，沿用直接分析路径。两条路径都在提交后才调用模型。正文写入、分析结果与批次终态仍分阶段提交，进程退出后不能据此推断模型是否已执行或计费。
+
+[普通生成失败](../../backend-rs/src/services/chapters/batch_generation/runtime_state/retry_routing_owner.rs)无论进入退避还是耗尽预算，都在任务锁内复核章节位置。加载下一章失败时核对加载前的位置，启动章节后则核对目标章。进入分析启动、退避或完成阶段后，迟到的章节启动、候选进度、正文写入和普通失败都不能覆盖分析事件。质量重试和章节成功仍须独立核验正文及关联分析。
 
 同一生成轮次内，[分析重试](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)只从本章的 `analysis_retry` 检查点领取指定次数，重复启动不能替换已启动的子任务。分析结果落库、即时发布、重试和写入失败终态时，都先锁定批次，核对 `analysis_started`、章节、分析子任务 ID 和发起调用时的分析次数。仅保留候选、没有正文凭据时也要核对。正文凭据已关联分析时，即使尚未发布评分，也拒绝迟到的失败。有正文凭据时，当前回调还要复核凭据、版本和项目归属。失败终态和诊断同事务写入，正文冲突保留原凭据。退避等待在提交后进行。
 

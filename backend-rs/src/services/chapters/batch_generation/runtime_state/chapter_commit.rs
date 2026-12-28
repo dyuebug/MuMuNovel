@@ -18,6 +18,7 @@ use crate::services::chapters::task_status::ChapterTaskStatus;
 
 pub(crate) const STALE: &str = "batch_chapter_attempt_superseded";
 pub(crate) const KEY: &str = "batch_chapter_commit_v1";
+pub(crate) const LAST_COMPLETED: &str = "batch_last_completed_chapter_id";
 
 fn analysis_retry_count(value: &Value) -> Option<i32> {
     let count = i32::try_from(value.as_i64()?).ok()?;
@@ -292,7 +293,7 @@ impl<'a> ChapterAttempt<'a> {
         if pending_commit(snapshot.as_ref()).is_some() {
             return Err(STALE.into());
         }
-        Ok(())
+        verify_generation_stage(snapshot.as_ref())
     }
 
     pub async fn record(
@@ -342,6 +343,39 @@ pub(crate) fn pending_commit(
         .filter(|value| !value.is_null())
 }
 
+// 普通失败只属于生成阶段。加载失败的目标章可能尚未写入任务行，须比较加载前的位置。
+pub(super) fn verify_generation_failure(
+    task: &batch_generation_task::Model,
+    expected_chapter_id: Option<&str>,
+    snapshot: Option<&batch_generation_snapshot::Model>,
+) -> Result<(), String> {
+    if task.current_chapter_id.as_deref() != expected_chapter_id {
+        return Err(STALE.into());
+    }
+    verify_generation_stage(snapshot)
+}
+
+// 生成和分析共享生成重试计数。进入分析后，只允许分析流程和明确的收尾操作推进。
+pub(super) fn verify_generation_stage(
+    snapshot: Option<&batch_generation_snapshot::Model>,
+) -> Result<(), String> {
+    if analysis_in_progress(snapshot) || last_event(snapshot) == Some("analysis_completed") {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
+fn analysis_in_progress(snapshot: Option<&batch_generation_snapshot::Model>) -> bool {
+    matches!(
+        last_event(snapshot),
+        Some("analysis_started" | "analysis_retry")
+    )
+}
+
+fn last_event(snapshot: Option<&batch_generation_snapshot::Model>) -> Option<&str> {
+    snapshot?.workflow_runtime_state.as_ref()?["last_event"].as_str()
+}
+
 /// 调用方已锁定任务。只有在同一事务锁定并核对正文后，才能清除待分析凭据。
 pub(super) async fn verify_before_clear(
     txn: &impl ConnectionTrait,
@@ -354,10 +388,7 @@ pub(super) async fn verify_before_clear(
         return Err(STALE.into());
     }
     // 当前分析持有执行权，迟到的收尾不能清除凭据，也不能把未发布误判为正文冲突。
-    let event = snapshot
-        .and_then(|s| s.workflow_runtime_state.as_ref())
-        .and_then(|state| state["last_event"].as_str());
-    if matches!(event, Some("analysis_started" | "analysis_retry")) {
+    if analysis_in_progress(snapshot) {
         return Err(STALE.into());
     }
     let Some(commit) = pending_commit(snapshot) else {

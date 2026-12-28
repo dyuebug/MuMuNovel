@@ -142,10 +142,16 @@ impl BatchGenerationAttemptInputPlan {
         attempt: &super::chapter_commit::ChapterAttempt<'_>,
         session: &BatchGenerationRuntimeSession,
         chapter_model: &chapter::Model,
+        expected_commit: Option<&Value>,
     ) -> Result<GeneratedChapterResult, String> {
         let task_id = attempt.task_id;
         // 正文恢复与提示词构建必须使用同一版快照，读取失败不能退回空配置。
         let snapshot = load_chapter_generation_snapshot(db, task_id).await?;
+        if let Some(expected) = expected_commit {
+            if super::chapter_commit::pending_commit(snapshot.as_ref()) != Some(expected) {
+                return Err(super::chapter_commit::CHANGED.into());
+            }
+        }
         if let Some(result) =
             super::chapter_commit::restore(db, task_id, snapshot.as_ref(), chapter_model).await?
         {

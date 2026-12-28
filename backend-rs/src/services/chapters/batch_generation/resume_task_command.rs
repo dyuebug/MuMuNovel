@@ -659,6 +659,8 @@ mod tests {
             assert!(select(&json!({"batch_last_completed_chapter_id":"third"})).is_err());
             assert!(select(&json!({"batch_chapter_commit_v1":{"chapter_id":"foreign"}})).is_err());
             assert!(select(&json!({"batch_chapter_commit_v1":{}})).is_err());
+            assert!(select(&json!({"batch_last_completed_chapter_id":7})).is_err());
+            assert!(select(&json!({"batch_last_completed_chapter_id":"third","batch_chapter_commit_v1":{"chapter_id":"second"}})).is_err());
             assert!(select(&json!({})).unwrap().is_none());
         }
     }
@@ -2822,6 +2824,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        BatchGenerationRuntimePersistencePlan::chapter_started(&chapter_two, 1, 2, 0)
+            .persist(&db, "batch-resume-db-smoke")
+            .await
+            .unwrap();
         let running_task = batch_generation_task::Entity::find_by_id("batch-resume-db-smoke")
             .one(&db)
             .await
@@ -2839,6 +2845,7 @@ mod tests {
         .persist_and_resolve(
             &db,
             &ChapterAttempt::from_task(&running_task, &chapter_two.id),
+            Some(&chapter_two.id),
         )
         .await;
         assert_eq!(retry, BatchGenerationAttemptProgression::Retry(1));
