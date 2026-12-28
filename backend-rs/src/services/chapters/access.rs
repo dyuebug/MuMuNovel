@@ -1,4 +1,4 @@
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
 use crate::models::chapter;
 
@@ -18,7 +18,7 @@ pub(crate) enum LoadAccessibleChapterForGenerationError {
 }
 
 pub async fn load_accessible_chapter(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     chapter_id: &str,
     user_id: &str,
 ) -> Result<chapter::Model, LoadAccessibleChapterError> {

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait};
 use serde_json::{json, Value};
 
 use crate::ai::service::AIService;
@@ -89,16 +89,6 @@ impl PreparedChapterAnalysisTriggerExecution {
         user_id: &str,
     ) -> Result<Value, String> {
         execute_prepared_chapter_analysis_trigger(db, user_id, &self.create_state).await
-    }
-
-    /// 已创建分析记录，但批次未能提交启动检查点，不能留下无人执行的排队任务。
-    pub(crate) async fn abort_before_execution(self, db: &DatabaseConnection) {
-        if mark_analysis_task_failed(db, self.task_id(), "批量分析启动检查点未提交".into())
-            .await
-            .is_err()
-        {
-            tracing::warn!(task_id = self.task_id(), "更新未启动的分析任务失败");
-        }
     }
 
     #[cfg(test)]
@@ -388,12 +378,15 @@ async fn mark_analysis_task_failed(
 }
 
 async fn create_chapter_analysis_task(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     user_id: &str,
     chapter_model: &chapter::Model,
 ) -> Result<ChapterAnalysisTaskCreateState, CreateChapterAnalysisTaskError> {
-    let chapter_content = chapter_model.content.clone().unwrap_or_default();
-    if chapter_content.trim().is_empty() {
+    if chapter_model
+        .content
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty())
+    {
         return Err(CreateChapterAnalysisTaskError::ChapterEmpty);
     }
 
@@ -422,7 +415,7 @@ async fn create_chapter_analysis_task(
 }
 
 pub(crate) async fn prepare_chapter_analysis_trigger(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     chapter_id: &str,
     user_id: &str,
 ) -> Result<ChapterAnalysisTaskCreateState, PrepareChapterAnalysisTriggerError> {
@@ -436,7 +429,7 @@ pub(crate) async fn prepare_chapter_analysis_trigger(
 }
 
 pub(crate) async fn prepare_chapter_analysis_execution(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     chapter_id: &str,
     user_id: &str,
 ) -> Result<PreparedChapterAnalysisTriggerExecution, PrepareChapterAnalysisTriggerError> {
@@ -568,16 +561,13 @@ async fn perform_prepared_chapter_analysis_trigger(
 ) -> Result<Value, String> {
     let task_id = &create_state.task_id;
     let chapter_id = &create_state.chapter_id;
-    mark_analysis_task_running(db, task_id)
-        .await
-        .map_err(|error| error.to_string())?;
 
     let chapter_model = ChapterService::get(db, chapter_id, user_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "章节不存在或内容为空".to_string())?;
 
-    let chapter_content = chapter_model.content.clone().unwrap_or_default();
+    let chapter_content = chapter_model.content.as_deref().unwrap_or_default();
     if chapter_content.trim().is_empty() {
         return Err("章节不存在或内容为空".to_string());
     }
@@ -592,7 +582,7 @@ async fn perform_prepared_chapter_analysis_trigger(
         return Err("项目不存在".to_string());
     }
 
-    let expected_persisted_content_digest = chapter_content_digest(&chapter_content);
+    let expected_persisted_content_digest = chapter_content_digest(chapter_content);
     execute_and_persist_chapter_review(
         db,
         user_id,
@@ -609,6 +599,10 @@ pub(crate) async fn execute_prepared_chapter_analysis_trigger(
     user_id: &str,
     create_state: &ChapterAnalysisTaskCreateState,
 ) -> Result<Value, String> {
+    // 未领取到任务的执行者不能把其他执行者的运行状态改成失败。
+    mark_analysis_task_running(db, create_state.task_id())
+        .await
+        .map_err(|error| error.to_string())?;
     let run = perform_prepared_chapter_analysis_trigger(db, user_id, create_state).await;
 
     if let Err(error_message) = &run {
@@ -762,6 +756,58 @@ mod tests {
             result["generated_content"]["generation_execution_audit"]["actual_model"],
             "writer-model"
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_analysis_claim_cannot_fail_the_active_executor() {
+        use super::{
+            analysis_task, build_analysis_task_active_model, chapter,
+            execute_prepared_chapter_analysis_trigger, mark_analysis_task_running,
+            AnalysisTaskStage, ChapterAnalysisTaskCreateState,
+        };
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, EntityTrait, Schema};
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let backend = db.get_database_backend();
+        let schema = Schema::new(backend);
+        for table in [
+            schema.create_table_from_entity(analysis_task::Entity),
+            schema.create_table_from_entity(chapter::Entity),
+        ] {
+            db.execute(backend.build(&table)).await.unwrap();
+        }
+        for claimed in [true, false] {
+            let task = build_analysis_task_active_model(
+                "missing",
+                "user",
+                "project",
+                chrono::Utc::now().naive_utc(),
+            )
+            .insert(&db)
+            .await
+            .unwrap();
+            let state = ChapterAnalysisTaskCreateState::new(task.id, task.chapter_id);
+            if claimed {
+                mark_analysis_task_running(&db, state.task_id())
+                    .await
+                    .unwrap();
+            }
+            let read = || analysis_task::Entity::find_by_id(state.task_id()).one(&db);
+            let before = read().await.unwrap().unwrap();
+            let error = execute_prepared_chapter_analysis_trigger(&db, "user", &state)
+                .await
+                .unwrap_err();
+            let after = read().await.unwrap().unwrap();
+            if claimed {
+                assert!(error.contains(AnalysisTaskStage::STATE_CHANGED_ERROR));
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(error, "章节不存在或内容为空");
+                assert_eq!(after.status, "failed");
+                assert_eq!(after.error_message, Some(error));
+                assert!(after.completed_at.is_some());
+            }
+        }
     }
 
     #[test]

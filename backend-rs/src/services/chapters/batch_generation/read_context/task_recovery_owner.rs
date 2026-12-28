@@ -5,7 +5,8 @@ use sea_orm::{
 };
 use serde_json::{json, Value};
 
-use crate::models::{batch_generation_snapshot, batch_generation_task};
+use crate::models::{analysis_task, batch_generation_snapshot, batch_generation_task};
+use crate::services::chapters::analysis::runtime::query_owner::recover_analysis_in_transaction;
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
     load_chapter_generation_snapshot, load_chapter_generation_snapshot_map,
 };
@@ -200,6 +201,36 @@ fn runtime_state_updated_at(value: &Value) -> Option<NaiveDateTime> {
         .map(|value| value.naive_utc())
 }
 
+// 只处理检查点明确关联、尚未领取的分析。运行中的分析有独立的超时和提交保护。
+async fn recover_pending_analysis(
+    tx: &sea_orm::DatabaseTransaction,
+    batch: &batch_generation_task::Model,
+    state: &Value,
+    now: NaiveDateTime,
+) -> Result<(), String> {
+    let (Some(chapter_id), Some(analysis_id)) = (
+        batch.current_chapter_id.as_deref(),
+        state["analysis_task_id"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    if state["last_event"] != "analysis_started"
+        || state["analysis_started_chapter_id"] != chapter_id
+    {
+        return Ok(());
+    }
+    use analysis_task::Column;
+    let pending = analysis_task::Entity::find_by_id(analysis_id)
+        .filter(Column::Status.eq("pending"))
+        .filter(Column::ChapterId.eq(chapter_id))
+        .filter(Column::UserId.eq(&batch.user_id))
+        .filter(Column::ProjectId.eq(&batch.project_id));
+    recover_analysis_in_transaction(tx, pending, now)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
     db: &DatabaseConnection,
     task: batch_generation_task::Model,
@@ -234,6 +265,14 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
     else {
         return Ok((current, false));
     };
+    if current.status == ChapterTaskStatus::RUNNING {
+        if let Some(state) = latest
+            .as_ref()
+            .and_then(|row| row.workflow_runtime_state.as_ref())
+        {
+            recover_pending_analysis(&tx, &current, state, now).await?;
+        }
+    }
     let mut active: batch_generation_task::ActiveModel = current.into();
     active.status = sea_orm::Set(ChapterTaskStatus::FAILED.to_string());
     active.error_message = sea_orm::Set(Some(error_message));

@@ -4468,44 +4468,320 @@ async fn analysis_checkpoint_failure_cannot_publish_partial_quality_or_retry() {
     assert_eq!(snapshot().await.unwrap().unwrap(), before);
 }
 
-#[tokio::test]
-async fn rejected_analysis_start_closes_the_prepared_task() {
-    use crate::models::analysis_task;
-    use crate::services::chapters::analysis::analyze::build_analysis_task_active_model;
-    use crate::services::chapters::analysis::runtime::trigger_runtime_owner::{
-        ChapterAnalysisTaskCreateState, PreparedChapterAnalysisTriggerExecution,
-    };
-    let db = crate::services::chapters::test_support::task_db().await;
+async fn seed_analysis_start(
+    db: &DatabaseConnection,
+) -> (
+    batch_generation_task::Model,
+    BatchGenerationAnalysisAttemptPlan,
+) {
+    use crate::models::{analysis_task, project};
+    use sea_orm::IntoActiveModel;
     let backend = db.get_database_backend();
-    db.execute(
-        backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
-    )
+    let schema = Schema::new(backend);
+    for table in [
+        schema.create_table_from_entity(project::Entity),
+        schema.create_table_from_entity(chapter::Entity),
+        schema.create_table_from_entity(analysis_task::Entity),
+    ] {
+        db.execute(backend.build(&table)).await.unwrap();
+    }
+    let task = seed_cancel_runtime_owner_fixture(db, "analysis-start", "user-1").await;
+    project::ActiveModel {
+        id: Set(task.project_id.clone()),
+        user_id: Set(task.user_id.clone()),
+        title: Set("测试".into()),
+        target_words: Set(10000),
+        current_words: Set(2),
+        status: Set("active".into()),
+        wizard_status: Set("completed".into()),
+        wizard_step: Set(0),
+        outline_mode: Set("one-to-one".into()),
+        character_count: Set(0),
+        created_at: Set(chrono::Utc::now().naive_utc()),
+        ..Default::default()
+    }
+    .insert(db)
     .await
     .unwrap();
-    let task =
-        build_analysis_task_active_model("ch", "user", "project", chrono::Utc::now().naive_utc())
-            .insert(&db)
+    let mut chapter =
+        crate::services::chapters::test_support::prerequisite_test_chapter(3, Some("正文"));
+    chapter.id = task.current_chapter_id.clone().unwrap();
+    chapter.project_id = task.project_id.clone();
+    let chapter = chapter.into_active_model().insert(db).await.unwrap();
+    let generated = GeneratedChapterResult {
+        chapter_id: chapter.id,
+        chapter_number: chapter.chapter_number,
+        ..Default::default()
+    };
+    (
+        task,
+        BatchGenerationAnalysisAttemptPlan::from_generated_result(&generated, 0),
+    )
+}
+
+#[tokio::test]
+async fn analysis_start_survives_process_exit_as_a_pair() {
+    use crate::models::analysis_task;
+    use sea_orm::TransactionTrait;
+    use std::{env, process};
+
+    // 子进程直接退出，不运行 Rust 析构或进程内补偿。只使用本测试的临时文件。
+    const CHILD: &str = "MUMU_ANALYSIS_EXIT_FIXTURE";
+    if let Ok(phase) = env::var(CHILD) {
+        let db = Database::connect("sqlite://analysis.db?mode=rwc")
             .await
             .unwrap();
-    let prepared = PreparedChapterAnalysisTriggerExecution::from_create_state(
-        ChapterAnalysisTaskCreateState::new(task.id.clone(), "ch".into()),
-    );
-    let plan = BatchGenerationAnalysisAttemptPlan::from_generated_result(
-        &GeneratedChapterResult::default(),
-        0,
-    );
-    let missing = build_task("running");
-    assert!(plan
-        .persist_started(&db, &attempt_for_task(&missing), Some(prepared))
-        .await
-        .is_err());
-    let row = analysis_task::Entity::find_by_id(task.id)
-        .one(&db)
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let (task, plan) = seed_analysis_start(&db).await;
+        let attempt = attempt_for_task(&task);
+        if phase == "before" {
+            // 外层事务让两次写入在退出时仍未提交。
+            let outer = db.begin().await.unwrap();
+            let prepared = plan
+                .persist_started(&outer, &attempt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(analysis_task::Entity::find_by_id(prepared.task_id())
+                .one(&outer)
+                .await
+                .unwrap()
+                .is_some());
+            process::exit(73);
+        }
+        assert_eq!(phase, "after");
+        plan.persist_started(&db, &attempt).await.unwrap().unwrap();
+        process::exit(73);
+    }
+
+    for phase in ["before", "after"] {
+        let dir = env::temp_dir().join(format!("mumu-analysis-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let output = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .current_dir(&dir)
+            .env(CHILD, phase)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73), "{output:?}");
+        let file = dir.join("analysis.db");
+        let db = Database::connect(format!("sqlite://{}?mode=rw", file.display()))
+            .await
+            .unwrap();
+        let state = super::load_chapter_generation_snapshot(&db, "analysis-start")
+            .await
+            .unwrap()
+            .unwrap()
+            .workflow_runtime_state
+            .unwrap();
+        let rows = analysis_task::Entity::find().all(&db).await.unwrap();
+        if phase == "before" {
+            assert!(rows.is_empty());
+            assert_eq!(state["last_event"], "selected_candidate");
+            assert!(state["analysis_task_id"].is_null());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, "pending");
+            assert_eq!(state["last_event"], "analysis_started");
+            assert_eq!(state["analysis_task_id"], rows[0].id);
+            assert_eq!(state["analysis_started_chapter_id"], rows[0].chapter_id);
+        }
+        db.close().await.unwrap();
+        std::fs::remove_file(file).unwrap();
+        let journal = dir.join("analysis.db-journal");
+        if journal.exists() {
+            std::fs::remove_file(journal).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_batch_recovers_only_its_unclaimed_analysis() {
+    for case in [
+        "pending",
+        "running",
+        "fresh",
+        "other-user",
+        "other-project",
+        "other-chapter",
+        "rollback",
+    ] {
+        let db = crate::services::chapters::test_support::task_db().await;
+        assert_analysis_recovery(&db, case).await;
+    }
+}
+
+async fn assert_analysis_recovery(db: &DatabaseConnection, case: &str) {
+    use crate::models::analysis_task;
+    use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed;
+    use sea_orm::IntoActiveModel;
+    let (task, plan) = seed_analysis_start(db).await;
+    let prepared = plan
+        .persist_started(db, &attempt_for_task(&task))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.status, "failed");
-    assert!(row.completed_at.is_some());
+    let child = || analysis_task::Entity::find_by_id(prepared.task_id()).one(db);
+    let old = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(20);
+    let mut analysis = child().await.unwrap().unwrap().into_active_model();
+    analysis.created_at = Set(Some(old));
+    match case {
+        "running" => {
+            analysis.status = Set("running".into());
+            analysis.started_at = Set(Some(old));
+        }
+        "fresh" => analysis.created_at = Set(Some(chrono::Utc::now().naive_utc())),
+        "other-user" => analysis.user_id = Set("another-user".into()),
+        "other-project" => analysis.project_id = Set("another-project".into()),
+        "other-chapter" => analysis.chapter_id = Set("another-chapter".into()),
+        "pending" | "rollback" => {}
+        _ => panic!("unknown test case"),
+    }
+    let before = analysis.update(db).await.unwrap();
+    let mut snapshot = super::load_chapter_generation_snapshot(db, &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    snapshot
+        .workflow_runtime_state
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("updated_at");
+    snapshot.updated_at = Some(old);
+    let mut active = snapshot.clone().into_active_model();
+    active.updated_at = Set(snapshot.updated_at);
+    active.workflow_runtime_state = Set(snapshot.workflow_runtime_state);
+    let snapshot = active.update(db).await.unwrap();
+    let mut batch = task.into_active_model();
+    batch.started_at = Set(Some(old));
+    let batch = batch.update(db).await.unwrap();
+    if case == "rollback" {
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_batch_timeout BEFORE UPDATE ON batch_generation_tasks
+            BEGIN SELECT RAISE(ABORT, 'timeout rejected'); END",
+        )
+        .await
+        .unwrap();
+    }
+    let result = recover_generation_task_if_needed(db, batch.clone()).await;
+    let after = child().await.unwrap().unwrap();
+    if case == "rollback" {
+        assert!(result.is_err());
+        assert_eq!(
+            batch_generation_task::Entity::find_by_id(&batch.id)
+                .one(db)
+                .await
+                .unwrap(),
+            Some(batch.clone())
+        );
+    } else {
+        let (updated, changed) = result.unwrap();
+        assert!(changed);
+        assert_eq!(updated.status, "failed");
+    }
+    assert_eq!(
+        super::load_chapter_generation_snapshot(db, &batch.id)
+            .await
+            .unwrap(),
+        Some(snapshot)
+    );
+    if case == "pending" {
+        assert_eq!(after.status, "failed");
+        assert!(after.completed_at.is_some());
+        assert!(after.error_message.unwrap().contains("3分钟"));
+    } else {
+        assert_eq!(before, after, "{case}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MUMU_R3_POSTGRES_URL for a fresh isolated PostgreSQL database"]
+async fn postgres_batch_analysis_start_and_recovery() {
+    let db = Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    crate::services::chapters::test_support::create_task_tables(&db).await;
+    assert_analysis_recovery(&db, "pending").await;
+    // 在独立测试库制造插入冲突，验证 PostgreSQL 事务报错后的直接分析回退。
+    db.execute_unprepared("CREATE UNIQUE INDEX reject_second_task ON analysis_tasks (chapter_id)")
+        .await
+        .unwrap();
+    let task = seed_cancel_runtime_owner_fixture(&db, "fallback", "user-1").await;
+    let generated = GeneratedChapterResult {
+        chapter_id: task.current_chapter_id.clone().unwrap(),
+        chapter_number: 3,
+        ..Default::default()
+    };
+    let plan = BatchGenerationAnalysisAttemptPlan::from_generated_result(&generated, 0);
+    assert!(plan
+        .persist_started(&db, &attempt_for_task(&task))
+        .await
+        .unwrap()
+        .is_none());
+    let snapshot = super::load_chapter_generation_snapshot(&db, &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = snapshot.workflow_runtime_state.unwrap();
+    assert_eq!(state["last_event"], "analysis_started");
+    assert!(state["analysis_task_id"].is_null());
+}
+
+#[tokio::test]
+async fn rejected_analysis_start_rolls_back_the_prepared_task() {
+    use crate::models::analysis_task;
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan) = seed_analysis_start(&db).await;
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap().unwrap();
+    db.execute_unprepared(
+        "CREATE TRIGGER reject_start BEFORE UPDATE ON batch_generation_snapshots
+         WHEN json_extract(NEW.workflow_runtime_state, '$.last_event') = 'analysis_started'
+         BEGIN SELECT RAISE(ABORT, 'analysis start rejected'); END",
+    )
+    .await
+    .unwrap();
+    assert!(plan
+        .persist_started(&db, &attempt_for_task(&task))
+        .await
+        .is_err());
+    assert_eq!(snapshot().await.unwrap().unwrap(), before);
+    assert_eq!(
+        analysis_task::Entity::find().all(&db).await.unwrap().len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn analysis_insert_failure_keeps_the_direct_analysis_fallback() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan) = seed_analysis_start(&db).await;
+    db.execute_unprepared(
+        "CREATE TRIGGER reject_insert BEFORE INSERT ON analysis_tasks
+         BEGIN SELECT RAISE(ABORT, 'analysis task rejected'); END",
+    )
+    .await
+    .unwrap();
+    assert!(plan
+        .persist_started(&db, &attempt_for_task(&task))
+        .await
+        .unwrap()
+        .is_none());
+    let state = super::load_chapter_generation_snapshot(&db, &task.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow_runtime_state
+        .unwrap();
+    assert_eq!(state["last_event"], "analysis_started");
+    assert!(state["analysis_task_id"].is_null());
 }
 
 async fn analysis_task_db() -> (DatabaseConnection, batch_generation_task::Model) {

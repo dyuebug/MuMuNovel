@@ -1,5 +1,8 @@
 use chrono::{Duration, NaiveDateTime, Utc};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -144,19 +147,44 @@ async fn recover_analysis_task_if_needed(
     task: &analysis_task::Model,
     now: NaiveDateTime,
 ) -> Result<(analysis_task::Model, bool), sea_orm::DbErr> {
-    let Some(error_message) = resolve_analysis_task_auto_recovery_error(task, now) else {
+    if resolve_analysis_task_auto_recovery_error(task, now).is_none() {
         return Ok((task.clone(), false));
-    };
+    }
+    // 查询后任务可能已被领取或完成。只对疑似超时的记录加锁并复核最新期限。
+    let txn = db.begin().await?;
+    let query = analysis_task::Entity::find_by_id(&task.id)
+        .filter(analysis_task::Column::UserId.eq(&task.user_id))
+        .filter(analysis_task::Column::ProjectId.eq(&task.project_id))
+        .filter(analysis_task::Column::ChapterId.eq(&task.chapter_id));
+    let result = recover_analysis_in_transaction(&txn, query, now).await?;
+    txn.commit().await?;
+    Ok(result.unwrap_or_else(|| (task.clone(), false)))
+}
 
-    apply_analysis_task_state_by_id(
-        db,
-        &task.id,
+/// 状态查询与批次超时对账均在行锁内按分析任务自身的期限判定。
+pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
+    txn: &sea_orm::DatabaseTransaction,
+    query: sea_orm::Select<analysis_task::Entity>,
+    now: NaiveDateTime,
+) -> Result<Option<(analysis_task::Model, bool)>, sea_orm::DbErr> {
+    let Some(current) = query.lock_exclusive().one(txn).await? else {
+        return Ok(None);
+    };
+    let Some(error_message) = resolve_analysis_task_auto_recovery_error(&current, now) else {
+        return Ok(Some((current, false)));
+    };
+    let updated = apply_analysis_task_state_by_id(
+        txn,
+        &current.id,
         AnalysisTaskStage::AutoRecoveredAsFailed,
         Some(error_message),
         now,
     )
-    .await
-    .map(|updated| (updated.unwrap_or_else(|| task.clone()), true))
+    .await?;
+    Ok(Some(match updated {
+        Some(row) => (row, true),
+        None => (current, false),
+    }))
 }
 
 pub async fn latest_analysis_task(
@@ -537,6 +565,63 @@ mod tests {
             Some("unknown")
         );
         assert_eq!(classify_analysis_error_code(None), None);
+    }
+
+    #[tokio::test]
+    async fn analysis_timeout_rechecks_current_status_and_deadline() {
+        use sea_orm::{
+            ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel, Schema,
+        };
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute(
+            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
+        )
+        .await
+        .unwrap();
+        let now = Utc::now().naive_utc();
+        let mut stale = build_task("pending");
+        stale.created_at = Some(now - Duration::minutes(4));
+        for status in ["running", "completed", "failed", "pending"] {
+            stale.id = format!("timeout-{status}");
+            let mut current = stale.clone();
+            current.status = status.into();
+            if status == "running" {
+                current.started_at = Some(now);
+            }
+            let saved = current.into_active_model().insert(&db).await.unwrap();
+            let (row, changed) = super::recover_analysis_task_if_needed(&db, &stale, now)
+                .await
+                .unwrap();
+            assert_eq!(changed, status == "pending", "{status}");
+            if changed {
+                assert_eq!(row.status, "failed");
+                assert!(row.completed_at.is_some());
+                let repeated = super::recover_analysis_task_if_needed(&db, &stale, now)
+                    .await
+                    .unwrap();
+                assert_eq!(repeated, (row.clone(), false));
+            } else {
+                assert_eq!(row, saved);
+            }
+            assert_eq!(
+                analysis_task::Entity::find_by_id(&stale.id)
+                    .one(&db)
+                    .await
+                    .unwrap(),
+                Some(row)
+            );
+        }
+        // 同一状态下也必须使用数据库里的启动时间重新计算超时。
+        stale.id = "timeout-running".into();
+        stale.status = "running".into();
+        stale.started_at = Some(now - Duration::minutes(11));
+        let (row, changed) = super::recover_analysis_task_if_needed(&db, &stale, now)
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(row.status, "running");
+        assert_ne!(row.started_at, stale.started_at);
     }
 
     #[test]

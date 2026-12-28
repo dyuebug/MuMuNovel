@@ -101,8 +101,7 @@ pub(super) async fn persist_running_snapshot(
     attempt: &super::chapter_commit::ChapterAttempt<'_>,
     patch: Value,
 ) -> Result<(), String> {
-    let txn = db.begin().await.map_err(|error| error.to_string())?;
-    attempt.lock_current_task(&txn).await?;
+    let txn = attempt.begin_progress(db).await?;
     upsert_batch_generation_runtime_snapshot(&txn, attempt.task_id, patch).await?;
     txn.commit().await.map_err(|error| error.to_string())
 }

@@ -1,4 +1,4 @@
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Duration};
 
@@ -188,12 +188,15 @@ impl BatchGenerationAnalysisStartedPersistencePlan {
         }
     }
 
-    pub(super) async fn persist(
+    async fn persist(
         self,
-        db: &DatabaseConnection,
-        attempt: &ChapterAttempt<'_>,
+        txn: DatabaseTransaction,
+        batch_task_id: &str,
     ) -> Result<(), FollowUpAnalysisError> {
-        persist_running_snapshot(db, attempt, self.started_snapshot)
+        super::upsert_batch_generation_runtime_snapshot(&txn, batch_task_id, self.started_snapshot)
+            .await
+            .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
+        txn.commit()
             .await
             .map_err(|_| FollowUpAnalysisError::Checkpoint)
     }
@@ -302,22 +305,34 @@ impl BatchGenerationAnalysisAttemptPlan {
 
     pub(super) async fn persist_started(
         &self,
-        db: &DatabaseConnection,
+        db: &impl TransactionTrait,
         attempt: &ChapterAttempt<'_>,
-        prepared: Option<PreparedChapterAnalysisTriggerExecution>,
     ) -> Result<Option<PreparedChapterAnalysisTriggerExecution>, FollowUpAnalysisError> {
-        let task_id = prepared.as_ref().map(|item| item.task_id());
-        let started = BatchGenerationAnalysisStartedPersistencePlan::from_generated_result(
-            task_id,
+        use FollowUpAnalysisError::Checkpoint;
+        if self.generated_result.chapter_id != attempt.chapter_id {
+            return Err(Checkpoint);
+        }
+        // 先锁批次，再创建分析任务并关联检查点。模型调用在提交之后执行。
+        let mut txn = attempt.begin_progress(db).await.map_err(|_| Checkpoint)?;
+        let prepared =
+            match prepare_chapter_analysis_execution(&txn, attempt.chapter_id, attempt.user_id)
+                .await
+            {
+                Ok(task) => Some(task),
+                Err(_) => {
+                    // PostgreSQL 语句失败后原事务不能继续写，回退直接分析前重新核对执行权。
+                    txn.rollback().await.map_err(|_| Checkpoint)?;
+                    txn = attempt.begin_progress(db).await.map_err(|_| Checkpoint)?;
+                    None
+                }
+            };
+        BatchGenerationAnalysisStartedPersistencePlan::from_generated_result(
+            prepared.as_ref().map(|item| item.task_id()),
             &self.generated_result,
             self.analysis_retry_count,
-        );
-        if let Err(error) = started.persist(db, attempt).await {
-            if let Some(task) = prepared {
-                task.abort_before_execution(db).await;
-            }
-            return Err(error);
-        }
+        )
+        .persist(txn, attempt.task_id)
+        .await?;
         Ok(prepared)
     }
 
@@ -326,14 +341,7 @@ impl BatchGenerationAnalysisAttemptPlan {
         db: &DatabaseConnection,
         attempt: &ChapterAttempt<'_>,
     ) -> Result<BatchGenerationAnalysisAttemptResolution, FollowUpAnalysisError> {
-        let prepared = prepare_chapter_analysis_execution(
-            db,
-            &self.generated_result.chapter_id,
-            attempt.user_id,
-        )
-        .await
-        .ok();
-        let prepared_analysis = self.persist_started(db, attempt, prepared).await?;
+        let prepared_analysis = self.persist_started(db, attempt).await?;
 
         let generated_result = self.generated_result;
         let analysis_retry_count = self.analysis_retry_count;

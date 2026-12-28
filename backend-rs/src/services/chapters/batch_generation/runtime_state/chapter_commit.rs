@@ -1,6 +1,9 @@
 //! 批量正文提交与分析之间的恢复点。只记录标识和摘要，正文仍以章节表为准。
 use chrono::NaiveDateTime;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
+};
 use serde_json::json;
 
 use super::{load_chapter_generation_snapshot, upsert_batch_generation_runtime_snapshot};
@@ -22,11 +25,17 @@ pub(crate) struct ChapterAttempt<'a> {
 }
 
 impl ChapterAttempt<'_> {
-    /// 正文和进度写入都要持有当前尝试的任务行锁，避免迟到事件覆盖后续重试。
-    pub(super) async fn lock_current_task(
+    pub(super) async fn begin_progress(
         &self,
-        txn: &impl ConnectionTrait,
-    ) -> Result<String, String> {
+        db: &impl TransactionTrait,
+    ) -> Result<DatabaseTransaction, String> {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        self.lock_current_task(&txn).await?;
+        Ok(txn)
+    }
+
+    /// 正文和进度写入都要持有当前尝试的任务行锁，避免迟到事件覆盖后续重试。
+    async fn lock_current_task(&self, txn: &impl ConnectionTrait) -> Result<String, String> {
         use batch_generation_task::Column;
         let (project_id, started_at) = batch_generation_task::Entity::find_by_id(self.task_id)
             .select_only()

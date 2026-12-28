@@ -256,7 +256,7 @@ impl ChapterService {
     }
 
     pub async fn get(
-        db: &DatabaseConnection,
+        db: &impl ConnectionTrait,
         chapter_id: &str,
         user_id: &str,
     ) -> Result<Option<chapter::Model>, String> {
