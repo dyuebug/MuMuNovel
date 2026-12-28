@@ -66,7 +66,7 @@ use crate::services::workflows::cooperative_cancellation::{
 use chrono::NaiveDate;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DatabaseConnection, EntityTrait,
-    QueryFilter, Schema, Set,
+    QueryFilter, Schema, Set, TransactionTrait,
 };
 use serde_json::{json, Value};
 
@@ -3805,8 +3805,8 @@ async fn cross_process_cancel_and_reclaim_fences_the_previous_run() {
             None,
             snapshot.workflow_runtime_state,
         );
-        reset.persist(&db).await.unwrap();
-        let _registration = Plan::claim(&db, id, "user-1", 2).await.unwrap();
+        let queued = reset.persist(&db).await.unwrap();
+        let _registration = Plan::claim(&db, &queued, "user-1", 2).await.unwrap();
         Plan::chapter_started(&chapter, 0, 2, 0)
             .persist(&db, id)
             .await
@@ -3877,7 +3877,7 @@ async fn cross_process_cancel_and_reclaim_fences_the_previous_run() {
                 .is_err());
             assert!(prepare_batch_generation_cancel_persistence_plan(&old)
                 .unwrap()
-                .persist(&db)
+                .persist(db.begin().await.unwrap())
                 .await
                 .is_err());
         })
@@ -4110,7 +4110,7 @@ async fn assert_cancel_preserves_progress(db: &DatabaseConnection) {
         db, &attempt_for_task(&task),
         json!({(KEY):linked,"latest_quality_metrics":{"overall_score":7.5},"active_story_repair_payload":{"mode":"updated"}}),
     ).await.unwrap();
-    let payload = cancel.persist(db).await.unwrap();
+    let payload = cancel.persist(db.begin().await.unwrap()).await.unwrap();
     let saved = snapshot().await.unwrap().unwrap();
     let state = saved.workflow_runtime_state.as_ref().unwrap();
     assert_eq!(state[KEY], linked);
@@ -4124,7 +4124,7 @@ async fn assert_cancel_preserves_progress(db: &DatabaseConnection) {
     let mut active: batch_generation_task::ActiveModel = task.clone().into();
     active.completed_chapters = Set(2);
     active.update(db).await.unwrap();
-    let payload = cancel.persist(db).await.unwrap();
+    let payload = cancel.persist(db.begin().await.unwrap()).await.unwrap();
     assert_eq!(payload["completed_chapters"], 2);
     assert_eq!(payload["checkpoint"]["completed"], 2);
     let saved = super::load_chapter_generation_snapshot(db, &task.id)
@@ -4143,7 +4143,7 @@ async fn assert_cancel_preserves_progress(db: &DatabaseConnection) {
         task.started_at.unwrap() + chrono::Duration::seconds(1),
     ));
     let restarted = active.update(db).await.unwrap();
-    assert!(old.persist(db).await.is_err());
+    assert!(old.persist(db.begin().await.unwrap()).await.is_err());
     assert!(!registration.token().is_cancelled());
     registration.cleanup();
     assert_eq!(
@@ -4167,7 +4167,10 @@ async fn assert_cancel_preserves_progress(db: &DatabaseConnection) {
         next.status = Set("running".into());
         next.started_at = Set(Some(chrono::Utc::now().naive_utc()));
         next.update(db).await.unwrap();
-        assert_eq!(cancel.persist(db).await.is_ok(), status == "pending");
+        assert_eq!(
+            cancel.persist(db.begin().await.unwrap()).await.is_ok(),
+            status == "pending"
+        );
         let saved = batch_generation_task::Entity::find_by_id(&id)
             .one(db)
             .await
@@ -4192,15 +4195,38 @@ async fn pending_task_has_one_cancellable_executor() {
 
 async fn assert_exclusive_claim(db: &DatabaseConnection, id: &str) {
     use super::BatchGenerationRuntimePersistencePlan as Plan;
-    let task = seed_cancel_runtime_owner_fixture(db, id, "user-claim").await;
-    let mut active: batch_generation_task::ActiveModel = task.into();
-    active.status = Set("pending".into());
-    active.started_at = Set(None);
-    active.completed_chapters = Set(0);
-    let pending = active.update(db).await.unwrap();
+    let mut task = build_task("pending");
+    task.id = id.into();
+    task.user_id = "user-claim".into();
+    task.chapter_ids = json!(["chapter-1", "chapter-2", "chapter-3"]);
+    task.chapter_count = 3;
+    task.total_chapters = 3;
+    task.current_chapter_id = None;
+    task.current_chapter_number = None;
+    let (old, queued) =
+        crate::services::chapters::test_support::requeue_before_claim(db, task).await;
+    let pending = batch_generation_task::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(db, id);
+    let before = snapshot().await.unwrap();
     let registry = global_cooperative_cancellation_registry();
     let scope = CooperativeCancellationScope::BatchGeneration;
-    assert!(Plan::claim(db, id, "other-user", 3).await.is_err());
+    assert!(matches!(
+        super::cancel_owned_batch_generation_runtime_command(db, id, "other-user").await,
+        Err(super::CancelBatchGenerationTaskCommandError::Task(
+            crate::services::chapters::batch_generation::read_context::LoadOwnedBatchGenerationTaskError::TaskNotFound
+        ))
+    ));
+    assert!(Plan::preparing(3).persist(db, id).await.is_err());
+    assert!(Plan::claim(db, &queued, "other-user", 3).await.is_err());
+    assert!(
+        Plan::claim(db, &old, "user-claim", 3).await.is_err(),
+        "old batch dispatch claimed a requeued task"
+    );
+    assert_eq!(snapshot().await.unwrap(), before);
     assert!(registry.current_token(scope, id).is_none());
     assert_eq!(
         batch_generation_task::Entity::find_by_id(id)
@@ -4211,8 +4237,8 @@ async fn assert_exclusive_claim(db: &DatabaseConnection, id: &str) {
     );
 
     let (one, two) = tokio::join!(
-        Plan::claim(db, id, "user-claim", 3),
-        Plan::claim(db, id, "user-claim", 3)
+        Plan::claim(db, &queued, "user-claim", 3),
+        Plan::claim(db, &queued, "user-claim", 3)
     );
     assert_ne!(one.is_ok(), two.is_ok());
     let registration = one.or(two).unwrap();
@@ -4222,10 +4248,11 @@ async fn assert_exclusive_claim(db: &DatabaseConnection, id: &str) {
         .unwrap()
         .unwrap();
     assert_eq!(task.status, "running");
+    let running = snapshot().await.unwrap();
+    assert!(Plan::claim(db, &old, "user-claim", 3).await.is_err());
+    assert_eq!(snapshot().await.unwrap(), running);
     assert!(!registration.token().is_cancelled());
-    prepare_batch_generation_cancel_persistence_plan(&task)
-        .unwrap()
-        .persist(db)
+    super::cancel_owned_batch_generation_runtime_command(db, id, "user-claim")
         .await
         .unwrap();
     assert!(registration.token().is_cancelled());
@@ -5273,14 +5300,14 @@ async fn assert_analysis_after_exit(db: &DatabaseConnection, phase: &str, state:
         };
         assert_eq!(runtime_input.chapter_ids, ["chapter-cancel-3"]);
         assert!(runtime_input.compat_options.enable_analysis());
-        launch
+        let queued = launch
             .reset_persistence_plan()
             .clone()
             .persist(db)
             .await
             .unwrap();
         assert_eq!(task().await.unwrap().unwrap().status, "pending");
-        BatchGenerationRuntimeLifecyclePlan::start(db, id, *runtime_input.clone()).await;
+        BatchGenerationRuntimeLifecyclePlan::start(db, &queued, *runtime_input.clone()).await;
     }
     let done = task().await.unwrap().unwrap();
     assert_eq!(done.status, "completed", "{done:?}");
@@ -7873,14 +7900,51 @@ async fn should_skip_batch_generation_follow_up_analysis_when_disabled() {
 }
 
 #[tokio::test]
+async fn invalid_dispatch_marker_does_not_consume_the_pending_task() {
+    use super::BatchGenerationRuntimePersistencePlan as Plan;
+    let db = crate::services::chapters::test_support::task_db().await;
+    let mut task = build_task("pending");
+    task.id = "damaged-dispatch".into();
+    let id = task.id.as_str();
+    let queued = super::GenerationTaskWrite::Create
+        .persist(&db, id, task.clone().into(), json!({"phase":"pending"}))
+        .await
+        .unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(&db, id);
+    let original = snapshot().await.unwrap().unwrap();
+    for state in [json!({}), json!({"generation_dispatch_id": 1}), Value::Null] {
+        let mut row: batch_generation_snapshot::ActiveModel = original.clone().into();
+        row.workflow_runtime_state = Set(Some(state));
+        let damaged = row.update(&db).await.unwrap();
+        assert!(Plan::claim(&db, &queued, &task.user_id, 1).await.is_err());
+        assert_eq!(snapshot().await.unwrap(), Some(damaged));
+        assert_eq!(
+            batch_generation_task::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&task)
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_claim_rolls_back_before_replacing_any_registration() {
     let db = crate::services::chapters::test_support::task_db().await;
     let id = "claim-failed-checkpoint";
-    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-claim").await;
-    let mut active: batch_generation_task::ActiveModel = task.into();
-    active.status = Set("pending".into());
-    active.started_at = Set(None);
-    let pending = active.update(&db).await.unwrap();
+    let mut task = build_task("pending");
+    task.id = id.into();
+    task.user_id = "user-claim".into();
+    let queued = super::GenerationTaskWrite::Create
+        .persist(&db, id, task.into(), json!({"phase":"pending"}))
+        .await
+        .unwrap();
+    let pending = batch_generation_task::Entity::find_by_id(id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
     let before = super::load_chapter_generation_snapshot(&db, id)
         .await
         .unwrap();
@@ -7888,7 +7952,7 @@ async fn failed_claim_rolls_back_before_replacing_any_registration() {
         .register(CooperativeCancellationScope::BatchGeneration, id);
     db.execute_unprepared("CREATE TRIGGER reject_claim BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT, 'claim rejected'); END").await.unwrap();
     let result =
-        super::BatchGenerationRuntimePersistencePlan::claim(&db, id, "user-claim", 3).await;
+        super::BatchGenerationRuntimePersistencePlan::claim(&db, &queued, "user-claim", 3).await;
     assert!(matches!(result, Err(error) if error.contains("claim rejected")));
     assert!(!previous.token().is_cancelled());
     assert!(previous.cleanup());
@@ -7922,7 +7986,7 @@ async fn duplicate_dispatch_preserves_running_task_and_cancellation_registration
     let token = registration.token();
     dispatch_batch_generation_runtime(
         db.clone(),
-        id.to_string(),
+        super::QueuedGeneration::for_test(id),
         BatchGenerationExecutionInput {
             user_id: "user-5".to_string(),
             chapter_ids: vec!["chapter-cancel-3".to_string()],

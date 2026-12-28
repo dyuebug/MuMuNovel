@@ -1,3 +1,6 @@
+use crate::services::chapters::batch_generation::task_payload_base::{
+    batch_generation_stage_code, checkpoint_with_runtime_metadata, task_execution_mode, to_iso,
+};
 use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::NaiveDateTime;
 use serde_json::{json, Map, Value};
@@ -5,7 +8,6 @@ use serde_json::{json, Map, Value};
 use crate::models::batch_generation_task;
 
 const SINGLE_GENERATION_TASK_TYPE: &str = "chapter_single_generate";
-const SINGLE_GENERATION_EXECUTION_MODE: &str = "interactive";
 
 pub(crate) fn build_single_generation_task_view_payload_owner_contract() -> Value {
     json!({
@@ -79,8 +81,9 @@ pub(crate) fn estimated_single_generation_task_minutes(
     ((generation_time + analysis_time) as i32).max(1)
 }
 
+#[cfg(test)]
 pub(crate) fn single_generation_pending_stage_code() -> &'static str {
-    "6.writing.pending"
+    batch_generation_stage_code(ChapterTaskStatus::PENDING)
 }
 
 pub(crate) fn single_generation_active_task_statuses() -> [&'static str; 2] {
@@ -105,22 +108,10 @@ pub(crate) fn build_single_generation_runtime_payload_base(
     workflow_runtime_state: Option<&Value>,
     created_at: Option<NaiveDateTime>,
 ) -> Map<String, Value> {
-    let stage_code = match status {
-        "completed" => "6.writing.completed",
-        "failed" => "6.writing.failed",
-        "cancelled" => "6.writing.cancelled",
-        "running" => "6.writing.generating",
-        _ => single_generation_pending_stage_code(),
-    };
-    let mut checkpoint = workflow_runtime_state
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    checkpoint.insert("stage_code".to_string(), json!(stage_code));
-    checkpoint.insert(
-        "execution_mode".to_string(),
-        json!(SINGLE_GENERATION_EXECUTION_MODE),
-    );
+    let stage_code = batch_generation_stage_code(status);
+    let execution_mode = task_execution_mode();
+    let checkpoint =
+        checkpoint_with_runtime_metadata(workflow_runtime_state, stage_code, execution_mode);
 
     let mut payload = Map::new();
     payload.insert("batch_id".to_string(), json!(task_id));
@@ -128,19 +119,13 @@ pub(crate) fn build_single_generation_runtime_payload_base(
     payload.insert("project_id".to_string(), json!(project_id));
     payload.insert("status".to_string(), json!(status));
     payload.insert("stage_code".to_string(), json!(stage_code));
-    payload.insert(
-        "execution_mode".to_string(),
-        json!(SINGLE_GENERATION_EXECUTION_MODE),
-    );
+    payload.insert("execution_mode".to_string(), json!(execution_mode));
     payload.insert(
         "current_chapter_id".to_string(),
         json!(chapter_id.map(str::to_string)),
     );
     payload.insert("checkpoint".to_string(), Value::Object(checkpoint));
-    payload.insert(
-        "created_at".to_string(),
-        json!(created_at.map(|datetime| datetime.and_utc().to_rfc3339())),
-    );
+    payload.insert("created_at".to_string(), json!(to_iso(created_at)));
     if let Some(candidate_gateway) =
         single_generation_runtime_candidate_gateway_metadata(workflow_runtime_state)
     {
@@ -162,10 +147,6 @@ fn single_generation_task_chapter_id(task: &batch_generation_task::Model) -> Opt
     })
 }
 
-fn single_generation_to_iso(value: Option<NaiveDateTime>) -> Option<String> {
-    value.map(|datetime| datetime.and_utc().to_rfc3339())
-}
-
 pub(crate) fn build_single_generation_task_view_payload_from_task_state(
     task: &batch_generation_task::Model,
     workflow_runtime_state: Option<&Value>,
@@ -184,14 +165,8 @@ pub(crate) fn build_single_generation_task_view_payload_from_task_state(
         "current_chapter_number".to_string(),
         json!(task.current_chapter_number),
     );
-    payload.insert(
-        "started_at".to_string(),
-        json!(single_generation_to_iso(task.started_at)),
-    );
-    payload.insert(
-        "completed_at".to_string(),
-        json!(single_generation_to_iso(task.completed_at)),
-    );
+    payload.insert("started_at".to_string(), json!(to_iso(task.started_at)));
+    payload.insert("completed_at".to_string(), json!(to_iso(task.completed_at)));
     payload.insert("error_message".to_string(), json!(task.error_message));
 
     payload

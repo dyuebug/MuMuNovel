@@ -656,7 +656,7 @@ mod tests {
             "project-1",
             Some("chapter-1"),
             "pending",
-            Some(&json!({"progress": 15})),
+            Some(&json!({"progress": 15, "generation_dispatch_id":"internal"})),
             None,
         );
 
@@ -667,6 +667,9 @@ mod tests {
         assert_eq!(payload["stage_code"], "6.writing.pending");
         assert_eq!(payload["execution_mode"], "interactive");
         assert_eq!(payload["checkpoint"]["progress"], 15);
+        assert!(payload["checkpoint"]
+            .get("generation_dispatch_id")
+            .is_none());
         assert_eq!(payload["checkpoint"]["stage_code"], "6.writing.pending");
     }
 

@@ -504,11 +504,11 @@ pub(crate) struct BatchGenerationRuntimeLifecyclePlan {
 impl BatchGenerationRuntimeLifecyclePlan {
     pub(crate) async fn start(
         db: &DatabaseConnection,
-        task_id: &str,
+        queued: &super::QueuedGeneration,
         execution_input: BatchGenerationExecutionInput,
     ) {
         Self::from_execution_input(execution_input)
-            .execute(db, task_id)
+            .execute(db, queued)
             .await;
     }
 
@@ -522,21 +522,22 @@ impl BatchGenerationRuntimeLifecyclePlan {
         }
     }
 
-    pub(crate) async fn execute(self, db: &DatabaseConnection, task_id: &str) {
+    async fn execute(self, db: &DatabaseConnection, queued: &super::QueuedGeneration) {
         // 统一到数据库可精确往返的微秒精度，避免旧执行者在恢复后写回。
         let now = chrono::Utc::now();
         let start = chrono::DateTime::from_timestamp_micros(now.timestamp_micros())
             .unwrap_or(now)
             .naive_utc();
         super::chapter_commit::RUN_STARTED_AT
-            .scope(start, self.execute_run(db, task_id))
+            .scope(start, self.execute_run(db, queued))
             .await;
     }
 
-    async fn execute_run(self, db: &DatabaseConnection, task_id: &str) {
+    async fn execute_run(self, db: &DatabaseConnection, queued: &super::QueuedGeneration) {
+        let task_id = queued.task_id.as_str();
         let Ok(registration) = BatchGenerationRuntimePersistencePlan::claim(
             db,
-            task_id,
+            queued,
             &self.session.user_id,
             self.session.total_chapters,
         )

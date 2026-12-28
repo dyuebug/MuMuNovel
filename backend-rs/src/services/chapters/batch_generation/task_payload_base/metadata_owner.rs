@@ -1,3 +1,4 @@
+use crate::services::chapters::batch_generation::runtime_state::QueuedGeneration;
 use chrono::NaiveDateTime;
 use serde_json::{json, Map, Value};
 
@@ -68,6 +69,7 @@ pub(crate) fn checkpoint_with_runtime_metadata(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    checkpoint.remove(QueuedGeneration::KEY);
     checkpoint.insert("stage_code".to_string(), json!(stage_code));
     checkpoint.insert("execution_mode".to_string(), json!(execution_mode));
     checkpoint

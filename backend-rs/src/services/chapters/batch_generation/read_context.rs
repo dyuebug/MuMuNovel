@@ -1,5 +1,5 @@
 use crate::services::chapters::task_status::ChapterTaskStatus;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde_json::{json, Value};
 
 pub(crate) mod active_query_owner;
@@ -169,16 +169,23 @@ pub(crate) enum LoadOwnedBatchGenerationTaskError {
     Internal(String),
 }
 
+pub(super) fn owned_task_query(
+    batch_id: &str,
+    user_id: &str,
+) -> sea_orm::Select<batch_generation_task::Entity> {
+    batch_generation_task::Entity::find_by_id(batch_id)
+        .filter(batch_generation_task::Column::UserId.eq(user_id))
+}
+
 pub(crate) async fn load_owned_task(
     db: &DatabaseConnection,
     batch_id: &str,
     user_id: &str,
 ) -> Result<batch_generation_task::Model, LoadOwnedBatchGenerationTaskError> {
-    batch_generation_task::Entity::find_by_id(batch_id)
+    owned_task_query(batch_id, user_id)
         .one(db)
         .await
         .map_err(|error| LoadOwnedBatchGenerationTaskError::Internal(error.to_string()))?
-        .filter(|task| task.user_id == user_id)
         .ok_or(LoadOwnedBatchGenerationTaskError::TaskNotFound)
 }
 

@@ -9,8 +9,9 @@ use crate::services::chapters::batch_generation::runtime_state::{
     dispatch_batch_generation_runtime, prepare_batch_generation_resume_restored_runtime_state,
     BatchGenerationExecutionInput, BatchGenerationPersistedRuntimeContext,
     BatchGenerationResumeResetPersistencePlan, PreparedBatchGenerationResumeRuntimeLaunch,
-    PreparedSingleChapterResumeRuntimeLaunch, RestoredResumeRuntimeStateProjection,
-    ResumeBatchGenerationCommandState, ResumeExecutionSelection,
+    PreparedSingleChapterResumeRuntimeLaunch, QueuedGeneration,
+    RestoredResumeRuntimeStateProjection, ResumeBatchGenerationCommandState,
+    ResumeExecutionSelection,
 };
 use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig;
 use crate::services::chapters::generation::execution_contract::normalize_chapter_generation_target_word_count;
@@ -30,7 +31,6 @@ use super::ResumeBatchGenerationDomainError;
 
 #[derive(Debug, Clone)]
 pub(crate) struct BatchGenerationResumeLaunchPersistencePlan {
-    command_state: ResumeBatchGenerationCommandState,
     dispatch_plan: ResumeExecutionDispatchPlan,
     reset_persistence_plan: BatchGenerationResumeResetPersistencePlan,
     response_payload: Value,
@@ -318,12 +318,9 @@ impl BatchGenerationResumeLaunchPersistencePlan {
         reset_persistence_plan: BatchGenerationResumeResetPersistencePlan,
         single_generation_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) -> Self {
-        let response_payload = reset_persistence_plan
-            .clone()
-            .into_resume_response_payload(&command_state);
+        let response_payload = reset_persistence_plan.resume_response_payload(&command_state);
 
         Self {
-            command_state,
             dispatch_plan,
             reset_persistence_plan,
             response_payload,
@@ -441,12 +438,9 @@ impl BatchGenerationResumeLaunchPersistencePlan {
         self,
         db: &DatabaseConnection,
     ) -> Result<Value, crate::tasks::batch_capacity::AdmissionError> {
-        self.reset_persistence_plan.persist(db).await?;
-        self.dispatch_plan.dispatch(
-            db.clone(),
-            self.command_state.batch_id,
-            self.single_generation_gateway_config,
-        );
+        let queued = self.reset_persistence_plan.persist(db).await?;
+        self.dispatch_plan
+            .dispatch(db.clone(), queued, self.single_generation_gateway_config);
         Ok(self.response_payload)
     }
 }
@@ -623,13 +617,13 @@ impl ResumeExecutionDispatchPlan {
     pub(crate) fn dispatch(
         self,
         db: DatabaseConnection,
-        task_id: String,
+        queued: QueuedGeneration,
         single_generation_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) {
         match self {
             ResumeExecutionDispatchPlan::SingleChapter { runtime_input } => {
                 SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config(
-                    task_id,
+                    queued,
                     *runtime_input,
                     single_generation_gateway_config,
                 )
@@ -637,7 +631,7 @@ impl ResumeExecutionDispatchPlan {
             }
             ResumeExecutionDispatchPlan::Batch { mut runtime_input } => {
                 runtime_input.candidate_gateway_config = single_generation_gateway_config;
-                dispatch_batch_generation_runtime(db, task_id, *runtime_input);
+                dispatch_batch_generation_runtime(db, queued, *runtime_input);
             }
         }
     }

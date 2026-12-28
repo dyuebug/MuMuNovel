@@ -63,7 +63,9 @@ React 浏览器端
 
 批量生成在正文提交和分析之间保留[正文凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。生成前用同一次快照读取决定复用正文或准备生成输入。有凭据时，章节成功和质量重试在各自事务内先锁任务、再锁章节，核对所属项目、当前章节、正文摘要和采纳标记。若正文已变化，保留凭据并尝试将当前批次标为失败。没有凭据的历史任务仍按原路径处理。该校验截至清除凭据的事务提交，不覆盖之后的用户编辑。
 
-[批量执行器](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs)启动时先在事务内核对用户和排队状态，写入运行状态和准备检查点。仅领取成功的执行者在释放任务写锁前注册本进程的取消令牌，提交后才开始逐章执行。重复派发不能替换正在运行的令牌。不同进程不共享令牌，跨进程取消或接管后，旧执行者仍可能等到模型返回，后续写入必须继续校验数据库中的运行状态和启动时间。
+[单章和批量入队](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_snapshot_owner.rs)在创建和每次恢复时生成新的 `generation_dispatch_id`，随任务和运行快照一起提交。执行器使用该次提交返回的任务 ID 和派发标识。领取时先锁定任务，再校验用户、pending 状态和快照中的派发标识，单章还校验章节 ID。即使取消后用完全相同的输入重新排队，旧派发也不能领取。单章和批量共用[对外检查点投影](../../backend-rs/src/services/chapters/batch_generation/task_payload_base/metadata_owner.rs)，响应不包含该内部标识。
+
+[批量执行器](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs)在领取事务中写入运行状态和准备检查点。仅领取成功的执行者在释放任务写锁前注册本进程的取消令牌，提交后才开始逐章执行。重复派发不能替换正在运行的令牌。不同进程不共享令牌，跨进程取消或接管后，旧执行者仍可能等到模型返回，后续写入必须继续校验数据库中的运行状态和启动时间。
 
 章节准备重试在退避结束后核对已提交的重试次数。单次执行依次检查前置章节、生成结果、质量门、正文写入和分析结果，外层循环统一决定重试或退出。[普通生成与质量修复](../../backend-rs/src/services/chapters/batch_generation/runtime_state/retry_routing_owner.rs)共用生成重试上限，计数无法再递增时停止重试。分析仍有独立的三次尝试预算。
 
@@ -79,7 +81,7 @@ React 浏览器端
 
 [恢复准备](../../backend-rs/src/services/chapters/batch_generation/resume_task_command/resume_launch_owner.rs)在重新排队前检查已有分析关联。记录缺失、归属或正文摘要不符、分析轮次或发布标记无效时，保留原任务和快照，返回已有的检查点错误。数据库读取失败按内部错误处理。执行器取得任务行锁后再次校验，防止预检后的数据变化被忽略。
 
-[取消批次](../../backend-rs/src/services/chapters/batch_generation/runtime_state/startup_and_command_projection_owner.rs)在事务内按任务、用户、项目和活动状态更新。运行中发出的取消还要匹配原启动时间，排队时发出的取消允许命中刚领取的任务。取得写入权后按当前完成数构造取消检查点，只合并取消字段，保留已提交的正文凭据、分析关联和质量历史。响应使用该事务保存的快照。事务提交前取得本进程当前执行器的令牌，成功提交后仅通知该令牌，避免误停刚恢复的新执行器。
+[取消批次](../../backend-rs/src/services/chapters/batch_generation/runtime_state/startup_and_command_projection_owner.rs)在同一事务内按任务和用户读取并锁定记录，再按任务、用户、项目和活动状态更新。已运行的任务还要匹配原启动时间。若执行器先领取，取消命令可在锁定后取消该执行者。客户端只传任务 ID，因此首次读取前已经完成的重新排队无法与当前轮次区分。取得写入权后按当前完成数构造取消检查点，只合并取消字段，保留已提交的正文凭据、分析关联和质量历史。响应使用该事务保存的快照。事务提交前取得本进程当前执行器的令牌，成功提交后仅通知该令牌，避免误停刚恢复的新执行器。
 
 草稿快照保护覆盖一次读取到提交之间的竞争。用户刷新后主动再次强制应用会产生新的请求快照，不能用草稿 ID 当作永久去重键。导入新章节、单段润色的生成历史和正式章节更新也有不同的写入含义。
 
@@ -107,7 +109,7 @@ React 浏览器端
 
 ### 排队中断与重启
 
-[排队扫描](../../backend-rs/src/services/chapters/batch_generation/read_context/task_recovery_owner.rs)在 HTTP 服务绑定成功且有数据库时启动。每轮最多查询 64 条创建超过 3 分钟的 pending 记录，用 ID 游标推进，轮次之间等待 60 秒。批量读取快照后，对疑似超时任务加锁，按最新状态和重新排队时间复核。超时任务转 failed，保留原检查点，由业务恢复入口继续。没有创建时间的历史数据仍走原查询路径。
+[排队扫描](../../backend-rs/src/services/chapters/batch_generation/read_context/task_recovery_owner.rs)在 HTTP 服务绑定成功且有数据库时启动。每轮最多查询 64 条创建超过 3 分钟的 pending 记录，用 ID 游标推进，轮次之间等待 60 秒。批量读取快照后，对疑似超时任务加锁，按最新状态和重新排队时间复核。超时任务转 failed，保留原检查点，由业务恢复入口继续。没有创建时间的历史数据仍走原查询路径。派发标识缺失或损坏时，执行器不会补读最新轮次冒领。历史任务仍可查询和取消，满足超时条件的旧排队任务按原规则失败，恢复入队时获得新标识。混合版本运行时，尚未升级的旧进程不会校验该标识。
 
 后台扫描不会自动重放模型请求。running 仍按原读取路径检查 15 分钟无活动超时。批次超时时，若最新事件为 `analysis_started`，同一事务按检查点中的任务 ID、当前章节、项目和用户查找未领取的分析，仅将已超过自身 3 分钟排队期限的记录转为失败。缺少关联信息的旧快照不会按章节猜测任务。已领取的分析仍按独立规则处理。
 

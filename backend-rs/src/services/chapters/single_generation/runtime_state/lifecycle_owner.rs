@@ -1,4 +1,5 @@
 use super::SingleGenerationRun;
+use crate::services::chapters::batch_generation::runtime_state::QueuedGeneration;
 use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde_json::Value;
 
@@ -95,10 +96,7 @@ pub(crate) fn default_single_generation_candidate_gateway_config(
 
 #[derive(Debug, Clone)]
 pub(crate) struct SingleGenerationRuntimeLifecyclePlan {
-    pub(crate) task_id: String,
-    pub(crate) chapter_id: String,
-    pub(crate) runtime_user_id: String,
-    pub(crate) enable_analysis: bool,
+    pub(crate) queued: QueuedGeneration,
     pub(crate) candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
     pub(crate) runtime_input: SingleGenerationRuntimeLaunchInput,
 }
@@ -110,29 +108,19 @@ impl SingleGenerationRuntimeLifecyclePlan {
         runtime_input: SingleGenerationRuntimeLaunchInput,
     ) -> Self {
         Self::from_runtime_launch_with_gateway_config(
-            task_id,
+            QueuedGeneration::for_test(&task_id),
             runtime_input,
             default_single_generation_candidate_gateway_config(),
         )
     }
 
     pub(crate) fn from_runtime_launch_with_gateway_config(
-        task_id: String,
+        queued: QueuedGeneration,
         runtime_input: SingleGenerationRuntimeLaunchInput,
         candidate_gateway_config: ChapterCandidateRouteGatewayConfig,
     ) -> Self {
-        let chapter_id = runtime_input.chapter_id.clone();
-        let runtime_user_id = runtime_input.user_id.clone();
-        let enable_analysis = runtime_input
-            .execution_input
-            .compat_options
-            .enable_analysis();
-
         Self {
-            task_id,
-            chapter_id,
-            runtime_user_id,
-            enable_analysis,
+            queued,
             candidate_gateway_config,
             runtime_input,
         }
@@ -149,14 +137,18 @@ impl SingleGenerationRuntimeLifecyclePlan {
     async fn execute(self, db: &DatabaseConnection) -> Result<(), String> {
         let run = SingleGenerationTaskStage::persist_runtime_preparation(
             db,
-            &self.task_id,
-            &self.chapter_id,
-            &self.runtime_user_id,
+            &self.queued,
+            &self.runtime_input.chapter_id,
+            &self.runtime_input.user_id,
         )
         .await?;
         let outcome = SingleGenerationRuntimeOutcome {
             run,
-            enable_analysis: self.enable_analysis,
+            enable_analysis: self
+                .runtime_input
+                .execution_input
+                .compat_options
+                .enable_analysis(),
         };
         match self
             .runtime_input

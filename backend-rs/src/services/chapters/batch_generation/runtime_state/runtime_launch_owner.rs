@@ -188,11 +188,11 @@ pub(crate) async fn prepare_batch_generation_runtime_launch_input_from_request_r
 
 pub(crate) fn dispatch_batch_generation_runtime(
     db: DatabaseConnection,
-    task_id: String,
+    queued: super::QueuedGeneration,
     execution_input: BatchGenerationExecutionInput,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        BatchGenerationRuntimeLifecyclePlan::start(&db, &task_id, execution_input).await;
+        BatchGenerationRuntimeLifecyclePlan::start(&db, &queued, execution_input).await;
     })
 }
 

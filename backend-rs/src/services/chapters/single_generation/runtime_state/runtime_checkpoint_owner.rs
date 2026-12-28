@@ -1,3 +1,4 @@
+use crate::services::chapters::batch_generation::runtime_state::QueuedGeneration;
 use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::{NaiveDateTime, Utc};
 use sea_orm::{
@@ -266,15 +267,17 @@ impl SingleGenerationTaskStage {
 
     pub(crate) async fn persist_runtime_preparation(
         db: &DatabaseConnection,
-        task_id: &str,
+        queued: &QueuedGeneration,
         chapter_id: &str,
         user_id: &str,
     ) -> Result<SingleGenerationRun, String> {
         let txn = db.begin().await.map_err(|error| error.to_string())?;
+        let task_id = queued.task_id.as_str();
         let task = locked_task(&txn, task_id).await?;
         if task.status != ChapterTaskStatus::PENDING
             || task.user_id != user_id
             || task.current_chapter_id.as_deref() != Some(chapter_id)
+            || !queued.matches_snapshot(&txn).await?
         {
             return Err(STALE_RUN.to_owned());
         }

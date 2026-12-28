@@ -102,7 +102,7 @@ pub(crate) use self::runtime_persistence_owner::{
 pub(crate) use self::runtime_snapshot_owner::{
     build_batch_generation_runtime_snapshot_owner_contract, merge_batch_generation_runtime_state,
     persist_batch_generation_runtime_plan, upsert_batch_generation_runtime_snapshot,
-    BatchGenerationTaskPersistenceSeed, GenerationTaskWrite,
+    BatchGenerationTaskPersistenceSeed, GenerationTaskWrite, QueuedGeneration,
 };
 pub(crate) use self::selected_candidate_event_owner::{
     build_batch_generation_selected_candidate_event_owner_contract,

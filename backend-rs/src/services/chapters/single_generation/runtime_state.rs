@@ -403,14 +403,25 @@ mod tests {
         use SingleGenerationTaskStage as Stage;
         let task = || batch_generation_task::Entity::find_by_id("task-1").one(&db);
         let snapshot = || load_chapter_generation_snapshot(&db, "task-1");
-        let start = || Stage::persist_runtime_preparation(&db, "task-1", "chapter-1", "user-1");
-        build_task("pending")
-            .into_active_model()
-            .insert(&db)
-            .await
-            .unwrap();
+        let mut pending = build_task("pending");
+        pending.chapter_ids = json!([{"id":"chapter-1","chapter_number":1}]);
+        let (old, queued) =
+            crate::services::chapters::test_support::requeue_before_claim(&db, pending).await;
+        let start = || Stage::persist_runtime_preparation(&db, &queued, "chapter-1", "user-1");
+        let before = (task().await.unwrap(), snapshot().await.unwrap());
+        assert_eq!(
+            before.0.as_ref().unwrap().current_chapter_id.as_deref(),
+            Some("chapter-1")
+        );
         assert!(
-            Stage::persist_runtime_preparation(&db, "task-1", "chapter-1", "other")
+            Stage::persist_runtime_preparation(&db, &old, "chapter-1", "user-1")
+                .await
+                .is_err(),
+            "old single dispatch claimed a requeued task"
+        );
+        assert_eq!((task().await.unwrap(), snapshot().await.unwrap()), before);
+        assert!(
+            Stage::persist_runtime_preparation(&db, &queued, "chapter-1", "other")
                 .await
                 .is_err()
         );
@@ -843,7 +854,7 @@ mod tests {
 
         let lifecycle =
             SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config(
-                "task-gateway".to_string(),
+                crate::services::chapters::batch_generation::runtime_state::QueuedGeneration::for_test("task-gateway"),
                 runtime_input,
                 gateway_config.clone(),
             );
@@ -1178,14 +1189,17 @@ mod tests {
 
         let plan = SingleGenerationRuntimeLifecyclePlan::from_runtime_launch(
             "task-runtime".to_string(),
-            runtime_input.clone(),
+            runtime_input,
         );
 
-        assert_eq!(plan.task_id, "task-runtime");
-        assert_eq!(plan.chapter_id, "chapter-runtime");
-        assert_eq!(plan.runtime_user_id, "user-runtime");
-        assert!(!plan.enable_analysis);
-        assert_eq!(plan.runtime_input.chapter_id, runtime_input.chapter_id);
+        assert_eq!(plan.queued.task_id, "task-runtime");
+        assert_eq!(plan.runtime_input.chapter_id, "chapter-runtime");
+        assert_eq!(plan.runtime_input.user_id, "user-runtime");
+        assert!(!plan
+            .runtime_input
+            .execution_input
+            .compat_options
+            .enable_analysis());
     }
 
     #[tokio::test]

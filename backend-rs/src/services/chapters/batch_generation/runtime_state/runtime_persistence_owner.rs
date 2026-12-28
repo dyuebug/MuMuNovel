@@ -763,12 +763,13 @@ impl BatchGenerationRuntimePersistencePlan {
 
     pub(super) async fn claim(
         db: &DatabaseConnection,
-        task_id: &str,
+        queued: &super::QueuedGeneration,
         user_id: &str,
         total_chapters: i32,
     ) -> Result<CooperativeCancellationRegistration, String> {
+        let task_id = queued.task_id.as_str();
         let transaction = Self::preparing(total_chapters)
-            .write_checkpoint(db, task_id, Some(user_id))
+            .write_checkpoint(db, task_id, Some((queued, user_id)))
             .await?;
         // 仍持有任务写锁。重复派发不能抢占令牌，取消命令也不会漏掉刚领取的执行者。
         let registration = global_cooperative_cancellation_registry()
@@ -797,7 +798,7 @@ impl BatchGenerationRuntimePersistencePlan {
         self,
         db: &DatabaseConnection,
         task_id: &str,
-        expected_user_id: Option<&str>,
+        claim: Option<(&super::QueuedGeneration, &str)>,
     ) -> Result<DatabaseTransaction, String> {
         let transaction = db.begin().await.map_err(|error| error.to_string())?;
         let task_model = batch_generation_task::Entity::find_by_id(task_id)
@@ -813,10 +814,14 @@ impl BatchGenerationRuntimePersistencePlan {
         if !ChapterTaskStatus::ACTIVE.contains(&task_model.status.as_str()) {
             return Err(TERMINAL.into());
         }
-        if expected_user_id.is_some_and(|id| task_model.user_id != id)
-            || !self.accepts_task(&task_model)
-        {
+        if !self.accepts_task(&task_model) {
             return Err(super::chapter_commit::STALE.into());
+        }
+        if self.task_stage == BatchGenerationTaskStage::Preparing {
+            let (queued, user_id) = claim.ok_or(super::chapter_commit::STALE)?;
+            if task_model.user_id != user_id || !queued.matches_snapshot(&transaction).await? {
+                return Err(super::chapter_commit::STALE.into());
+            }
         }
         let recorded_at = Utc::now();
         let now = if matches!(self.task_stage, BatchGenerationTaskStage::Preparing) {

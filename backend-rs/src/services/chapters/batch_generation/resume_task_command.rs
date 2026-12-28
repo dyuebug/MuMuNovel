@@ -1478,9 +1478,7 @@ mod tests {
                 command_state.resolve_reset_semantics(),
                 checkpoint,
             );
-        let payload = reset_persistence_plan
-            .clone()
-            .into_resume_response_payload(&command_state);
+        let payload = reset_persistence_plan.resume_response_payload(&command_state);
 
         assert_eq!(payload["message"], "Task resumed and queued");
         assert_eq!(payload["batch_id"], "task-1");
@@ -1570,9 +1568,7 @@ mod tests {
                 }),
             );
 
-        let payload = reset_persistence_plan
-            .clone()
-            .into_resume_response_payload(&command_state);
+        let payload = reset_persistence_plan.resume_response_payload(&command_state);
 
         assert_eq!(payload["status"], "pending");
         assert_eq!(payload["completed_chapters"], 0);

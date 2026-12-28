@@ -1,5 +1,7 @@
 pub(crate) use crate::services::chapters::batch_generation::runtime_state::BatchGenerationTaskPersistenceSeed as SingleGenerationTaskPersistenceSeed;
-use crate::services::chapters::batch_generation::runtime_state::GenerationTaskWrite;
+use crate::services::chapters::batch_generation::runtime_state::{
+    GenerationTaskWrite, QueuedGeneration,
+};
 use sea_orm::DatabaseConnection;
 use serde_json::{json, Value};
 
@@ -259,7 +261,7 @@ impl SingleGenerationStartupSnapshotPlan {
         db: &DatabaseConnection,
         task_id: &str,
         task: batch_generation_task::ActiveModel,
-    ) -> Result<(), crate::tasks::batch_capacity::AdmissionError> {
+    ) -> Result<QueuedGeneration, crate::tasks::batch_capacity::AdmissionError> {
         GenerationTaskWrite::Create
             .persist(db, task_id, task, self.runtime_state)
             .await
@@ -332,7 +334,7 @@ impl SingleGenerationBackgroundLaunchPersistenceDispatchPlan {
             runtime_input,
         } = self;
 
-        startup_snapshot_plan
+        let queued = startup_snapshot_plan
             .persist(db, &task_id, task)
             .await
             .map_err(|err| {
@@ -342,7 +344,7 @@ impl SingleGenerationBackgroundLaunchPersistenceDispatchPlan {
                 )
             })?;
         let launch = SingleGenerationRuntimeLifecyclePlan::from_runtime_launch_with_gateway_config(
-            task_id,
+            queued,
             runtime_input,
             candidate_gateway_config,
         );

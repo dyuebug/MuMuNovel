@@ -318,7 +318,7 @@ impl BatchGenerationCreateLaunchPersistencePlan {
         let task_id = task_seed.id.clone();
         let task = task_seed.into_active_model(now);
 
-        startup_snapshot_plan
+        let queued = startup_snapshot_plan
             .persist(db, &task_id, task)
             .await
             .map_err(|err| {
@@ -327,7 +327,7 @@ impl BatchGenerationCreateLaunchPersistencePlan {
                     CreateBatchGenerationWriteWorkflowError::Internal,
                 )
             })?;
-        dispatch_batch_generation_runtime(db.clone(), task_id, runtime_input);
+        dispatch_batch_generation_runtime(db.clone(), queued, runtime_input);
 
         Ok(response_payload)
     }

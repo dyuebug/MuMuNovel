@@ -1,4 +1,5 @@
 //! 每次构造独立样本。业务参数与断言由调用方控制。
+use super::batch_generation::runtime_state::QueuedGeneration;
 use crate::models::{batch_generation_snapshot, batch_generation_task, chapter};
 use crate::services::{
     chapters::generation::execution_contract::{
@@ -32,6 +33,52 @@ pub(super) async fn create_task_tables(db: &DatabaseConnection) {
             .await
             .expect("create task fixture");
     }
+}
+
+/// 让第一次派发一直延迟到同一用户取消并恢复原任务后，不依赖睡眠或时间差。
+pub(super) async fn requeue_before_claim(
+    db: &DatabaseConnection,
+    task: batch_generation_task::Model,
+) -> (QueuedGeneration, QueuedGeneration) {
+    use super::batch_generation::runtime_state::{
+        cancel_owned_batch_generation_runtime_command, BatchGenerationResumeResetPersistencePlan,
+        GenerationTaskWrite, ResumeBatchGenerationCommandState,
+    };
+    use super::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
+    use sea_orm::EntityTrait;
+    let id = task.id.clone();
+    let user = task.user_id.clone();
+    let old = GenerationTaskWrite::Create
+        .persist(db, &id, task.into(), json!({"phase":"pending"}))
+        .await
+        .unwrap();
+    let response = cancel_owned_batch_generation_runtime_command(db, &id, &user)
+        .await
+        .unwrap();
+    assert_eq!(response["status"], "cancelled");
+    assert!(response["checkpoint"]
+        .get("generation_dispatch_id")
+        .is_none());
+    let cancelled = batch_generation_task::Entity::find_by_id(&id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot = load_chapter_generation_snapshot(db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let current =
+        BatchGenerationResumeResetPersistencePlan::from_resume_task_with_existing_runtime_state(
+            &ResumeBatchGenerationCommandState::from_task(&cancelled),
+            None,
+            snapshot.workflow_runtime_state,
+        )
+        .persist(db)
+        .await
+        .unwrap();
+    assert_ne!(old, current);
+    (old, current)
 }
 
 pub(super) async fn seed_resume_settings(db: &DatabaseConnection, user_id: &str) {

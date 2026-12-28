@@ -1,11 +1,14 @@
 use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::Utc;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::batch_generation::read_context::{
-    load_owned_task, LoadOwnedBatchGenerationTaskError,
+    owned_task_query, LoadOwnedBatchGenerationTaskError,
 };
 use crate::services::chapters::batch_generation::task_payload_base::{
     batch_generation_task_type, build_batch_generation_command_summary_payload,
@@ -35,8 +38,8 @@ use super::{
     merge_batch_generation_runtime_state, upsert_batch_generation_runtime_snapshot,
     BatchGenerationExecutionInput, BatchGenerationResumeTaskResetMutationPlan,
     BatchGenerationSnapshotStage, BatchGenerationStepProgress, BatchGenerationTaskStage,
-    BatchGenerationTaskStageMutation, GenerationTaskWrite, ResumeBatchGenerationCommandState,
-    ResumeResetSemantics,
+    BatchGenerationTaskStageMutation, GenerationTaskWrite, QueuedGeneration,
+    ResumeBatchGenerationCommandState, ResumeResetSemantics,
 };
 
 pub(crate) fn build_batch_generation_startup_and_command_projection_owner_contract() -> Value {
@@ -304,7 +307,7 @@ impl BatchGenerationQueuedSnapshotPlan {
         db: &DatabaseConnection,
         task_id: &str,
         task: batch_generation_task::ActiveModel,
-    ) -> Result<(), crate::tasks::batch_capacity::AdmissionError> {
+    ) -> Result<QueuedGeneration, crate::tasks::batch_capacity::AdmissionError> {
         GenerationTaskWrite::Create
             .persist(db, task_id, task, self.runtime_state)
             .await
@@ -462,10 +465,9 @@ impl<'a> BatchGenerationCancelledPersistencePlan<'a> {
         Value::Object(payload)
     }
 
-    pub(crate) async fn persist(self, db: &DatabaseConnection) -> Result<Value, String> {
+    pub(super) async fn persist(self, transaction: DatabaseTransaction) -> Result<Value, String> {
         use batch_generation_task::Column;
         let task = self.task;
-        let transaction = db.begin().await.map_err(|error| error.to_string())?;
         let mut changes = batch_generation_task::ActiveModel::default();
         BatchGenerationTaskStage::Cancelled.apply_to_active_model(
             &mut changes,
@@ -567,12 +569,23 @@ pub(crate) async fn cancel_owned_batch_generation_runtime_command(
     batch_id: &str,
     user_id: &str,
 ) -> Result<Value, CancelBatchGenerationTaskCommandError> {
-    let task = load_owned_task(db, batch_id, user_id)
+    use CancelBatchGenerationTaskCommandError::Task;
+    let storage_error = |error: sea_orm::DbErr| {
+        Task(LoadOwnedBatchGenerationTaskError::Internal(
+            error.to_string(),
+        ))
+    };
+    // 在读取待取消轮次时就锁定任务，避免 pending 经取消和恢复变回 pending。
+    let transaction = db.begin().await.map_err(storage_error)?;
+    let task = owned_task_query(batch_id, user_id)
+        .lock_exclusive()
+        .one(&transaction)
         .await
-        .map_err(CancelBatchGenerationTaskCommandError::Task)?;
+        .map_err(storage_error)?
+        .ok_or(Task(LoadOwnedBatchGenerationTaskError::TaskNotFound))?;
     prepare_batch_generation_cancel_persistence_plan(&task)
         .map_err(map_prepare_batch_generation_cancel_persistence_error)?
-        .persist(db)
+        .persist(transaction)
         .await
         .map_err(CancelBatchGenerationTaskCommandError::Domain)
 }
@@ -706,8 +719,8 @@ impl BatchGenerationResumeResetPersistencePlan {
             })
     }
 
-    pub(crate) fn into_resume_response_payload(
-        self,
+    pub(crate) fn resume_response_payload(
+        &self,
         command_state: &ResumeBatchGenerationCommandState,
     ) -> Value {
         let task_kind = command_state.task_kind();
@@ -795,7 +808,7 @@ impl BatchGenerationResumeResetPersistencePlan {
     pub(crate) async fn persist(
         self,
         db: &DatabaseConnection,
-    ) -> Result<(), crate::tasks::batch_capacity::AdmissionError> {
+    ) -> Result<QueuedGeneration, crate::tasks::batch_capacity::AdmissionError> {
         let mut active = batch_generation_task::ActiveModel::default();
         self.task_reset_plan
             .apply_to_active_model(&mut active, Utc::now().naive_utc());

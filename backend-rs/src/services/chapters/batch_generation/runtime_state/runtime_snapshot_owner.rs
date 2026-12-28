@@ -179,6 +179,43 @@ impl BatchGenerationTaskPersistenceSeed {
     }
 }
 
+/// 同一任务恢复后会再次进入 pending。只有本次入队提交的派发才能领取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedGeneration {
+    pub(crate) task_id: String,
+    dispatch_id: String,
+}
+
+impl QueuedGeneration {
+    pub(crate) const KEY: &'static str = "generation_dispatch_id";
+
+    fn new(task_id: &str) -> Self {
+        Self {
+            task_id: task_id.to_owned(),
+            dispatch_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(task_id: &str) -> Self {
+        Self::new(task_id)
+    }
+
+    // 先锁任务，与取消和恢复保持相同的锁顺序。
+    pub(crate) async fn matches_snapshot(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+    ) -> Result<bool, String> {
+        let snapshot = super::load_chapter_generation_snapshot(txn, &self.task_id).await?;
+        Ok(snapshot
+            .as_ref()
+            .and_then(|row| row.workflow_runtime_state.as_ref())
+            .and_then(|state| state.get(Self::KEY))
+            .and_then(Value::as_str)
+            == Some(self.dispatch_id.as_str()))
+    }
+}
+
 /// 单章和批量共用排队事务。创建合并初始快照，恢复仅替换通过版本检查的快照。
 pub(crate) enum GenerationTaskWrite {
     Create,
@@ -194,8 +231,8 @@ impl GenerationTaskWrite {
         db: &DatabaseConnection,
         task_id: &str,
         active: batch_generation_task::ActiveModel,
-        runtime_state: Value,
-    ) -> Result<(), AdmissionError> {
+        mut runtime_state: Value,
+    ) -> Result<QueuedGeneration, AdmissionError> {
         use batch_generation_task::Column;
         let txn = db.begin().await?;
         let mode = match self {
@@ -226,6 +263,11 @@ impl GenerationTaskWrite {
             }
         };
         batch_capacity::check(&txn, task_id).await?;
+        let queued = QueuedGeneration::new(task_id);
+        runtime_state
+            .as_object_mut()
+            .ok_or("Invalid generation queue snapshot")?
+            .insert(QueuedGeneration::KEY.into(), json!(queued.dispatch_id));
         persist_chapter_generation_runtime_snapshot(
             &txn,
             task_id,
@@ -235,6 +277,6 @@ impl GenerationTaskWrite {
         )
         .await?;
         txn.commit().await?;
-        Ok(())
+        Ok(queued)
     }
 }
