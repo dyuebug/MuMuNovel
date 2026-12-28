@@ -6,7 +6,7 @@ use crate::services::chapters::generation::runtime::story_repair_quality_context
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::single_generation::prepare::check_chapter_generation_prerequisites;
 
-use super::chapter_commit::ChapterAttempt;
+use super::chapter_commit::{AnalysisAttemptKey, ChapterAttempt};
 use super::follow_up_analysis_owner::{FollowUpAnalysisError, MAX_ANALYSIS_ATTEMPTS};
 use super::{
     build_batch_generation_selected_candidate_event_snapshot, load_chapter_generation_snapshot,
@@ -335,8 +335,8 @@ impl PreparedBatchGenerationStepExecution {
                 tracing::warn!(task_id, "分析检查点未提交，停止推进");
                 return Ok(Driver(Stop));
             }
-            Err(FollowUpAnalysisError::Analysis(error)) => {
-                BatchGenerationPostAnalysisTerminalPlan::on_failure(chapter, progress, error)
+            Err(FollowUpAnalysisError::Analysis { message, key }) => {
+                BatchGenerationPostAnalysisTerminalPlan::on_failure(chapter, progress, message, key)
             }
         };
         Ok(terminal.execute(db, task_id, attempt.retry).await)
@@ -655,6 +655,7 @@ pub(crate) enum BatchGenerationPostAnalysisTerminalOutcome {
     },
     Failure {
         analysis_error: String,
+        key: AnalysisAttemptKey,
     },
 }
 
@@ -684,11 +685,15 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         chapter_model: &chapter::Model,
         progress: &BatchGenerationStepProgress,
         analysis_error: String,
+        key: AnalysisAttemptKey,
     ) -> Self {
         Self {
             chapter_model: chapter_model.clone(),
             progress: progress.clone(),
-            outcome: BatchGenerationPostAnalysisTerminalOutcome::Failure { analysis_error },
+            outcome: BatchGenerationPostAnalysisTerminalOutcome::Failure {
+                analysis_error,
+                key,
+            },
         }
     }
 
@@ -702,9 +707,12 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             BatchGenerationPostAnalysisTerminalOutcome::Success {
                 current_quality_runtime_state,
             } => current_quality_runtime_state.as_ref(),
-            BatchGenerationPostAnalysisTerminalOutcome::Failure { analysis_error } => {
+            BatchGenerationPostAnalysisTerminalOutcome::Failure {
+                analysis_error,
+                key,
+            } => {
                 return self
-                    .fail_after_analysis(db, task_id, retry_count, analysis_error)
+                    .fail_after_analysis(db, task_id, retry_count, analysis_error, key)
                     .await;
             }
         };
@@ -771,6 +779,7 @@ impl BatchGenerationPostAnalysisTerminalPlan {
         task_id: &str,
         retry_count: i32,
         analysis_error: &str,
+        key: &AnalysisAttemptKey,
     ) -> BatchGenerationAttemptProgression {
         let mut failure = BatchGenerationRuntimePersistencePlan::failed(
             BatchGenerationFailedChapterContext::new(
@@ -796,7 +805,22 @@ impl BatchGenerationPostAnalysisTerminalPlan {
             "analysis_retry_count": MAX_ANALYSIS_ATTEMPTS,
             "analysis_max_retries": MAX_ANALYSIS_ATTEMPTS,
         }));
-        persist_batch_generation_runtime_plan(db, task_id, failure).await;
+        let changed = BatchGenerationStepFailureContext::from_chapter(
+            &self.chapter_model,
+            &self.progress,
+            retry_count,
+            super::chapter_commit::CHANGED,
+        );
+        if analysis_error == super::chapter_commit::CHANGED {
+            failure = changed.failure_plan(BatchGenerationFailureKind::GenerationError);
+        }
+        if failure
+            .persist_analysis_failure(db, task_id, key, changed)
+            .await
+            .is_err()
+        {
+            tracing::warn!(task_id, "分析失败检查点未提交，停止推进");
+        }
         BatchGenerationAttemptProgression::Driver(BatchGenerationRuntimeDriverProgression::Stop)
     }
 

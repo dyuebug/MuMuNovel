@@ -1,3 +1,4 @@
+use super::chapter_commit::AnalysisAttemptKey;
 use super::follow_up_analysis_owner::AnalysisStart;
 use super::{
     batch_generation_retry_backoff_seconds, build_batch_generation_attempt_input_owner_contract,
@@ -3317,6 +3318,31 @@ async fn seed_cancel_runtime_owner_fixture(
     task
 }
 
+fn analysis_key(task_id: Option<&str>, retry_count: i32) -> AnalysisAttemptKey {
+    AnalysisAttemptKey {
+        task_id: task_id.map(str::to_owned),
+        retry_count,
+    }
+}
+
+async fn seed_direct_analysis_checkpoint(
+    db: &DatabaseConnection,
+    task: &batch_generation_task::Model,
+    retry: i32,
+) {
+    let generated = GeneratedChapterResult {
+        chapter_id: task.current_chapter_id.clone().unwrap(),
+        chapter_number: task.current_chapter_number.unwrap(),
+        ..Default::default()
+    };
+    let start = super::BatchGenerationAnalysisStartedPersistencePlan::from_generated_result(
+        None, &generated, retry,
+    );
+    super::upsert_batch_generation_runtime_snapshot(db, &task.id, start.started_snapshot)
+        .await
+        .unwrap();
+}
+
 fn attempt_for_task(
     task: &batch_generation_task::Model,
 ) -> super::chapter_commit::ChapterAttempt<'_> {
@@ -3374,13 +3400,15 @@ async fn assert_retry_backoff_stops(db: &DatabaseConnection) {
         let attempt = attempt_for_task(&task);
         let wait = async {
             if scenario == "analysis" {
+                seed_direct_analysis_checkpoint(db, &task, 1).await;
                 let plan = super::BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
                     3,
                     "timeout".into(),
                     1,
                 );
                 assert!(matches!(
-                    plan.persist_and_resolve(db, &attempt).await,
+                    plan.persist_and_resolve(db, &attempt, analysis_key(None, 1))
+                        .await,
                     Err(FollowUpAnalysisError::Checkpoint)
                 ));
                 return;
@@ -3799,7 +3827,12 @@ async fn assert_superseded_analysis_rejected(db: &DatabaseConnection) {
     chapter.id = attempt.chapter_id.into();
     let progress = BatchGenerationStepProgress::new(1, 3);
     for late in [
-        BatchGenerationPostAnalysisTerminalPlan::on_failure(&chapter, &progress, "late".into()),
+        BatchGenerationPostAnalysisTerminalPlan::on_failure(
+            &chapter,
+            &progress,
+            "late".into(),
+            analysis_key(None, 2),
+        ),
         BatchGenerationPostAnalysisTerminalPlan::on_success(&chapter, &progress, None),
     ] {
         late.execute(db, id, 0).await;
@@ -3854,6 +3887,7 @@ async fn assert_late_steps_rejected(db: &DatabaseConnection) {
         &chapter,
         &BatchGenerationStepProgress::new(1, 3),
         "late analysis".into(),
+        analysis_key(None, 2),
     );
     success.clone().persist(db, id).await.unwrap();
     chapter.id = "chapter-cancel-4".into();
@@ -5051,7 +5085,8 @@ async fn should_build_batch_generation_analysis_started_persistence_plan_without
 async fn rejected_terminal_update_preserves_the_running_snapshot() {
     let db = crate::services::chapters::test_support::task_db().await;
     let id = "terminal-failure";
-    seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    seed_direct_analysis_checkpoint(&db, &task, 2).await;
     let snapshot = || super::load_chapter_generation_snapshot(&db, id);
     let before = snapshot().await.unwrap().unwrap();
     db.execute_unprepared(
@@ -5068,6 +5103,7 @@ async fn rejected_terminal_update_preserves_the_running_snapshot() {
         &chapter,
         &progress,
         "analysis failed".into(),
+        analysis_key(None, 2),
     );
     let result = failure.clone().execute(&db, id, 0).await;
     assert_eq!(
@@ -5080,7 +5116,8 @@ async fn rejected_terminal_update_preserves_the_running_snapshot() {
 
     // 同一份失败计划在正常数据库中同时提交诊断和终态。
     let healthy = crate::services::chapters::test_support::task_db().await;
-    seed_cancel_runtime_owner_fixture(&healthy, id, "user-1").await;
+    let task = seed_cancel_runtime_owner_fixture(&healthy, id, "user-1").await;
+    seed_direct_analysis_checkpoint(&healthy, &task, 2).await;
     failure.execute(&healthy, id, 0).await;
     let task = batch_generation_task::Entity::find_by_id(id)
         .one(&healthy)
@@ -5105,6 +5142,7 @@ async fn analysis_checkpoint_failure_cannot_publish_partial_quality_or_retry() {
     let db = crate::services::chapters::test_support::task_db().await;
     let id = "analysis-write-failure";
     let task = seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    seed_direct_analysis_checkpoint(&db, &task, 0).await;
     let snapshot = || super::load_chapter_generation_snapshot(&db, id);
     let before = snapshot().await.unwrap().unwrap();
     db.execute_unprepared(
@@ -5125,7 +5163,7 @@ async fn analysis_checkpoint_failure_cannot_publish_partial_quality_or_retry() {
         0,
     );
     assert!(retry
-        .persist_and_resolve(&db, &attempt_for_task(&task))
+        .persist_and_resolve(&db, &attempt_for_task(&task), analysis_key(None, 0))
         .await
         .is_err());
     assert_eq!(snapshot().await.unwrap().unwrap(), before);
@@ -5353,7 +5391,7 @@ async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! 
     };
     use crate::services::chapters::content_digest::chapter_content_digest;
     use sea_orm::TransactionTrait;
-    let (task, plan, chapter, child) = seed_analysis_result(db).await;
+    let (task, plan, chapter, child) = seed_analysis_result(db, 2).await;
     let task = seed_analysis_resume(db, task).await;
     let attempt = attempt_for_task(&task);
     let payload = json!({"scores":{"overall":9.5,"pacing":9.5,"engagement":9.5}});
@@ -5389,7 +5427,7 @@ async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! 
             db,
             &attempt,
             &plan.generated_result,
-            plan.analysis_retry_count,
+            analysis_key(Some(&child.id), plan.analysis_retry_count),
             Ok(result),
         )
         .await
@@ -5744,6 +5782,7 @@ async fn batch_quality_projections_preserve_thresholds_and_history_shape() {
 
 async fn seed_analysis_result(
     db: &DatabaseConnection,
+    retry_count: i32,
 ) -> (
     batch_generation_task::Model,
     BatchGenerationAnalysisAttemptPlan,
@@ -5770,7 +5809,7 @@ async fn seed_analysis_result(
         .unwrap();
     plan.generated_result.content = chapter.content.clone().unwrap();
     plan.generated_result.content_applied = true;
-    plan.analysis_retry_count = 2;
+    plan.analysis_retry_count = retry_count;
     plan.generated_result.chapter_status = chapter.status.clone();
     plan.generated_result = crate::services::chapters::generation::history_persistence::persistence_owner::persist_generation_attempt(
         db, &chapter, "prompt".into(), plan.generated_result, None, None, GenerationAttempt::Batch(&attempt)
@@ -5780,6 +5819,20 @@ async fn seed_analysis_result(
         .await
         .unwrap()
         .unwrap();
+    if retry_count > 0 {
+        // 模拟上一轮分析失败已提交的退避检查点。
+        super::upsert_batch_generation_runtime_snapshot(
+            db,
+            &task.id,
+            json!({
+                "last_event": "analysis_retry",
+                "analysis_retry_count": plan.analysis_retry_count,
+                "analysis_started_chapter_id": chapter.id,
+            }),
+        )
+        .await
+        .unwrap();
+    }
     let AnalysisStart::Run(Some(prepared)) = plan.persist_started(db, &attempt).await.unwrap()
     else {
         panic!("expected prepared analysis");
@@ -5794,6 +5847,192 @@ async fn seed_analysis_result(
     child.started_at = Set(Some(chrono::Utc::now().naive_utc()));
     let child = child.update(db).await.unwrap();
     (task, plan, chapter, child)
+}
+
+#[tokio::test]
+async fn batch_analysis_late_retry_preserves_newer_attempt() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, _, child) = seed_analysis_result(&db, 2).await;
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    let result = BatchGenerationAnalysisAttemptPlan::resolve_result(
+        &db,
+        &attempt_for_task(&task),
+        &plan.generated_result,
+        analysis_key(Some(&child.id), 1),
+        Err("late timeout".into()),
+    )
+    .await;
+    assert_eq!(snapshot().await.unwrap(), before);
+    assert!(matches!(
+        result,
+        Err(super::follow_up_analysis_owner::FollowUpAnalysisError::Checkpoint)
+    ));
+}
+
+#[tokio::test]
+async fn batch_analysis_late_failure_preserves_committed_result() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, _plan, chapter, child) = seed_analysis_result(&db, 2).await;
+    let failure = BatchGenerationPostAnalysisTerminalPlan::on_failure(
+        &chapter,
+        &BatchGenerationStepProgress::new(task.completed_chapters, task.total_chapters),
+        "late timeout".into(),
+        analysis_key(Some(&child.id), 2),
+    );
+    save_test_analysis(&db, &attempt_for_task(&task), &chapter, &child.id)
+        .await
+        .unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    failure
+        .execute(&db, &task.id, task.current_retry_count)
+        .await;
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(&task.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap(),
+        task
+    );
+    assert_eq!(snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn batch_analysis_duplicate_retry_cannot_replace_running_child() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, _, _) = seed_analysis_result(&db, 2).await;
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    let duplicate = plan.persist_started(&db, &attempt_for_task(&task)).await;
+    assert!(duplicate.is_err());
+    assert_eq!(snapshot().await.unwrap(), before);
+    assert_eq!(
+        crate::models::analysis_task::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn batch_analysis_failure_checks_identity_before_reporting_content_conflict() {
+    use super::chapter_commit::{CHANGED, KEY, STALE};
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db, 2).await;
+    let attempt = attempt_for_task(&task);
+    let mut edited: chapter::ActiveModel = chapter.clone().into();
+    edited.updated_at = Set(Some(
+        chapter.updated_at.unwrap() + chrono::Duration::seconds(1),
+    ));
+    let edited = edited.update(&db).await.unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    let fail = |id: Option<&str>| {
+        BatchGenerationPostAnalysisTerminalPlan::on_failure(
+            &chapter,
+            &BatchGenerationStepProgress::new(task.completed_chapters, task.total_chapters),
+            "timeout".into(),
+            analysis_key(id, plan.analysis_retry_count),
+        )
+    };
+    for id in [None, Some("previous-child")] {
+        fail(id)
+            .execute(&db, &task.id, task.current_retry_count)
+            .await;
+        assert_eq!(snapshot().await.unwrap(), before);
+    }
+    let mut outdated = chapter.clone();
+    outdated.content = Some("旧回调的正文".into());
+    assert_eq!(
+        save_test_analysis(&db, &attempt, &outdated, "previous-child")
+            .await
+            .unwrap_err(),
+        STALE
+    );
+    fail(Some(&child.id))
+        .execute(&db, &task.id, task.current_retry_count)
+        .await;
+    let failed = batch_generation_task::Entity::find_by_id(&task.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.failed_chapters[0]["error"], CHANGED);
+    assert_eq!(failed.current_retry_count, task.current_retry_count);
+    let state = snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow_runtime_state
+        .unwrap();
+    assert_eq!(
+        state[KEY],
+        before.unwrap().workflow_runtime_state.unwrap()[KEY]
+    );
+    assert_eq!(
+        chapter::Entity::find_by_id(&chapter.id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(edited)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn postgres_batch_analysis_failure_waits_for_result_commit() {
+    use crate::services::chapters::analysis::runtime::persistence_owner::write_chapter_analysis_result;
+    use crate::services::chapters::content_digest::chapter_content_digest;
+    use sea_orm::TransactionTrait;
+    use tokio::time::{timeout, Duration};
+
+    let db = Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    crate::services::chapters::test_support::create_task_tables(&db).await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db, 2).await;
+    let attempt = attempt_for_task(&task);
+    let result = db.begin().await.unwrap();
+    write_chapter_analysis_result(
+        &result,
+        &task.user_id,
+        &chapter,
+        &child.id,
+        &chapter_content_digest(chapter.content.as_deref().unwrap()),
+        &json!({"scores":{"overall":7.5}}),
+        GenerationAttempt::Batch(&attempt),
+    )
+    .await
+    .unwrap();
+    let failure = BatchGenerationPostAnalysisTerminalPlan::on_failure(
+        &chapter,
+        &BatchGenerationStepProgress::new(task.completed_chapters, task.total_chapters),
+        "late timeout".into(),
+        analysis_key(Some(&child.id), plan.analysis_retry_count),
+    )
+    .execute(&db, &task.id, task.current_retry_count);
+    tokio::pin!(failure);
+    assert!(timeout(Duration::from_millis(250), &mut failure)
+        .await
+        .is_err());
+    result.commit().await.unwrap();
+    timeout(Duration::from_secs(5), failure).await.unwrap();
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(&task.id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(task.clone())
+    );
+    assert!(matches!(
+        plan.persist_started(&db, &attempt).await.unwrap(),
+        AnalysisStart::Restored(_)
+    ));
 }
 
 async fn save_test_analysis(
@@ -5820,7 +6059,7 @@ async fn save_test_analysis(
 async fn batch_analysis_rejects_stale_attempt_and_rolls_back_link_failure() {
     use crate::models::{analysis_task, plot_analysis, story_memory};
     let db = crate::services::chapters::test_support::task_db().await;
-    let (task, plan, chapter, child) = seed_analysis_result(&db).await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db, 2).await;
     let mut attempt = attempt_for_task(&task);
     let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
     let before = snapshot().await.unwrap();
@@ -5872,11 +6111,12 @@ async fn batch_analysis_rejects_stale_attempt_and_rolls_back_link_failure() {
             &db,
             &attempt,
             &plan.generated_result,
-            plan.analysis_retry_count,
+            analysis_key(Some(&child.id), plan.analysis_retry_count),
             result,
         )
         .await,
-        Err(super::follow_up_analysis_owner::FollowUpAnalysisError::Changed)
+        Err(super::follow_up_analysis_owner::FollowUpAnalysisError::Analysis { message, key })
+            if message == super::chapter_commit::CHANGED && key == analysis_key(Some(&child.id), plan.analysis_retry_count)
     ));
     assert!(matches!(
         plan.persist_started(&db, &attempt).await,
@@ -5889,7 +6129,7 @@ async fn batch_analysis_rejects_stale_attempt_and_rolls_back_link_failure() {
 async fn batch_analysis_rejects_same_text_revision_before_writing() {
     use crate::models::{analysis_task, generation_history, plot_analysis};
     let db = crate::services::chapters::test_support::task_db().await;
-    let (task, plan, chapter, child) = seed_analysis_result(&db).await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db, 2).await;
     let attempt = attempt_for_task(&task);
     let history = generation_history::Entity::find().one(&db).await.unwrap();
     let mut changed: chapter::ActiveModel = chapter.clone().into();
@@ -5932,7 +6172,7 @@ async fn broken_analysis_link_is_rejected_before_requeue() {
         PrepareOwnedBatchGenerationResumeError, ResumeBatchGenerationDomainError,
     };
     let db = crate::services::chapters::test_support::task_db().await;
-    let (task, _, chapter, child) = seed_analysis_result(&db).await;
+    let (task, _, chapter, child) = seed_analysis_result(&db, 2).await;
     let task = seed_analysis_resume(&db, task).await;
     save_test_analysis(&db, &attempt_for_task(&task), &chapter, &child.id)
         .await
@@ -6047,7 +6287,7 @@ async fn batch_analysis_never_replays_or_accepts_a_broken_result_link() {
     use super::chapter_commit::KEY;
     use crate::models::{analysis_task, plot_analysis};
     let db = crate::services::chapters::test_support::task_db().await;
-    let (task, plan, chapter, child) = seed_analysis_result(&db).await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db, 2).await;
     let attempt = attempt_for_task(&task);
     let result = save_test_analysis(&db, &attempt, &chapter, &child.id)
         .await
@@ -6095,7 +6335,7 @@ async fn batch_analysis_never_replays_or_accepts_a_broken_result_link() {
         &db,
         &attempt,
         &plan.generated_result,
-        2,
+        analysis_key(Some(&child.id), 2),
         Ok(result)
     )
     .await
@@ -6133,7 +6373,7 @@ async fn postgres_batch_terminal_waits_for_same_text_edit() {
         .await
         .unwrap();
     crate::services::chapters::test_support::create_task_tables(&db).await;
-    let (task, plan, chapter, child) = seed_analysis_result(&db).await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db, 2).await;
     let attempt = attempt_for_task(&task);
     let result = save_test_analysis(&db, &attempt, &chapter, &child.id)
         .await
@@ -6142,7 +6382,7 @@ async fn postgres_batch_terminal_waits_for_same_text_edit() {
         &db,
         &attempt,
         &plan.generated_result,
-        plan.analysis_retry_count,
+        analysis_key(Some(&child.id), plan.analysis_retry_count),
         Ok(result),
     )
     .await
@@ -6215,7 +6455,7 @@ async fn assert_analysis_result_recovery(db: &DatabaseConnection) {
     use super::chapter_commit::KEY;
     use crate::models::analysis_task;
     use crate::services::chapters::analysis::runtime::persistence_owner::build_plot_analysis_active_model;
-    let (task, mut plan, chapter, child) = seed_analysis_result(db).await;
+    let (task, mut plan, chapter, child) = seed_analysis_result(db, 2).await;
     let attempt = attempt_for_task(&task);
     let snapshot = || super::load_chapter_generation_snapshot(db, &task.id);
     use crate::models::generation_history;
@@ -6263,7 +6503,7 @@ async fn assert_analysis_result_recovery(db: &DatabaseConnection) {
         db,
         &attempt,
         &plan.generated_result,
-        2,
+        analysis_key(Some(&child.id), 2),
         Ok(json!({"analysis":{"id":link["id"]}}))
     )
     .await
@@ -6274,7 +6514,7 @@ async fn assert_analysis_result_recovery(db: &DatabaseConnection) {
         db,
         &attempt,
         &plan.generated_result,
-        1,
+        analysis_key(Some(&child.id), 1),
         Ok(result.clone())
     )
     .await
@@ -6302,7 +6542,7 @@ async fn assert_analysis_result_recovery(db: &DatabaseConnection) {
             db,
             &attempt,
             &plan.generated_result,
-            2,
+            analysis_key(Some(&child.id), 2),
             Ok(result)
         )
         .await
@@ -6392,8 +6632,49 @@ async fn assert_analysis_result_recovery(db: &DatabaseConnection) {
 async fn batch_analysis_direct_fallback_links_and_publishes_without_a_child() {
     use super::chapter_commit::KEY;
     let db = crate::services::chapters::test_support::task_db().await;
-    let (task, plan, chapter, earlier_child) = seed_analysis_result(&db).await;
+    let (task, mut plan, chapter, earlier_child) = seed_analysis_result(&db, 0).await;
     let attempt = attempt_for_task(&task);
+    let super::BatchGenerationAnalysisRoutingPlan::Retry {
+        retry_snapshot,
+        next_retry_count,
+        ..
+    } = super::BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
+        chapter.chapter_number,
+        "timeout".into(),
+        0,
+    )
+    else {
+        panic!("expected retry")
+    };
+    let key = analysis_key(Some(&earlier_child.id), 0);
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    for wrong in [
+        analysis_key(None, 0),
+        analysis_key(Some("previous-child"), 0),
+    ] {
+        assert_eq!(
+            attempt
+                .persist_analysis_retry(&db, &wrong, retry_snapshot.clone())
+                .await,
+            Err(super::chapter_commit::STALE.into())
+        );
+        assert_eq!(snapshot().await.unwrap(), before);
+    }
+    attempt
+        .persist_analysis_retry(&db, &key, retry_snapshot.clone())
+        .await
+        .unwrap();
+    let retry = snapshot().await.unwrap();
+    assert_eq!(
+        attempt
+            .persist_analysis_retry(&db, &key, retry_snapshot)
+            .await,
+        Err(super::chapter_commit::STALE.into())
+    );
+    assert!(plan.persist_started(&db, &attempt).await.is_err());
+    assert_eq!(snapshot().await.unwrap(), retry);
+    plan.analysis_retry_count = next_retry_count;
     db.execute_unprepared(
         "CREATE TRIGGER reject_insert BEFORE INSERT ON analysis_tasks
          BEGIN SELECT RAISE(ABORT, 'force direct analysis'); END",
@@ -6412,7 +6693,7 @@ async fn batch_analysis_direct_fallback_links_and_publishes_without_a_child() {
         &db,
         &attempt,
         &plan.generated_result,
-        2,
+        analysis_key(None, next_retry_count),
         Ok(result),
     )
     .await
@@ -6474,7 +6755,7 @@ async fn batch_analysis_uses_its_own_result_even_after_a_newer_review() {
             &db,
             &attempt_for_task(&task),
             &generated,
-            0,
+            analysis_key(None, 0),
             Ok(invalid),
         )
         .await
@@ -6490,7 +6771,7 @@ async fn batch_analysis_uses_its_own_result_even_after_a_newer_review() {
         &db,
         &attempt_for_task(&task),
         &generated,
-        0,
+        analysis_key(None, 0),
         Ok(json!({"analysis":own})),
     )
     .await
@@ -6567,7 +6848,7 @@ async fn should_resolve_batch_generation_analysis_attempt_success_to_completed_o
         &db,
         &attempt_for_task(&task),
         &generated_result,
-        1,
+        analysis_key(None, 1),
         Ok(json!({"status": "completed"})),
     )
     .await
@@ -6589,9 +6870,9 @@ async fn should_resolve_batch_generation_analysis_attempt_success_to_completed_o
 #[tokio::test]
 async fn should_resolve_batch_generation_analysis_attempt_error_to_retry_owner() {
     let (db, task) = analysis_task_db().await;
-
+    seed_direct_analysis_checkpoint(&db, &task, 1).await;
     let generated_result = GeneratedChapterResult {
-        chapter_id: "chapter-3".to_string(),
+        chapter_id: task.current_chapter_id.clone().unwrap(),
         chapter_number: 3,
         title: "第三章".to_string(),
         content: "正文".to_string(),
@@ -6603,7 +6884,7 @@ async fn should_resolve_batch_generation_analysis_attempt_error_to_retry_owner()
         &db,
         &attempt_for_task(&task),
         &generated_result,
-        1,
+        analysis_key(None, 1),
         Err("analysis timeout".to_string()),
     )
     .await;
@@ -7206,13 +7487,15 @@ fn should_keep_batch_generation_post_analysis_terminal_plan_owner_contract() {
         &chapter_model,
         &progress,
         "章节分析失败".to_string(),
+        analysis_key(None, 2),
     );
     assert_eq!(failure_owner.chapter_model.id, "chapter-20-t");
     assert_eq!(failure_owner.progress, progress);
     assert_eq!(
         failure_owner.outcome,
         BatchGenerationPostAnalysisTerminalOutcome::Failure {
-            analysis_error: "章节分析失败".to_string()
+            analysis_error: "章节分析失败".to_string(),
+            key: analysis_key(None, 2)
         }
     );
 }

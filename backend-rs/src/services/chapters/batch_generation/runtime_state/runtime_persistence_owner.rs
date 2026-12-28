@@ -597,6 +597,16 @@ pub(crate) struct BatchGenerationRuntimePersistencePlan {
     pub(super) runtime_patch: Option<Value>,
 }
 
+// 每次迁移只接受与该操作对应的执行凭据。
+enum CheckpointGuard<'a> {
+    Running,
+    Claim(&'a super::QueuedGeneration, &'a str),
+    AnalysisFailure {
+        key: &'a super::chapter_commit::AnalysisAttemptKey,
+        changed: super::BatchGenerationStepFailureContext<'a>,
+    },
+}
+
 impl BatchGenerationRuntimePersistencePlan {
     pub(crate) fn preparing(total_chapters: i32) -> Self {
         Self {
@@ -769,7 +779,7 @@ impl BatchGenerationRuntimePersistencePlan {
     ) -> Result<CooperativeCancellationRegistration, String> {
         let task_id = queued.task_id.as_str();
         let transaction = Self::preparing(total_chapters)
-            .write_checkpoint(db, task_id, Some((queued, user_id)))
+            .write_checkpoint(db, task_id, CheckpointGuard::Claim(queued, user_id))
             .await?;
         // 仍持有任务写锁。重复派发不能抢占令牌，取消命令也不会漏掉刚领取的执行者。
         let registration = global_cooperative_cancellation_registry()
@@ -786,19 +796,37 @@ impl BatchGenerationRuntimePersistencePlan {
         db: &DatabaseConnection,
         task_id: &str,
     ) -> Result<(), String> {
-        self.write_checkpoint(db, task_id, None)
+        self.write_checkpoint(db, task_id, CheckpointGuard::Running)
             .await?
             .commit()
             .await
             .map_err(|error| error.to_string())
     }
 
-    // 返回尚未提交的事务，让领取和普通状态迁移各自在最后一步提交。
-    async fn write_checkpoint(
+    pub(super) async fn persist_analysis_failure(
         self,
         db: &DatabaseConnection,
         task_id: &str,
-        claim: Option<(&super::QueuedGeneration, &str)>,
+        key: &super::chapter_commit::AnalysisAttemptKey,
+        changed: super::BatchGenerationStepFailureContext<'_>,
+    ) -> Result<(), String> {
+        self.write_checkpoint(
+            db,
+            task_id,
+            CheckpointGuard::AnalysisFailure { key, changed },
+        )
+        .await?
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    // 返回尚未提交的事务，让领取和普通状态迁移各自在最后一步提交。
+    async fn write_checkpoint(
+        mut self,
+        db: &DatabaseConnection,
+        task_id: &str,
+        guard: CheckpointGuard<'_>,
     ) -> Result<DatabaseTransaction, String> {
         let transaction = db.begin().await.map_err(|error| error.to_string())?;
         let task_model = batch_generation_task::Entity::find_by_id(task_id)
@@ -817,10 +845,38 @@ impl BatchGenerationRuntimePersistencePlan {
         if !self.accepts_task(&task_model) {
             return Err(super::chapter_commit::STALE.into());
         }
-        if self.task_stage == BatchGenerationTaskStage::Preparing {
-            let (queued, user_id) = claim.ok_or(super::chapter_commit::STALE)?;
-            if task_model.user_id != user_id || !queued.matches_snapshot(&transaction).await? {
-                return Err(super::chapter_commit::STALE.into());
+        use super::chapter_commit::{ChapterAttempt, CHANGED, STALE};
+        match guard {
+            CheckpointGuard::Claim(queued, user_id) => {
+                if self.task_stage != BatchGenerationTaskStage::Preparing
+                    || task_model.user_id != user_id
+                    || !queued.matches_snapshot(&transaction).await?
+                {
+                    return Err(STALE.into());
+                }
+            }
+            CheckpointGuard::Running if self.task_stage == BatchGenerationTaskStage::Preparing => {
+                return Err(STALE.into());
+            }
+            CheckpointGuard::Running => {}
+            CheckpointGuard::AnalysisFailure { key, changed } => {
+                let chapter_id = self.current_chapter_id.as_deref().ok_or(STALE)?;
+                if self.task_stage != BatchGenerationTaskStage::Failed
+                    || task_model.current_chapter_id.as_deref() != Some(chapter_id)
+                {
+                    return Err(STALE.into());
+                }
+                let attempt = ChapterAttempt::from_task(&task_model, chapter_id);
+                match attempt
+                    .verify_analysis_failure(&transaction, &task_model.project_id, key)
+                    .await
+                {
+                    // 正文冲突与普通分析失败共用这次锁定，不能解锁后再覆盖新检查点。
+                    Err(error) if error == CHANGED => {
+                        self = changed.failure_plan(BatchGenerationFailureKind::GenerationError);
+                    }
+                    result => result?,
+                }
             }
         }
         let recorded_at = Utc::now();

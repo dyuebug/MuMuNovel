@@ -1,7 +1,7 @@
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
 use serde_json::{json, Value};
 
-use super::chapter_commit::{self, pending_commit};
+use super::chapter_commit::{self, pending_commit, AnalysisAttemptKey};
 use super::retry_routing_owner::batch_generation_retry_backoff_seconds;
 use crate::models::{batch_generation_snapshot, plot_analysis};
 use crate::services::chapters::analysis::runtime::trigger_runtime_owner::PreparedChapterAnalysisTriggerExecution;
@@ -14,8 +14,7 @@ use crate::services::chapters::generation::GenerationAttempt;
 use super::{
     build_current_chapter_latest_quality_metrics_from_plot_analysis,
     build_current_chapter_quality_summary_from_plot_analysis, chapter_commit::ChapterAttempt,
-    runtime_snapshot_owner::persist_running_snapshot, BatchGenerationPersistedRuntimeContext,
-    BatchGenerationRuntimeSession,
+    BatchGenerationPersistedRuntimeContext, BatchGenerationRuntimeSession,
 };
 
 pub(crate) fn build_batch_generation_follow_up_analysis_owner_contract() -> Value {
@@ -92,12 +91,24 @@ pub(super) const MAX_ANALYSIS_ATTEMPTS: i32 = 3;
 
 #[derive(Debug)]
 pub(super) enum FollowUpAnalysisError {
-    Analysis(String),
+    Analysis {
+        message: String,
+        key: AnalysisAttemptKey,
+    },
     Checkpoint,
     Changed,
 }
 
 impl FollowUpAnalysisError {
+    // 回调期间的正文冲突也必须带回原分析身份，由终态事务再次核对。
+    fn callback(message: String, key: AnalysisAttemptKey) -> Self {
+        if message == chapter_commit::CHANGED {
+            Self::Analysis { message, key }
+        } else {
+            Self::Checkpoint
+        }
+    }
+
     fn progress(error: String) -> Self {
         if error == chapter_commit::CHANGED {
             Self::Changed
@@ -272,16 +283,23 @@ impl BatchGenerationAnalysisRoutingPlan {
         self,
         db: &DatabaseConnection,
         attempt: &ChapterAttempt<'_>,
+        key: AnalysisAttemptKey,
     ) -> Result<(), FollowUpAnalysisError> {
         match self {
-            BatchGenerationAnalysisRoutingPlan::Retry {
+            Self::Retry {
                 retry_snapshot,
+                next_retry_count,
                 wait_seconds,
-                ..
             } => {
-                persist_running_snapshot(db, attempt, retry_snapshot)
+                if key.retry_count.checked_add(1) != Some(next_retry_count) {
+                    return Err(FollowUpAnalysisError::Checkpoint);
+                }
+                if let Err(message) = attempt
+                    .persist_analysis_retry(db, &key, retry_snapshot)
                     .await
-                    .map_err(|_| FollowUpAnalysisError::Checkpoint)?;
+                {
+                    return Err(FollowUpAnalysisError::callback(message, key));
+                }
                 // 分析只推进快照内的分析次数，任务行仍是原生成尝试。
                 GenerationAttempt::Batch(attempt)
                     .wait_for_backoff(db, wait_seconds)
@@ -289,7 +307,10 @@ impl BatchGenerationAnalysisRoutingPlan {
                     .map_err(FollowUpAnalysisError::progress)
             }
             BatchGenerationAnalysisRoutingPlan::Stop { error_message } => {
-                Err(FollowUpAnalysisError::Analysis(error_message))
+                Err(FollowUpAnalysisError::Analysis {
+                    message: error_message,
+                    key,
+                })
             }
         }
     }
@@ -325,6 +346,32 @@ impl BatchGenerationAnalysisAttemptPlan {
             generated_result: generated_result.clone(),
             analysis_retry_count,
         }
+    }
+
+    // 首次启动和退避后的重试都在任务锁内领取，不能覆盖已经启动的分析。
+    fn check_start(
+        &self,
+        snapshot: Option<&batch_generation_snapshot::Model>,
+    ) -> Result<(), FollowUpAnalysisError> {
+        use FollowUpAnalysisError::Checkpoint;
+        let state = snapshot
+            .and_then(|s| s.workflow_runtime_state.as_ref())
+            .ok_or(Checkpoint)?;
+        if pending_commit(snapshot).is_some_and(|c| c.get("analysis").is_some())
+            || !(0..MAX_ANALYSIS_ATTEMPTS).contains(&self.analysis_retry_count)
+        {
+            return Err(Checkpoint);
+        }
+        let allowed = match state["last_event"].as_str() {
+            Some("analysis_started" | "analysis_completed") => false,
+            Some("analysis_retry") => {
+                self.analysis_retry_count > 0
+                    && state["analysis_retry_count"] == self.analysis_retry_count
+                    && state["analysis_started_chapter_id"] == self.generated_result.chapter_id
+            }
+            _ => self.analysis_retry_count == 0,
+        };
+        allowed.then_some(()).ok_or(Checkpoint)
     }
 
     pub(super) async fn persist_started(
@@ -363,6 +410,7 @@ impl BatchGenerationAnalysisAttemptPlan {
             let quality = plan.persist(txn, attempt.task_id).await?;
             return Ok(AnalysisStart::Restored(quality));
         }
+        self.check_start(snapshot.as_ref())?;
         let prepared =
             match prepare_chapter_analysis_execution(&txn, attempt.chapter_id, attempt.user_id)
                 .await
@@ -375,11 +423,7 @@ impl BatchGenerationAnalysisAttemptPlan {
                         .begin_analysis_progress(db)
                         .await
                         .map_err(FollowUpAnalysisError::progress)?;
-                    if pending_commit(snapshot.as_ref())
-                        .is_some_and(|c| c.get("analysis").is_some())
-                    {
-                        return Err(Checkpoint);
-                    }
+                    self.check_start(snapshot.as_ref())?;
                     txn = next;
                     None
                 }
@@ -407,7 +451,12 @@ impl BatchGenerationAnalysisAttemptPlan {
         };
 
         let generated_result = self.generated_result;
-        let analysis_retry_count = self.analysis_retry_count;
+        let key = AnalysisAttemptKey {
+            task_id: prepared_analysis
+                .as_ref()
+                .map(|task| task.task_id().to_owned()),
+            retry_count: self.analysis_retry_count,
+        };
 
         let result = if let Some(prepared_analysis) = prepared_analysis {
             prepared_analysis
@@ -424,14 +473,14 @@ impl BatchGenerationAnalysisAttemptPlan {
             .map_err(|error| format_analysis_error_message(&error))
         };
 
-        Self::resolve_result(db, attempt, &generated_result, analysis_retry_count, result).await
+        Self::resolve_result(db, attempt, &generated_result, key, result).await
     }
 
     pub(super) async fn resolve_result(
         db: &DatabaseConnection,
         attempt: &ChapterAttempt<'_>,
         generated_result: &GeneratedChapterResult,
-        analysis_retry_count: i32,
+        key: AnalysisAttemptKey,
         result: Result<Value, String>,
     ) -> Result<BatchGenerationAnalysisAttemptResolution, FollowUpAnalysisError> {
         match result {
@@ -458,7 +507,7 @@ impl BatchGenerationAnalysisAttemptPlan {
                     BatchGenerationAnalysisCompletionPersistencePlan::from_generated_result(
                         snapshot,
                         generated_result,
-                        Some(analysis_retry_count),
+                        Some(key.retry_count),
                         analysis,
                     )?
                     .ok_or(FollowUpAnalysisError::Checkpoint)?
@@ -467,15 +516,15 @@ impl BatchGenerationAnalysisAttemptPlan {
                 Ok(BatchGenerationAnalysisAttemptResolution::Completed(quality))
             }
             Err(error) if error == chapter_commit::STALE || error == chapter_commit::CHANGED => {
-                Err(FollowUpAnalysisError::progress(error))
+                Err(FollowUpAnalysisError::callback(error, key))
             }
             Err(error_message) => {
                 BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
                     generated_result.chapter_number,
                     error_message,
-                    analysis_retry_count,
+                    key.retry_count,
                 )
-                .persist_and_resolve(db, attempt)
+                .persist_and_resolve(db, attempt, key)
                 .await?;
                 Ok(BatchGenerationAnalysisAttemptResolution::Retry)
             }
@@ -522,7 +571,8 @@ impl BatchGenerationFollowUpAnalysisPlan {
             }
         }
 
-        Err(FollowUpAnalysisError::Analysis("章节分析失败".to_string()))
+        // 最后一次失败由 Stop 处理，缺少对应检查点时不能合成失败终态。
+        Err(FollowUpAnalysisError::Checkpoint)
     }
 }
 
