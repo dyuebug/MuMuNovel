@@ -1,14 +1,14 @@
 use chrono::Utc;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, Set, TransactionTrait,
+    EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::models::{chapter, plot_analysis};
+use crate::models::{chapter, plot_analysis, project};
 use crate::services::chapters::analysis::analyze::{
-    apply_analysis_task_state_by_id, AnalysisTaskStage,
+    apply_analysis_task_state_by_id, AnalysisTaskIdentity, AnalysisTaskStage,
 };
 use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
     build_chapter_analysis_quality_metrics_payload, build_chapter_analysis_report, json_f64,
@@ -17,6 +17,10 @@ use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
 };
 use crate::services::chapters::analysis::runtime::state_sync_owner::{
     sync_analysis_character_states_after_persist, sync_analysis_organization_states_after_persist,
+};
+use crate::services::chapters::batch_generation::runtime_state::{
+    chapter_commit::{self, ChapterAttempt},
+    upsert_batch_generation_runtime_snapshot,
 };
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
@@ -172,59 +176,19 @@ pub(crate) async fn persist_chapter_analysis_result(
     task_id: &str,
     expected_persisted_content_digest: &str,
     payload: &Value,
+    batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, String> {
-    let now = Utc::now().naive_utc();
     let txn = db.begin().await.map_err(|error| error.to_string())?;
-    let current_chapter = chapter::Entity::find_by_id(&chapter_model.id)
-        .one(&txn)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.to_string())?;
-    let current_content_digest =
-        chapter_content_digest(current_chapter.content.as_deref().unwrap_or_default());
-    if current_content_digest != expected_persisted_content_digest {
-        return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.to_string());
-    }
-
-    let mut chapter_fence = chapter::Entity::update_many()
-        .col_expr(
-            chapter::Column::Content,
-            Expr::value(current_chapter.content.clone()),
-        )
-        .filter(chapter::Column::Id.eq(&chapter_model.id));
-    chapter_fence = match current_chapter.content.as_ref() {
-        Some(content) => chapter_fence.filter(chapter::Column::Content.eq(content)),
-        None => chapter_fence.filter(chapter::Column::Content.is_null()),
-    };
-    if chapter_fence
-        .exec(&txn)
-        .await
-        .map_err(|error| error.to_string())?
-        .rows_affected
-        != 1
-    {
-        return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.to_string());
-    }
-
-    // The digest fence proves the transaction is analyzing the current正文；保留其它最新派生字段，
-    // 避免把分析启动时的旧章节快照写入分析和衍生数据。
-    let analysis_chapter_model = current_chapter;
-    let saved_analysis = build_plot_analysis_active_model(&analysis_chapter_model, payload, now)
-        .insert(&txn)
-        .await
-        .map_err(|error| error.to_string())?;
-    let derivatives =
-        synchronize_chapter_analysis_derivatives(&txn, &analysis_chapter_model, payload).await?;
-
-    if !task_id.trim().is_empty() {
-        let completed =
-            apply_analysis_task_state_by_id(&txn, task_id, AnalysisTaskStage::Completed, None, now)
-                .await
-                .map_err(|error| error.to_string())?;
-        if completed.is_none() {
-            return Err(AnalysisTaskStage::STATE_CHANGED_ERROR.to_string());
-        }
-    }
+    let (analysis_chapter_model, saved_analysis, derivatives) = write_chapter_analysis_result(
+        &txn,
+        user_id,
+        chapter_model,
+        task_id,
+        expected_persisted_content_digest,
+        payload,
+        batch,
+    )
+    .await?;
     txn.commit().await.map_err(|error| error.to_string())?;
 
     if let Err(error) =
@@ -244,6 +208,115 @@ pub(crate) async fn persist_chapter_analysis_result(
         "memories_count": derivatives["memories_count"].clone(),
         "foreshadow_stats": derivatives["foreshadow_stats"].clone(),
     }))
+}
+
+// 事务内只写业务数据，向量索引由调用方在提交后刷新。
+pub(in crate::services::chapters) async fn write_chapter_analysis_result(
+    txn: &sea_orm::DatabaseTransaction,
+    user_id: &str,
+    chapter_model: &chapter::Model,
+    task_id: &str,
+    expected_persisted_content_digest: &str,
+    payload: &Value,
+    batch: Option<&ChapterAttempt<'_>>,
+) -> Result<(chapter::Model, plot_analysis::Model, Value), String> {
+    let now = Utc::now().naive_utc();
+    let pending = if let Some(attempt) = batch {
+        attempt
+            .analysis_commit(txn, user_id, chapter_model, task_id)
+            .await?
+            .map(|commit| (attempt.task_id, commit))
+    } else {
+        None
+    };
+    let changed = if pending.is_some() {
+        chapter_commit::CHANGED
+    } else {
+        SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR
+    };
+    let current_chapter = chapter::Entity::find_by_id(&chapter_model.id)
+        .filter(chapter::Column::ProjectId.eq(&chapter_model.project_id))
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or(changed)?;
+    // analysis_commit 已核对模型输入与批次正文凭据。直接分析可能覆盖输入，仍须核对原库内摘要。
+    if pending.is_some() && current_chapter.content != chapter_model.content {
+        return Err(changed.into());
+    }
+    let current_content_digest =
+        chapter_content_digest(current_chapter.content.as_deref().unwrap_or_default());
+    if current_content_digest != expected_persisted_content_digest {
+        return Err(changed.into());
+    }
+
+    let mut chapter_fence = chapter::Entity::update_many()
+        .col_expr(
+            chapter::Column::Content,
+            Expr::value(current_chapter.content.clone()),
+        )
+        .filter(chapter::Column::Id.eq(&chapter_model.id))
+        .filter(chapter::Column::ProjectId.eq(&chapter_model.project_id));
+    chapter_fence = match current_chapter.content.as_ref() {
+        Some(content) => chapter_fence.filter(chapter::Column::Content.eq(content)),
+        None => chapter_fence.filter(chapter::Column::Content.is_null()),
+    };
+    if chapter_fence
+        .exec(txn)
+        .await
+        .map_err(|error| error.to_string())?
+        .rows_affected
+        != 1
+    {
+        return Err(changed.into());
+    }
+
+    // 模型执行期间项目归属可能变化。直接分析没有任务行，也必须复核归属。
+    project::Entity::find_by_id(&chapter_model.project_id)
+        .select_only()
+        .column(project::Column::Id)
+        .filter(project::Column::UserId.eq(user_id))
+        .lock_shared()
+        .into_tuple::<String>()
+        .one(txn)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or(changed)?;
+
+    // 正文一致时保留事务内读到的最新章节元数据。
+    let saved_analysis = build_plot_analysis_active_model(&current_chapter, payload, now)
+        .insert(txn)
+        .await
+        .map_err(|error| error.to_string())?;
+    let derivatives =
+        synchronize_chapter_analysis_derivatives(txn, &current_chapter, payload).await?;
+
+    if !task_id.trim().is_empty() {
+        let task = AnalysisTaskIdentity {
+            task_id,
+            user_id,
+            project_id: &chapter_model.project_id,
+            chapter_id: &chapter_model.id,
+        };
+        let completed =
+            apply_analysis_task_state_by_id(txn, task, AnalysisTaskStage::Completed, None, now)
+                .await
+                .map_err(|error| error.to_string())?;
+        if completed.is_none() {
+            return Err(AnalysisTaskStage::STATE_CHANGED_ERROR.to_string());
+        }
+    }
+    if let Some((batch_id, mut commit)) = pending {
+        commit["analysis"]["id"] = json!(saved_analysis.id);
+        upsert_batch_generation_runtime_snapshot(
+            txn,
+            batch_id,
+            json!({(chapter_commit::KEY):commit}),
+        )
+        .await?;
+    }
+    Ok((current_chapter, saved_analysis, derivatives))
 }
 
 pub(crate) fn build_chapter_analysis_persistence_owner_contract() -> Value {
@@ -288,7 +361,7 @@ mod tests {
     use serde_json::json;
 
     use super::persist_chapter_analysis_result;
-    use crate::models::{analysis_task, chapter, plot_analysis, story_memory};
+    use crate::models::{analysis_task, chapter, plot_analysis, project, story_memory};
     use crate::services::chapters::analysis::analyze::AnalysisTaskStage;
     use crate::services::chapters::content_digest::chapter_content_digest;
     use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
@@ -314,6 +387,7 @@ mod tests {
         let builder = DbBackend::Sqlite;
         let schema = Schema::new(builder);
         for statement in [
+            builder.build(&schema.create_table_from_entity(project::Entity)),
             builder.build(&schema.create_table_from_entity(chapter::Entity)),
             builder.build(&schema.create_table_from_entity(plot_analysis::Entity)),
             builder.build(&schema.create_table_from_entity(story_memory::Entity)),
@@ -331,6 +405,23 @@ mod tests {
         task_status: &str,
     ) -> chapter::Model {
         let now = test_now();
+        project::ActiveModel {
+            id: Set(PROJECT_ID.into()),
+            user_id: Set(USER_ID.into()),
+            title: Set("测试".into()),
+            target_words: Set(10000),
+            current_words: Set(10),
+            status: Set("active".into()),
+            wizard_status: Set("completed".into()),
+            wizard_step: Set(0),
+            outline_mode: Set("one-to-one".into()),
+            character_count: Set(0),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
         let saved_chapter = chapter::ActiveModel {
             id: Set(CHAPTER_ID.to_string()),
             project_id: Set(PROJECT_ID.to_string()),
@@ -451,6 +542,7 @@ mod tests {
             TASK_ID,
             &expected_digest,
             &json!({}),
+            None,
         )
         .await
         .expect("analysis should use the current chapter snapshot");
@@ -483,12 +575,125 @@ mod tests {
             TASK_ID,
             &expected_digest,
             &json!({}),
+            None,
         )
         .await
         .expect_err("stale chapter analysis must be rejected");
 
         assert_eq!(error, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR);
         assert_no_analysis_side_effects(&db, "running").await;
+    }
+
+    #[tokio::test]
+    async fn rejected_analysis_result_for_unrelated_task_preserves_derivatives() {
+        for field in ["user_id", "project_id", "chapter_id"] {
+            let db = setup_persistence_db().await;
+            let source = seed_persistence_context(&db, "running").await;
+            let mut task: analysis_task::ActiveModel = analysis_task::Entity::find_by_id(TASK_ID)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+            match field {
+                "user_id" => task.user_id = Set("other".into()),
+                "project_id" => task.project_id = Set("other".into()),
+                _ => task.chapter_id = Set("other".into()),
+            }
+            let before = task.update(&db).await.unwrap();
+            let result = persist_chapter_analysis_result(
+                &db,
+                USER_ID,
+                &source,
+                TASK_ID,
+                &chapter_content_digest(INITIAL_CONTENT),
+                &json!({}),
+                None,
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                AnalysisTaskStage::STATE_CHANGED_ERROR,
+                "{field}"
+            );
+            assert_no_analysis_side_effects(&db, "running").await;
+            assert_eq!(
+                analysis_task::Entity::find_by_id(TASK_ID)
+                    .one(&db)
+                    .await
+                    .unwrap(),
+                Some(before)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_analysis_result_after_chapter_moves_even_without_task() {
+        let db = setup_persistence_db().await;
+        let source = seed_persistence_context(&db, "running").await;
+        let mut moved: chapter::ActiveModel = source.clone().into();
+        moved.project_id = Set("other".into());
+        moved.update(&db).await.unwrap();
+        for task_id in ["", TASK_ID] {
+            let result = persist_chapter_analysis_result(
+                &db,
+                USER_ID,
+                &source,
+                task_id,
+                &chapter_content_digest(INITIAL_CONTENT),
+                &json!({}),
+                None,
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR
+            );
+            assert_no_analysis_side_effects(&db, "running").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_analysis_rechecks_project_owner_without_completing_another_task() {
+        let db = setup_persistence_db().await;
+        let source = seed_persistence_context(&db, "running").await;
+        let digest = chapter_content_digest(INITIAL_CONTENT);
+        let mut project: project::ActiveModel = project::Entity::find_by_id(PROJECT_ID)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        project.user_id = Set("new-owner".into());
+        project.update(&db).await.unwrap();
+        for task_id in ["", TASK_ID] {
+            let error = persist_chapter_analysis_result(
+                &db,
+                USER_ID,
+                &source,
+                task_id,
+                &digest,
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR);
+            assert_no_analysis_side_effects(&db, "running").await;
+        }
+        persist_chapter_analysis_result(&db, "new-owner", &source, "", &digest, &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(plot_analysis::Entity::find().count(&db).await.unwrap(), 1);
+        assert_eq!(
+            analysis_task::Entity::find_by_id(TASK_ID)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
     }
 
     #[tokio::test]
@@ -505,6 +710,7 @@ mod tests {
                 TASK_ID,
                 &expected_digest,
                 &json!({}),
+                None,
             )
             .await
             .expect_err("terminal task must reject late analysis");

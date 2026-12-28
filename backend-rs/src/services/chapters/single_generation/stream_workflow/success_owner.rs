@@ -404,9 +404,9 @@ impl SingleGenerationStreamSuccessArtifacts {
             {
                 Ok(prepared) => {
                     analysis_task_id = Some(prepared.task_id().to_string());
-                    prepared.execute(db, runtime_user_id).await.ok()
+                    prepared.execute(db, runtime_user_id, None).await.ok()
                 }
-                Err(_) => analyze_generated_chapter_follow_up(db, runtime_user_id, generated)
+                Err(_) => analyze_generated_chapter_follow_up(db, runtime_user_id, generated, None)
                     .await
                     .ok(),
             };

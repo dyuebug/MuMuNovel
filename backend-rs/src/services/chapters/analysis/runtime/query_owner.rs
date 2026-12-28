@@ -175,7 +175,7 @@ pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
     };
     let updated = apply_analysis_task_state_by_id(
         txn,
-        &current.id,
+        (&current).into(),
         AnalysisTaskStage::AutoRecoveredAsFailed,
         Some(error_message),
         now,

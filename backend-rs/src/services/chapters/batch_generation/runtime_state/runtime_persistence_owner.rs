@@ -1,7 +1,8 @@
 use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    Set, TransactionTrait,
 };
 use serde_json::{json, Value};
 
@@ -19,6 +20,10 @@ use crate::services::workflows::business_checkpoint::{
     build_business_checkpoint, merge_business_checkpoint_runtime_state,
     read_business_checkpoint_runtime_state, BusinessCheckpointBoundary,
     BusinessCheckpointOutputReferenceV1, BusinessCheckpointRead, BusinessCheckpointV1,
+};
+use crate::services::workflows::cooperative_cancellation::{
+    global_cooperative_cancellation_registry, CooperativeCancellationRegistration,
+    CooperativeCancellationScope,
 };
 
 use super::{
@@ -756,11 +761,44 @@ impl BatchGenerationRuntimePersistencePlan {
         }
     }
 
+    pub(super) async fn claim(
+        db: &DatabaseConnection,
+        task_id: &str,
+        user_id: &str,
+        total_chapters: i32,
+    ) -> Result<CooperativeCancellationRegistration, String> {
+        let transaction = Self::preparing(total_chapters)
+            .write_checkpoint(db, task_id, Some(user_id))
+            .await?;
+        // 仍持有任务写锁。重复派发不能抢占令牌，取消命令也不会漏掉刚领取的执行者。
+        let registration = global_cooperative_cancellation_registry()
+            .register(CooperativeCancellationScope::BatchGeneration, task_id);
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(registration)
+    }
+
     pub(crate) async fn persist(
         self,
         db: &DatabaseConnection,
         task_id: &str,
     ) -> Result<(), String> {
+        self.write_checkpoint(db, task_id, None)
+            .await?
+            .commit()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    // 返回尚未提交的事务，让领取和普通状态迁移各自在最后一步提交。
+    async fn write_checkpoint(
+        self,
+        db: &DatabaseConnection,
+        task_id: &str,
+        expected_user_id: Option<&str>,
+    ) -> Result<DatabaseTransaction, String> {
         let transaction = db.begin().await.map_err(|error| error.to_string())?;
         let task_model = batch_generation_task::Entity::find_by_id(task_id)
             .lock_exclusive()
@@ -775,7 +813,9 @@ impl BatchGenerationRuntimePersistencePlan {
         if !ChapterTaskStatus::ACTIVE.contains(&task_model.status.as_str()) {
             return Err(TERMINAL.into());
         }
-        if !self.accepts_task(&task_model) {
+        if expected_user_id.is_some_and(|id| task_model.user_id != id)
+            || !self.accepts_task(&task_model)
+        {
             return Err(super::chapter_commit::STALE.into());
         }
         let recorded_at = Utc::now();
@@ -856,10 +896,7 @@ impl BatchGenerationRuntimePersistencePlan {
         let snapshot =
             super::merge_batch_generation_runtime_state(self.runtime_patch, runtime_checkpoint);
         upsert_batch_generation_runtime_snapshot(&transaction, task_id, snapshot).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(|error| error.to_string())
+        Ok(transaction)
     }
 }
 

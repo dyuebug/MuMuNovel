@@ -62,6 +62,25 @@ pub async fn load_chapter_analysis_read_context(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AnalysisTaskIdentity<'a> {
+    pub task_id: &'a str,
+    pub user_id: &'a str,
+    pub project_id: &'a str,
+    pub chapter_id: &'a str,
+}
+
+impl<'a> From<&'a analysis_task::Model> for AnalysisTaskIdentity<'a> {
+    fn from(task: &'a analysis_task::Model) -> Self {
+        Self {
+            task_id: &task.id,
+            user_id: &task.user_id,
+            project_id: &task.project_id,
+            chapter_id: &task.chapter_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalysisTaskTimestampUpdate {
     Keep,
@@ -164,7 +183,7 @@ impl AnalysisTaskMutationPlan {
     async fn persist_for_task<C>(
         self,
         db: &C,
-        task_id: &str,
+        task: AnalysisTaskIdentity<'_>,
         now: NaiveDateTime,
     ) -> Result<Option<analysis_task::Model>, sea_orm::DbErr>
     where
@@ -179,7 +198,10 @@ impl AnalysisTaskMutationPlan {
         self.apply_to_active_model(&mut active, now);
         let update = analysis_task::Entity::update_many()
             .set(active)
-            .filter(analysis_task::Column::Id.eq(task_id))
+            .filter(analysis_task::Column::Id.eq(task.task_id))
+            .filter(analysis_task::Column::UserId.eq(task.user_id))
+            .filter(analysis_task::Column::ProjectId.eq(task.project_id))
+            .filter(analysis_task::Column::ChapterId.eq(task.chapter_id))
             .filter(analysis_task::Column::Status.is_in(allowed_predecessors.iter().copied()))
             .exec(db)
             .await?;
@@ -187,7 +209,9 @@ impl AnalysisTaskMutationPlan {
             return Ok(None);
         }
 
-        analysis_task::Entity::find_by_id(task_id).one(db).await
+        analysis_task::Entity::find_by_id(task.task_id)
+            .one(db)
+            .await
     }
 }
 
@@ -214,7 +238,7 @@ pub(crate) fn build_analysis_task_active_model(
 
 pub(crate) async fn apply_analysis_task_state_by_id<C>(
     db: &C,
-    task_id: &str,
+    task: AnalysisTaskIdentity<'_>,
     stage: AnalysisTaskStage,
     error_message: Option<String>,
     now: NaiveDateTime,
@@ -224,7 +248,7 @@ where
 {
     stage
         .resolve_mutation_plan(error_message)
-        .persist_for_task(db, task_id, now)
+        .persist_for_task(db, task, now)
         .await
 }
 
@@ -448,10 +472,10 @@ mod tests {
             .expect("valid time");
 
         let pending: analysis_task::ActiveModel = build_task("task-running", "pending").into();
-        pending.insert(&db).await.expect("insert pending task");
+        let pending = pending.insert(&db).await.expect("insert pending task");
         let running = apply_analysis_task_state_by_id(
             &db,
-            "task-running",
+            (&pending).into(),
             AnalysisTaskStage::Running,
             None,
             now,
@@ -463,7 +487,7 @@ mod tests {
 
         let completed = apply_analysis_task_state_by_id(
             &db,
-            "task-running",
+            (&running).into(),
             AnalysisTaskStage::Completed,
             None,
             now,
@@ -477,10 +501,10 @@ mod tests {
         for terminal_status in ["failed", "cancelled"] {
             let task_id = format!("task-{terminal_status}");
             let terminal: analysis_task::ActiveModel = build_task(&task_id, terminal_status).into();
-            terminal.insert(&db).await.expect("insert terminal task");
+            let terminal = terminal.insert(&db).await.expect("insert terminal task");
             let rejected = apply_analysis_task_state_by_id(
                 &db,
-                &task_id,
+                (&terminal).into(),
                 AnalysisTaskStage::Completed,
                 None,
                 now,
@@ -529,10 +553,10 @@ mod tests {
             ),
         ] {
             let active: analysis_task::ActiveModel = build_task(task_id, initial_status).into();
-            active.insert(&db).await.expect("insert active task");
+            let active = active.insert(&db).await.expect("insert active task");
             let failed = apply_analysis_task_state_by_id(
                 &db,
-                task_id,
+                (&active).into(),
                 stage,
                 Some(message.to_string()),
                 now,

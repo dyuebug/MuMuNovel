@@ -159,14 +159,7 @@ pub(crate) async fn load_owned_batch_generation_task_sources(
 ) -> Result<OwnedBatchGenerationTaskSources, LoadOwnedBatchGenerationTaskSourcesError> {
     let task = load_owned_task(db, batch_id, user_id)
         .await
-        .map_err(|error| {
-            LoadOwnedBatchGenerationTaskSourcesError::Task(
-                LoadOwnedBatchGenerationTaskError::Internal(error),
-            )
-        })?
-        .ok_or(LoadOwnedBatchGenerationTaskSourcesError::Task(
-            LoadOwnedBatchGenerationTaskError::TaskNotFound,
-        ))?;
+        .map_err(LoadOwnedBatchGenerationTaskSourcesError::Task)?;
     let snapshot = load_chapter_generation_snapshot(db, &task.id)
         .await
         .map_err(LoadOwnedBatchGenerationTaskSourcesError::Snapshot)?;

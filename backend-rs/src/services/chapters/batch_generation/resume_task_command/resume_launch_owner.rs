@@ -234,6 +234,22 @@ async fn validate_batch_generation_business_checkpoint_for_resume(
                 "Committed chapter changed or checkpoint is invalid".into(),
             )
         })?;
+        if let Some(link) = commit.get("analysis") {
+            // 损坏的关联不能先重置失败任务，再让执行器等到超时。旧凭据没有该字段。
+            use ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint;
+            if link["project_id"] != chapter.project_id {
+                return Err(InvalidBusinessCheckpoint);
+            }
+            let row = chapter_commit::load_linked_analysis(db, commit)
+                .await
+                .map_err(|_| {
+                    ResumeBatchGenerationDomainError::Internal(
+                        "Failed to validate committed analysis".into(),
+                    )
+                })?
+                .ok_or(InvalidBusinessCheckpoint)?;
+            chapter_commit::verify_analysis(commit, &row).ok_or(InvalidBusinessCheckpoint)?;
+        }
     }
     let persisted_runtime_context =
         BatchGenerationPersistedRuntimeContext::from_snapshot(snapshot.cloned());
@@ -621,7 +637,7 @@ impl ResumeExecutionDispatchPlan {
             }
             ResumeExecutionDispatchPlan::Batch { mut runtime_input } => {
                 runtime_input.candidate_gateway_config = single_generation_gateway_config;
-                dispatch_batch_generation_runtime(db, task_id, *runtime_input)
+                dispatch_batch_generation_runtime(db, task_id, *runtime_input);
             }
         }
     }

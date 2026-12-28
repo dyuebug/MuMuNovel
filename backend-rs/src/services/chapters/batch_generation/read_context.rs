@@ -173,12 +173,13 @@ pub(crate) async fn load_owned_task(
     db: &DatabaseConnection,
     batch_id: &str,
     user_id: &str,
-) -> Result<Option<batch_generation_task::Model>, String> {
-    let task = batch_generation_task::Entity::find_by_id(batch_id)
+) -> Result<batch_generation_task::Model, LoadOwnedBatchGenerationTaskError> {
+    batch_generation_task::Entity::find_by_id(batch_id)
         .one(db)
         .await
-        .map_err(|error| error.to_string())?;
-    Ok(task.filter(|task| task.user_id == user_id))
+        .map_err(|error| LoadOwnedBatchGenerationTaskError::Internal(error.to_string()))?
+        .filter(|task| task.user_id == user_id)
+        .ok_or(LoadOwnedBatchGenerationTaskError::TaskNotFound)
 }
 
 pub(crate) fn active_batch_generation_statuses() -> [&'static str; 2] {

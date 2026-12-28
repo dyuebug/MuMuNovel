@@ -2,9 +2,9 @@ pub(crate) mod analysis_owner;
 
 pub(crate) use analysis_owner::{
     apply_analysis_task_state_by_id, build_analysis_task_active_model,
-    load_chapter_analysis_read_context, AnalysisTaskStage, AutoRevisionDraftError,
-    CandidateDraftError, ChapterAnalysisQueryContextError, CreateChapterAnalysisTaskError,
-    LoadAnalysisTaskStatusError,
+    load_chapter_analysis_read_context, AnalysisTaskIdentity, AnalysisTaskStage,
+    AutoRevisionDraftError, CandidateDraftError, ChapterAnalysisQueryContextError,
+    CreateChapterAnalysisTaskError, LoadAnalysisTaskStatusError,
 };
 
 #[cfg(test)]

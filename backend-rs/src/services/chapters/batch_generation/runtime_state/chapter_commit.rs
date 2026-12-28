@@ -4,16 +4,52 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
     TransactionTrait,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{load_chapter_generation_snapshot, upsert_batch_generation_runtime_snapshot};
-use crate::models::{batch_generation_snapshot, batch_generation_task, chapter};
+use crate::models::{batch_generation_snapshot, batch_generation_task, chapter, plot_analysis};
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::task_status::ChapterTaskStatus;
 
 pub(crate) const STALE: &str = "batch_chapter_attempt_superseded";
 pub(crate) const KEY: &str = "batch_chapter_commit_v1";
+
+fn analysis_retry_count(value: &Value) -> Option<i32> {
+    let count = i32::try_from(value.as_i64()?).ok()?;
+    (0..super::follow_up_analysis_owner::MAX_ANALYSIS_ATTEMPTS)
+        .contains(&count)
+        .then_some(count)
+}
+
+/// 恢复预检和执行时都只读凭据指定的结果，数据库故障与缺失记录分开处理。
+pub(crate) async fn load_linked_analysis(
+    db: &impl ConnectionTrait,
+    commit: &Value,
+) -> Result<Option<plot_analysis::Model>, sea_orm::DbErr> {
+    let Some(id) = commit["analysis"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    plot_analysis::Entity::find_by_id(id).one(db).await
+}
+
+pub(crate) fn verify_analysis(commit: &Value, row: &plot_analysis::Model) -> Option<(i32, bool)> {
+    let link = &commit["analysis"];
+    if link["id"] != row.id
+        || link["project_id"] != row.project_id
+        || commit["chapter_id"] != row.chapter_id
+        || row.source_content_digest.as_deref()? != commit["digest"].as_str()?
+    {
+        return None;
+    }
+    Some((
+        analysis_retry_count(&link["retry_count"])?,
+        link["published"].as_bool()?,
+    ))
+}
 
 pub(crate) struct ChapterAttempt<'a> {
     pub task_id: &'a str,
@@ -57,6 +93,69 @@ impl ChapterAttempt<'_> {
         Ok(project_id)
     }
 
+    /// 和正文写入保持相同锁序。模型返回后，旧批次不能再替新一轮写入分析和衍生数据。
+    pub(crate) async fn analysis_commit(
+        &self,
+        txn: &DatabaseTransaction,
+        user_id: &str,
+        chapter: &chapter::Model,
+        analysis_task_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let project_id = self.lock_current_task(txn).await?;
+        if self.user_id != user_id
+            || self.chapter_id != chapter.id
+            || project_id != chapter.project_id
+        {
+            return Err(STALE.into());
+        }
+        let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
+        let Some(commit) = pending_commit(snapshot.as_ref()) else {
+            return Ok(None);
+        };
+        verify(commit, chapter)?;
+        let state = snapshot
+            .as_ref()
+            .and_then(|s| s.workflow_runtime_state.as_ref())
+            .ok_or(STALE)?;
+        let expected_id = (!analysis_task_id.is_empty()).then_some(analysis_task_id);
+        if state["last_event"] != "analysis_started"
+            || state["analysis_started_chapter_id"] != self.chapter_id
+            || state.get("analysis_task_id") != Some(&json!(expected_id))
+            || commit.get("analysis").is_some()
+        {
+            return Err(STALE.into());
+        }
+        let retry = analysis_retry_count(&state["analysis_retry_count"]).ok_or(STALE)?;
+        let mut commit = commit.clone();
+        commit["analysis"] = json!({"project_id":project_id,"retry_count":retry,"published":false});
+        Ok(Some(commit))
+    }
+
+    pub(super) async fn begin_analysis_progress(
+        &self,
+        db: &impl TransactionTrait,
+    ) -> Result<
+        (
+            DatabaseTransaction,
+            Option<batch_generation_snapshot::Model>,
+        ),
+        String,
+    > {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        let project_id = self.lock_current_task(&txn).await?;
+        let snapshot = load_chapter_generation_snapshot(&txn, self.task_id).await?;
+        if let Some(commit) = pending_commit(snapshot.as_ref()) {
+            verify_locked_chapter(&txn, &project_id, self.chapter_id, commit).await?;
+            if commit
+                .get("analysis")
+                .is_some_and(|link| link["project_id"] != project_id)
+            {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok((txn, snapshot))
+    }
+
     pub async fn guard(
         &self,
         txn: &impl ConnectionTrait,
@@ -94,7 +193,8 @@ impl ChapterAttempt<'_> {
                 }
             }),
         )
-        .await
+        .await?;
+        Ok(())
     }
 }
 
@@ -122,8 +222,17 @@ pub(super) async fn verify_before_clear(
     if task.current_chapter_id.as_deref() != Some(id) {
         return Err(STALE.into());
     }
+    verify_locked_chapter(txn, &task.project_id, id, commit).await
+}
+
+async fn verify_locked_chapter(
+    txn: &impl ConnectionTrait,
+    project_id: &str,
+    id: &str,
+    commit: &Value,
+) -> Result<(), String> {
     let current = chapter::Entity::find_by_id(id)
-        .filter(chapter::Column::ProjectId.eq(&task.project_id))
+        .filter(chapter::Column::ProjectId.eq(project_id))
         .lock_exclusive()
         .one(txn)
         .await

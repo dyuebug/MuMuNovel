@@ -239,7 +239,7 @@ impl SingleGenerationRuntimeOutcome {
             return None;
         }
 
-        analyze_generated_chapter_follow_up(db, &self.run.user_id, generated_result)
+        analyze_generated_chapter_follow_up(db, &self.run.user_id, generated_result, None)
             .await
             .ok()
             .and_then(|payload| {

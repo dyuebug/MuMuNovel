@@ -1,3 +1,4 @@
+use super::follow_up_analysis_owner::AnalysisStart;
 use super::{
     batch_generation_retry_backoff_seconds, build_batch_generation_attempt_input_owner_contract,
     build_batch_generation_execution_input, build_batch_generation_quality_payload_owner_contract,
@@ -1854,6 +1855,41 @@ fn should_apply_batch_generation_task_mutation_plan() {
 }
 
 #[test]
+fn exhausted_retry_counter_cannot_wrap_into_another_attempt() {
+    let chapter = crate::services::chapters::test_support::prerequisite_test_chapter(3, None);
+    let progress = BatchGenerationStepProgress::new(1, 3);
+    let generic = super::BatchGenerationGenericFailureRoutingPlan::from_step_error(
+        &chapter,
+        &progress,
+        i32::MAX,
+        i32::MAX,
+        BatchGenerationFailureKind::GenerationError,
+        "timeout",
+    );
+    assert!(matches!(
+        generic,
+        super::BatchGenerationGenericFailureRoutingPlan::Stop(_)
+    ));
+    assert!(
+        super::BatchGenerationQualityGateRoutingPlan::from_terminal_semantics(
+            &chapter,
+            &progress,
+            None,
+            i32::MAX,
+            i32::MAX,
+            BatchGenerationFailedTerminalSemantics {
+                kind: BatchGenerationFailedTerminalKind::Retry,
+                reason: "retry",
+                label: "自动修复后重试".into(),
+                review_required: false,
+                can_resume: true,
+            },
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn should_resolve_batch_generation_retry_boundaries() {
     assert!(should_retry_batch_generation_attempt(1, 3));
     assert!(should_retry_batch_generation_attempt(3, 3));
@@ -3130,12 +3166,8 @@ fn should_build_cancelled_persistence_plan_with_merged_status_payload_owner() {
         })),
     );
 
-    let payload =
-        super::BatchGenerationCancelledPersistencePlan::from_sources(&task, Some(&snapshot))
-            .build_response_payload_for_task(batch_generation_task::Model {
-                status: "cancelled".to_string(),
-                ..task.clone()
-            });
+    let payload = super::BatchGenerationCancelledPersistencePlan::from_sources(&task)
+        .response_payload_for_test(Some(&snapshot));
 
     assert_eq!(payload["batch_id"], "task-22");
     assert_eq!(payload["project_id"], "project-7");
@@ -3180,12 +3212,9 @@ fn should_prepare_cancel_persistence_plan_from_runtime_owner() {
         })),
     );
 
-    let persistence_plan = prepare_batch_generation_cancel_persistence_plan(&task, Some(&snapshot))
+    let persistence_plan = prepare_batch_generation_cancel_persistence_plan(&task)
         .expect("running task should prepare cancel persistence plan");
-    let payload = persistence_plan.response_payload_for_test(batch_generation_task::Model {
-        status: "cancelled".to_string(),
-        ..task
-    });
+    let payload = persistence_plan.response_payload_for_test(Some(&snapshot));
 
     assert_eq!(payload["batch_id"], "task-cancel-owner-1");
     assert_eq!(payload["status"], "cancelled");
@@ -3198,7 +3227,7 @@ fn should_reject_terminal_status_inside_cancel_prepare_runtime_owner() {
     let mut task = build_task("cancelled");
     task.id = "task-cancel-owner-2".to_string();
 
-    let error = prepare_batch_generation_cancel_persistence_plan(&task, None)
+    let error = prepare_batch_generation_cancel_persistence_plan(&task)
         .expect_err("cancelled task should fail cancel preparation");
 
     assert!(matches!(
@@ -3300,6 +3329,18 @@ fn attempt_for_task(
     }
 }
 
+fn preparation_session(user_id: String) -> BatchGenerationRuntimeSession {
+    BatchGenerationRuntimeSession {
+        user_id,
+        total_chapters: 3,
+        target_word_count: 2800,
+        compat_options: Default::default(),
+        ai_config: AIConfig::default(),
+        role_policy_context: None,
+        candidate_gateway_config: test_candidate_gateway_config(),
+    }
+}
+
 fn retry_plan_for_running_task() -> super::BatchGenerationRetryPersistencePlan {
     super::BatchGenerationRetryPersistencePlan::from_step_context(
         "chapter-cancel-3",
@@ -3310,6 +3351,140 @@ fn retry_plan_for_running_task() -> super::BatchGenerationRetryPersistencePlan {
         "transient",
         super::BatchGenerationRetryPersistenceContract::Generic,
     )
+}
+
+#[tokio::test]
+async fn preparation_backoff_cannot_consume_a_newer_retry() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let id = "superseded-preparation";
+    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    let session = preparation_session(task.user_id);
+    let progress = BatchGenerationStepProgress::new(1, 3);
+    let read = || batch_generation_task::Entity::find_by_id(id).one(&db);
+    let snapshot = || super::load_chapter_generation_snapshot(&db, id);
+    // 不建章节表，首次加载必然进入退避。另一执行者推进后，旧轮次不能将新任务标为失败。
+    let newer = async {
+        while read().await.unwrap().unwrap().current_retry_count == 0 {
+            tokio::task::yield_now().await;
+        }
+        for next in [2, 3] {
+            super::BatchGenerationRetryPersistencePlan::from_step_context(
+                "chapter-cancel-3",
+                None,
+                &progress,
+                next,
+                3,
+                "transient",
+                super::BatchGenerationRetryPersistenceContract::Generic,
+            )
+            .persist(&db, id, None)
+            .await
+            .unwrap();
+        }
+        (
+            read().await.unwrap().unwrap(),
+            snapshot().await.unwrap().unwrap(),
+        )
+    };
+    let (outcome, updated) = tokio::join!(
+        PreparedBatchGenerationStepExecution::start(
+            &db,
+            id,
+            &session,
+            "chapter-cancel-3",
+            &progress
+        ),
+        tokio::time::timeout(std::time::Duration::from_secs(5), newer)
+    );
+    assert_eq!(outcome, BatchGenerationRuntimeDriverProgression::Stop);
+    let (current, checkpoint) = updated.expect("retry checkpoint should be visible during backoff");
+    assert_eq!(current.status, "running");
+    assert_eq!(current.current_retry_count, 3);
+    assert_eq!(read().await.unwrap(), Some(current));
+    assert_eq!(snapshot().await.unwrap(), Some(checkpoint));
+}
+
+#[tokio::test]
+async fn chapter_preparation_and_prerequisites_preserve_failure_and_retry_evidence() {
+    use crate::services::chapters::test_support::{prerequisite_test_chapter, task_db};
+    use sea_orm::IntoActiveModel;
+    for (scenario, budget, message, checkpoint) in [
+        ("load", 0, "加载章节失败:", "批量生成失败：加载章节异常"),
+        (
+            "missing",
+            1,
+            "章节 chapter-cancel-3 不存在",
+            "批量生成失败：章节不存在",
+        ),
+        (
+            "foreign",
+            0,
+            "章节 chapter-cancel-3 项目不匹配",
+            "批量生成失败",
+        ),
+        (
+            "blocked",
+            1,
+            "章节生成失败: 前置章节尚未完成: 2 章",
+            "批量生成失败",
+        ),
+    ] {
+        let db = task_db().await;
+        let id = format!("prepare-{scenario}");
+        let task = seed_cancel_runtime_owner_fixture(&db, &id, "user-1").await;
+        let mut active: batch_generation_task::ActiveModel = task.clone().into();
+        active.max_retries = Set(budget);
+        active.update(&db).await.unwrap();
+        let chapter_id = task.current_chapter_id.unwrap();
+        if scenario != "load" {
+            let backend = db.get_database_backend();
+            db.execute(
+                backend.build(&Schema::new(backend).create_table_from_entity(chapter::Entity)),
+            )
+            .await
+            .unwrap();
+        }
+        if scenario == "foreign" || scenario == "blocked" {
+            let mut chapter = prerequisite_test_chapter(3, None);
+            chapter.id = chapter_id.clone();
+            if scenario == "blocked" {
+                chapter.project_id = task.project_id.clone();
+                let mut previous = prerequisite_test_chapter(2, Some("  "));
+                previous.project_id = task.project_id;
+                previous.into_active_model().insert(&db).await.unwrap();
+            }
+            chapter.into_active_model().insert(&db).await.unwrap();
+        }
+        let session = preparation_session(task.user_id);
+        let outcome = PreparedBatchGenerationStepExecution::start(
+            &db,
+            &id,
+            &session,
+            &chapter_id,
+            &BatchGenerationStepProgress::new(1, 3),
+        )
+        .await;
+        assert_eq!(outcome, BatchGenerationRuntimeDriverProgression::Stop);
+        let saved = batch_generation_task::Entity::find_by_id(&id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, "failed", "{scenario}");
+        assert_eq!(saved.completed_chapters, 1);
+        assert_eq!(saved.current_retry_count, budget);
+        assert_eq!(saved.failed_chapters.as_array().unwrap().len(), 1);
+        let error = saved.error_message.unwrap();
+        assert!(error.contains(message), "{error}");
+        let snapshot = super::load_chapter_generation_snapshot(&db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot.workflow_runtime_state.unwrap()["last_message"],
+            checkpoint
+        );
+    }
 }
 
 #[tokio::test]
@@ -3599,6 +3774,122 @@ async fn assert_late_steps_rejected(db: &DatabaseConnection) {
 }
 
 #[tokio::test]
+async fn cross_process_cancel_and_reclaim_fences_the_previous_run() {
+    use super::BatchGenerationRuntimePersistencePlan as Plan;
+    use std::{env, process};
+    const CHILD: &str = "MUMU_BATCH_TAKEOVER_CHILD";
+    let id = "cross-process-batch";
+    let mut chapter = crate::services::chapters::test_support::prerequisite_test_chapter(3, None);
+    chapter.id = "chapter-cancel-3".into();
+    chapter.project_id = "project-cancel-db-smoke".into();
+    if env::var_os(CHILD).is_some() {
+        let db = Database::connect("sqlite://batch.db?mode=rw")
+            .await
+            .unwrap();
+        super::cancel_owned_batch_generation_runtime_command(&db, id, "user-1")
+            .await
+            .unwrap();
+        let cancelled = batch_generation_task::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        let snapshot = super::load_chapter_generation_snapshot(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let command = ResumeBatchGenerationCommandState::from_task(&cancelled);
+        let reset = super::BatchGenerationResumeResetPersistencePlan::from_resume_task_with_existing_runtime_state(
+            &command,
+            None,
+            snapshot.workflow_runtime_state,
+        );
+        reset.persist(&db).await.unwrap();
+        let _registration = Plan::claim(&db, id, "user-1", 2).await.unwrap();
+        Plan::chapter_started(&chapter, 0, 2, 0)
+            .persist(&db, id)
+            .await
+            .unwrap();
+        return;
+    }
+
+    let dir = env::temp_dir().join(format!("mumu-takeover-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("batch.db");
+    let db = Database::connect(format!("sqlite://{}?mode=rwc", file.display()))
+        .await
+        .unwrap();
+    crate::services::chapters::test_support::create_task_tables(&db).await;
+    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-1").await;
+    let mut active: batch_generation_task::ActiveModel = task.into();
+    active.chapter_ids = Set(json!(["chapter-cancel-3", "chapter-cancel-4"]));
+    active.start_chapter_number = Set(3);
+    active.chapter_count = Set(2);
+    active.total_chapters = Set(2);
+    active.completed_chapters = Set(0);
+    let old = active.update(&db).await.unwrap();
+    let registration = global_cooperative_cancellation_registry()
+        .register(CooperativeCancellationScope::BatchGeneration, id);
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .current_dir(&dir)
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // 两进程不共享令牌，且两轮章节、进度、重试都相同，只能靠启动时间拒绝迟到写入。
+    assert!(!registration.token().is_cancelled());
+    let task = || batch_generation_task::Entity::find_by_id(id).one(&db);
+    let snapshot = || super::load_chapter_generation_snapshot(&db, id);
+    let current = task().await.unwrap().unwrap();
+    let before = snapshot().await.unwrap().unwrap();
+    assert_eq!(current.status, "running");
+    assert_ne!(current.started_at, old.started_at);
+    assert_eq!(current.current_chapter_id, old.current_chapter_id);
+    assert_eq!(current.completed_chapters, old.completed_chapters);
+    assert_eq!(current.current_retry_count, old.current_retry_count);
+    super::chapter_commit::RUN_STARTED_AT
+        .scope(old.started_at.unwrap(), async {
+            assert!(super::runtime_snapshot_owner::persist_running_snapshot(
+                &db,
+                &attempt_for_task(&old),
+                json!({"progress":99})
+            )
+            .await
+            .is_err());
+            let retry = super::BatchGenerationRetryPersistencePlan::new(
+                &chapter,
+                &BatchGenerationStepProgress::new(0, 2),
+                1,
+                3,
+                "late",
+                super::BatchGenerationRetryPersistenceContract::Generic,
+            );
+            assert!(retry.persist(&db, id, None).await.is_err());
+            assert!(Plan::chapter_succeeded(&chapter, 1, 2, 0)
+                .persist(&db, id)
+                .await
+                .is_err());
+            assert!(prepare_batch_generation_cancel_persistence_plan(&old)
+                .unwrap()
+                .persist(&db)
+                .await
+                .is_err());
+        })
+        .await;
+    assert_eq!(task().await.unwrap(), Some(current));
+    assert_eq!(snapshot().await.unwrap(), Some(before));
+    db.close().await.unwrap();
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
 async fn stale_batch_run_cannot_update_retry_progress_or_terminal_state() {
     let db = crate::services::chapters::test_support::task_db().await;
     let id = "stale-batch-run";
@@ -3797,6 +4088,152 @@ async fn should_persist_db_backed_cancelled_batch_generation_from_runtime_comman
 }
 
 #[tokio::test]
+async fn cancel_keeps_newer_analysis_and_rejects_a_restarted_run() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    assert_cancel_preserves_progress(&db).await;
+}
+
+async fn assert_cancel_preserves_progress(db: &DatabaseConnection) {
+    use super::chapter_commit::KEY;
+    let id = "cancel-analysis";
+    let task = seed_cancel_runtime_owner_fixture(db, id, "user-cancel-analysis").await;
+    let snapshot = || super::load_chapter_generation_snapshot(db, id);
+    let commit = json!({"chapter_id":"chapter-cancel-3","applied":true,"digest":"v1"});
+    super::upsert_batch_generation_runtime_snapshot(db, id, json!({(KEY):commit}))
+        .await
+        .unwrap();
+    let cancel = prepare_batch_generation_cancel_persistence_plan(&task).unwrap();
+    let mut linked = commit;
+    linked["analysis"] =
+        json!({"id":"own-analysis","published":true,"retry_count":1,"project_id":task.project_id});
+    super::runtime_snapshot_owner::persist_running_snapshot(
+        db, &attempt_for_task(&task),
+        json!({(KEY):linked,"latest_quality_metrics":{"overall_score":7.5},"active_story_repair_payload":{"mode":"updated"}}),
+    ).await.unwrap();
+    let payload = cancel.persist(db).await.unwrap();
+    let saved = snapshot().await.unwrap().unwrap();
+    let state = saved.workflow_runtime_state.as_ref().unwrap();
+    assert_eq!(state[KEY], linked);
+    assert_eq!(state["last_event"], "cancelled");
+    assert_eq!(payload["latest_quality_metrics"]["overall_score"], 7.5);
+    assert_eq!(payload["active_story_repair_payload"]["mode"], "updated");
+
+    let task =
+        seed_cancel_runtime_owner_fixture(db, "cancel-progress", "user-cancel-analysis").await;
+    let cancel = prepare_batch_generation_cancel_persistence_plan(&task).unwrap();
+    let mut active: batch_generation_task::ActiveModel = task.clone().into();
+    active.completed_chapters = Set(2);
+    active.update(db).await.unwrap();
+    let payload = cancel.persist(db).await.unwrap();
+    assert_eq!(payload["completed_chapters"], 2);
+    assert_eq!(payload["checkpoint"]["completed"], 2);
+    let saved = super::load_chapter_generation_snapshot(db, &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.workflow_runtime_state.unwrap()["completed"], 2);
+
+    let task =
+        seed_cancel_runtime_owner_fixture(db, "cancel-restarted", "user-cancel-analysis").await;
+    let old = prepare_batch_generation_cancel_persistence_plan(&task).unwrap();
+    let registration = global_cooperative_cancellation_registry()
+        .register(CooperativeCancellationScope::BatchGeneration, &task.id);
+    let mut active: batch_generation_task::ActiveModel = task.clone().into();
+    active.started_at = Set(Some(
+        task.started_at.unwrap() + chrono::Duration::seconds(1),
+    ));
+    let restarted = active.update(db).await.unwrap();
+    assert!(old.persist(db).await.is_err());
+    assert!(!registration.token().is_cancelled());
+    registration.cleanup();
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(&task.id)
+            .one(db)
+            .await
+            .unwrap(),
+        Some(restarted)
+    );
+
+    // 旧记录可能没有启动时间。运行中的空值不能匹配新轮次，排队中的取消仍能跟随首次领取。
+    for status in ["running", "pending"] {
+        let id = format!("cancel-no-start-{status}");
+        let task = seed_cancel_runtime_owner_fixture(db, &id, "user-cancel-analysis").await;
+        let mut active: batch_generation_task::ActiveModel = task.into();
+        active.status = Set(status.into());
+        active.started_at = Set(None);
+        let original = active.update(db).await.unwrap();
+        let cancel = prepare_batch_generation_cancel_persistence_plan(&original).unwrap();
+        let mut next: batch_generation_task::ActiveModel = original.clone().into();
+        next.status = Set("running".into());
+        next.started_at = Set(Some(chrono::Utc::now().naive_utc()));
+        next.update(db).await.unwrap();
+        assert_eq!(cancel.persist(db).await.is_ok(), status == "pending");
+        let saved = batch_generation_task::Entity::find_by_id(&id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            if status == "pending" {
+                "cancelled"
+            } else {
+                "running"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_task_has_one_cancellable_executor() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    assert_exclusive_claim(&db, "sqlite-claim").await;
+}
+
+async fn assert_exclusive_claim(db: &DatabaseConnection, id: &str) {
+    use super::BatchGenerationRuntimePersistencePlan as Plan;
+    let task = seed_cancel_runtime_owner_fixture(db, id, "user-claim").await;
+    let mut active: batch_generation_task::ActiveModel = task.into();
+    active.status = Set("pending".into());
+    active.started_at = Set(None);
+    active.completed_chapters = Set(0);
+    let pending = active.update(db).await.unwrap();
+    let registry = global_cooperative_cancellation_registry();
+    let scope = CooperativeCancellationScope::BatchGeneration;
+    assert!(Plan::claim(db, id, "other-user", 3).await.is_err());
+    assert!(registry.current_token(scope, id).is_none());
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap(),
+        Some(pending)
+    );
+
+    let (one, two) = tokio::join!(
+        Plan::claim(db, id, "user-claim", 3),
+        Plan::claim(db, id, "user-claim", 3)
+    );
+    assert_ne!(one.is_ok(), two.is_ok());
+    let registration = one.or(two).unwrap();
+    let task = batch_generation_task::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, "running");
+    assert!(!registration.token().is_cancelled());
+    prepare_batch_generation_cancel_persistence_plan(&task)
+        .unwrap()
+        .persist(db)
+        .await
+        .unwrap();
+    assert!(registration.token().is_cancelled());
+    drop(registration);
+    assert!(registry.current_token(scope, id).is_none());
+}
+
+#[tokio::test]
 async fn should_allow_only_one_terminal_owner_when_cancel_races_completion() {
     let db = crate::services::chapters::test_support::task_db().await;
     assert_single_terminal_owner(db, "batch-cancel-complete-race").await;
@@ -3808,9 +4245,11 @@ async fn postgres_batch_generation_races_and_late_progress() {
     let url = std::env::var("MUMU_R3_POSTGRES_URL").expect("isolated PostgreSQL test database");
     let db = Database::connect(url).await.unwrap();
     crate::services::chapters::test_support::create_task_tables(&db).await;
+    assert_exclusive_claim(&db, "pg-claim").await;
     assert_edited_batch_chapter_is_preserved(&db).await;
     assert_late_steps_rejected(&db).await;
     assert_superseded_analysis_rejected(&db).await;
+    assert_cancel_preserves_progress(&db).await;
     for i in 0..8 {
         assert_single_terminal_owner(db.clone(), &format!("pg-terminal-{i}")).await;
     }
@@ -3948,6 +4387,41 @@ async fn assert_single_terminal_owner(db: DatabaseConnection, batch_id: &str) {
         other => panic!("unexpected terminal race status: {other}"),
     }
     registration.cleanup();
+}
+
+#[tokio::test]
+async fn cancel_snapshot_failure_rolls_back_task_and_keeps_worker_running() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let id = "cancel-snapshot-failure";
+    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-cancel").await;
+    let snapshot = || super::load_chapter_generation_snapshot(&db, id);
+    let before = snapshot().await.unwrap().unwrap();
+    db.execute_unprepared(
+        "CREATE TRIGGER reject_cancel_snapshot BEFORE UPDATE ON batch_generation_snapshots
+         WHEN json_extract(NEW.workflow_runtime_state, '$.last_event') = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'cancel snapshot rejected'); END",
+    )
+    .await
+    .unwrap();
+    let registration = global_cooperative_cancellation_registry()
+        .register(CooperativeCancellationScope::BatchGeneration, id);
+    let error = super::cancel_owned_batch_generation_runtime_command(&db, id, &task.user_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, super::CancelBatchGenerationTaskCommandError::Domain(detail)
+        if detail.contains("cancel snapshot rejected"))
+    );
+    assert!(!registration.token().is_cancelled());
+    registration.cleanup();
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(task)
+    );
+    assert_eq!(snapshot().await.unwrap(), Some(before));
 }
 
 #[tokio::test]
@@ -4451,10 +4925,8 @@ async fn analysis_checkpoint_failure_cannot_publish_partial_quality_or_retry() {
         current_quality_snapshot: Some(json!({"latest_quality_metrics":{"overall_score":91}})),
         completed_snapshot: json!({"last_event":"analysis_completed"}),
     };
-    assert!(completion
-        .persist(&db, &attempt_for_task(&task))
-        .await
-        .is_err());
+    let txn = attempt_for_task(&task).begin_progress(&db).await.unwrap();
+    assert!(completion.persist(txn, &task.id).await.is_err());
     assert_eq!(snapshot().await.unwrap().unwrap(), before);
     let retry = super::BatchGenerationAnalysisRoutingPlan::from_analysis_error_message(
         3,
@@ -4532,16 +5004,22 @@ async fn analysis_start_survives_process_exit_as_a_pair() {
             .await
             .unwrap();
         crate::services::chapters::test_support::create_task_tables(&db).await;
+        if matches!(
+            phase.as_str(),
+            "before-result" | "after-result" | "after-publish"
+        ) {
+            exit_during_analysis_result(&db, &phase).await;
+        }
         let (task, plan) = seed_analysis_start(&db).await;
         let attempt = attempt_for_task(&task);
         if phase == "before" {
             // 外层事务让两次写入在退出时仍未提交。
             let outer = db.begin().await.unwrap();
-            let prepared = plan
-                .persist_started(&outer, &attempt)
-                .await
-                .unwrap()
-                .unwrap();
+            let AnalysisStart::Run(Some(prepared)) =
+                plan.persist_started(&outer, &attempt).await.unwrap()
+            else {
+                panic!("expected prepared analysis")
+            };
             assert!(analysis_task::Entity::find_by_id(prepared.task_id())
                 .one(&outer)
                 .await
@@ -4550,11 +5028,20 @@ async fn analysis_start_survives_process_exit_as_a_pair() {
             process::exit(73);
         }
         assert_eq!(phase, "after");
-        plan.persist_started(&db, &attempt).await.unwrap().unwrap();
+        assert!(matches!(
+            plan.persist_started(&db, &attempt).await.unwrap(),
+            AnalysisStart::Run(Some(_))
+        ));
         process::exit(73);
     }
 
-    for phase in ["before", "after"] {
+    for phase in [
+        "before",
+        "after",
+        "before-result",
+        "after-result",
+        "after-publish",
+    ] {
         let dir = env::temp_dir().join(format!("mumu-analysis-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let output = process::Command::new(env::current_exe().unwrap())
@@ -4578,17 +5065,23 @@ async fn analysis_start_survives_process_exit_as_a_pair() {
             .unwrap()
             .workflow_runtime_state
             .unwrap();
-        let rows = analysis_task::Entity::find().all(&db).await.unwrap();
         if phase == "before" {
-            assert!(rows.is_empty());
+            assert!(analysis_task::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .is_empty());
             assert_eq!(state["last_event"], "selected_candidate");
             assert!(state["analysis_task_id"].is_null());
-        } else {
+        } else if phase == "after" {
+            let rows = analysis_task::Entity::find().all(&db).await.unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].status, "pending");
             assert_eq!(state["last_event"], "analysis_started");
             assert_eq!(state["analysis_task_id"], rows[0].id);
             assert_eq!(state["analysis_started_chapter_id"], rows[0].chapter_id);
+        } else {
+            assert_analysis_after_exit(&db, phase, &state).await;
         }
         db.close().await.unwrap();
         std::fs::remove_file(file).unwrap();
@@ -4616,33 +5109,218 @@ async fn expired_batch_recovers_only_its_unclaimed_analysis() {
     }
 }
 
-async fn assert_analysis_recovery(db: &DatabaseConnection, case: &str) {
-    use crate::models::analysis_task;
-    use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed;
-    use sea_orm::IntoActiveModel;
-    let (task, plan) = seed_analysis_start(db).await;
-    let prepared = plan
-        .persist_started(db, &attempt_for_task(&task))
+async fn seed_analysis_resume(
+    db: &DatabaseConnection,
+    task: batch_generation_task::Model,
+) -> batch_generation_task::Model {
+    use crate::models::settings;
+    // 仅余当前章节，恢复完成后无需请求下一章的模型。
+    let mut active: batch_generation_task::ActiveModel = task.into();
+    active.chapter_ids = Set(json!(["chapter-cancel-2", "chapter-cancel-3"]));
+    active.chapter_count = Set(2);
+    active.total_chapters = Set(2);
+    let task_row = active.update(db).await.unwrap();
+    let request = BatchGenerationRequestRuntimeState::new(
+        SingleChapterGenerationCompatOptions {
+            enable_analysis: true,
+            ..Default::default()
+        },
+        None,
+    );
+    super::upsert_batch_generation_runtime_snapshot(
+        db,
+        &task_row.id,
+        json!({"batch_request_runtime_state":request}),
+    )
+    .await
+    .unwrap();
+    let backend = db.get_database_backend();
+    db.execute(backend.build(&Schema::new(backend).create_table_from_entity(settings::Entity)))
+        .await
+        .unwrap();
+    crate::services::chapters::test_support::seed_resume_settings(db, &task_row.user_id).await;
+    settings::Entity::update_many()
+        .col_expr(
+            settings::Column::ApiBaseUrl,
+            sea_orm::sea_query::Expr::value("http://127.0.0.1:1/v1"),
+        )
+        .filter(settings::Column::UserId.eq(&task_row.user_id))
+        .exec(db)
+        .await
+        .unwrap();
+    task_row
+}
+
+async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! {
+    use crate::services::chapters::analysis::runtime::persistence_owner::{
+        persist_chapter_analysis_result, write_chapter_analysis_result,
+    };
+    use crate::services::chapters::content_digest::chapter_content_digest;
+    use sea_orm::TransactionTrait;
+    let (task, plan, chapter, child) = seed_analysis_result(db).await;
+    let task = seed_analysis_resume(db, task).await;
+    let attempt = attempt_for_task(&task);
+    let payload = json!({"scores":{"overall":9.5,"pacing":9.5,"engagement":9.5}});
+    let digest = chapter_content_digest(chapter.content.as_deref().unwrap());
+    if phase == "before-result" {
+        let txn = db.begin().await.unwrap();
+        write_chapter_analysis_result(
+            &txn,
+            &task.user_id,
+            &chapter,
+            &child.id,
+            &digest,
+            &payload,
+            Some(&attempt),
+        )
+        .await
+        .unwrap();
+        std::process::exit(73);
+    }
+    let result = persist_chapter_analysis_result(
+        db,
+        &task.user_id,
+        &chapter,
+        &child.id,
+        &digest,
+        &payload,
+        Some(&attempt),
+    )
+    .await
+    .unwrap();
+    if phase == "after-publish" {
+        BatchGenerationAnalysisAttemptPlan::resolve_result(
+            db,
+            &attempt,
+            &plan.generated_result,
+            plan.analysis_retry_count,
+            Ok(result),
+        )
+        .await
+        .unwrap();
+    }
+    std::process::exit(73);
+}
+
+async fn assert_analysis_after_exit(db: &DatabaseConnection, phase: &str, state: &Value) {
+    use super::chapter_commit::KEY;
+    use crate::models::{analysis_task, plot_analysis};
+    use crate::services::chapters::batch_generation::{
+        read_context::recover_generation_task_if_needed,
+        resume_task_command::{
+            resume_launch_owner::ResumeExecutionDispatchPlan,
+            resume_task_command_owner::prepare_owned_batch_generation_resume,
+        },
+    };
+    let id = "analysis-start";
+    let task = || batch_generation_task::Entity::find_by_id(id).one(db);
+    let rows = || plot_analysis::Entity::find().all(db);
+    let children = || analysis_task::Entity::find().all(db);
+    let child = children().await.unwrap();
+    assert_eq!(child.len(), 1);
+    let commit = &state[KEY];
+    assert_eq!(commit["chapter_id"], "chapter-cancel-3");
+    let results = rows().await.unwrap();
+    if phase == "before-result" {
+        assert!(results.is_empty());
+        assert_eq!(child[0].status, "running");
+        assert!(commit.get("analysis").is_none());
+        assert_eq!(state["last_event"], "analysis_started");
+        return;
+    }
+    assert_eq!(results.len(), 1);
+    assert_eq!(child[0].status, "completed");
+    assert_eq!(commit["analysis"]["id"], results[0].id);
+    assert_eq!(commit["analysis"]["published"], phase == "after-publish");
+
+    // 重启后只模拟时间流逝，原请求、章节范围和分析关联均来自退出前的数据库。
+    let task_row = task().await.unwrap().unwrap();
+    let (expired, _) = expire_analysis_batch(db, task_row).await;
+    let (failed, changed) = recover_generation_task_if_needed(db, expired)
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(failed.status, "failed");
+    if phase == "after-publish" {
+        crate::api::chapters::batch_generation::resume_batch_via_http(db, id, &failed.user_id)
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let saved = task().await.unwrap().unwrap();
+                if !matches!(saved.status.as_str(), "pending" | "running")
+                    && global_cooperative_cancellation_registry()
+                        .current_token(CooperativeCancellationScope::BatchGeneration, id)
+                        .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumed executor should finish and release its token");
+    } else {
+        let launch = prepare_owned_batch_generation_resume(
+            db,
+            id,
+            &failed.user_id,
+            test_candidate_gateway_config(),
+        )
+        .await
+        .unwrap();
+        let ResumeExecutionDispatchPlan::Batch { runtime_input } = launch.dispatch_plan() else {
+            panic!("expected batch resume");
+        };
+        assert_eq!(runtime_input.chapter_ids, ["chapter-cancel-3"]);
+        assert!(runtime_input.compat_options.enable_analysis());
+        launch
+            .reset_persistence_plan()
+            .clone()
+            .persist(db)
+            .await
+            .unwrap();
+        assert_eq!(task().await.unwrap().unwrap().status, "pending");
+        BatchGenerationRuntimeLifecyclePlan::start(db, id, *runtime_input.clone()).await;
+    }
+    let done = task().await.unwrap().unwrap();
+    assert_eq!(done.status, "completed", "{done:?}");
+    assert_eq!(done.completed_chapters, 1);
+    assert_eq!(done.total_chapters, 1);
+    assert_eq!(children().await.unwrap(), child);
+    assert_eq!(rows().await.unwrap(), results);
+    let saved = super::load_chapter_generation_snapshot(db, id)
         .await
         .unwrap()
         .unwrap();
-    let child = || analysis_task::Entity::find_by_id(prepared.task_id()).one(db);
+    assert_eq!(saved.latest_quality_metrics.unwrap()["overall_score"], 9.5);
+    let restored = saved.workflow_runtime_state.unwrap();
+    assert_eq!(restored[KEY], Value::Null);
+    assert_eq!(
+        restored["batch_last_completed_chapter_id"],
+        "chapter-cancel-3"
+    );
+    let history = saved.quality_metrics_history.unwrap();
+    assert_eq!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["overall_score"] == 9.5)
+            .count(),
+        1,
+        "{history}"
+    );
+}
+
+async fn expire_analysis_batch(
+    db: &DatabaseConnection,
+    task: batch_generation_task::Model,
+) -> (
+    batch_generation_task::Model,
+    batch_generation_snapshot::Model,
+) {
+    use sea_orm::IntoActiveModel;
     let old = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(20);
-    let mut analysis = child().await.unwrap().unwrap().into_active_model();
-    analysis.created_at = Set(Some(old));
-    match case {
-        "running" => {
-            analysis.status = Set("running".into());
-            analysis.started_at = Set(Some(old));
-        }
-        "fresh" => analysis.created_at = Set(Some(chrono::Utc::now().naive_utc())),
-        "other-user" => analysis.user_id = Set("another-user".into()),
-        "other-project" => analysis.project_id = Set("another-project".into()),
-        "other-chapter" => analysis.chapter_id = Set("another-chapter".into()),
-        "pending" | "rollback" => {}
-        _ => panic!("unknown test case"),
-    }
-    let before = analysis.update(db).await.unwrap();
     let mut snapshot = super::load_chapter_generation_snapshot(db, &task.id)
         .await
         .unwrap()
@@ -4662,6 +5340,39 @@ async fn assert_analysis_recovery(db: &DatabaseConnection, case: &str) {
     let mut batch = task.into_active_model();
     batch.started_at = Set(Some(old));
     let batch = batch.update(db).await.unwrap();
+    (batch, snapshot)
+}
+
+async fn assert_analysis_recovery(db: &DatabaseConnection, case: &str) {
+    use crate::models::analysis_task;
+    use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed;
+    use sea_orm::IntoActiveModel;
+    let (task, plan) = seed_analysis_start(db).await;
+    let AnalysisStart::Run(Some(prepared)) = plan
+        .persist_started(db, &attempt_for_task(&task))
+        .await
+        .unwrap()
+    else {
+        panic!("expected prepared analysis")
+    };
+    let child = || analysis_task::Entity::find_by_id(prepared.task_id()).one(db);
+    let old = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(20);
+    let mut analysis = child().await.unwrap().unwrap().into_active_model();
+    analysis.created_at = Set(Some(old));
+    match case {
+        "running" => {
+            analysis.status = Set("running".into());
+            analysis.started_at = Set(Some(old));
+        }
+        "fresh" => analysis.created_at = Set(Some(chrono::Utc::now().naive_utc())),
+        "other-user" => analysis.user_id = Set("another-user".into()),
+        "other-project" => analysis.project_id = Set("another-project".into()),
+        "other-chapter" => analysis.chapter_id = Set("another-chapter".into()),
+        "pending" | "rollback" => {}
+        _ => panic!("unknown test case"),
+    }
+    let before = analysis.update(db).await.unwrap();
+    let (batch, snapshot) = expire_analysis_batch(db, task).await;
     if case == "rollback" {
         db.execute_unprepared(
             "CREATE TRIGGER reject_batch_timeout BEFORE UPDATE ON batch_generation_tasks
@@ -4720,11 +5431,12 @@ async fn postgres_batch_analysis_start_and_recovery() {
         ..Default::default()
     };
     let plan = BatchGenerationAnalysisAttemptPlan::from_generated_result(&generated, 0);
-    assert!(plan
-        .persist_started(&db, &attempt_for_task(&task))
-        .await
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        plan.persist_started(&db, &attempt_for_task(&task))
+            .await
+            .unwrap(),
+        AnalysisStart::Run(None)
+    ));
     let snapshot = super::load_chapter_generation_snapshot(&db, &task.id)
         .await
         .unwrap()
@@ -4769,11 +5481,12 @@ async fn analysis_insert_failure_keeps_the_direct_analysis_fallback() {
     )
     .await
     .unwrap();
-    assert!(plan
-        .persist_started(&db, &attempt_for_task(&task))
-        .await
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        plan.persist_started(&db, &attempt_for_task(&task))
+            .await
+            .unwrap(),
+        AnalysisStart::Run(None)
+    ));
     let state = super::load_chapter_generation_snapshot(&db, &task.id)
         .await
         .unwrap()
@@ -4831,6 +5544,448 @@ async fn batch_quality_projections_preserve_thresholds_and_history_shape() {
     assert_eq!(metrics["coherence_score"], Value::Null);
     analysis.overall_quality_score = None;
     assert!(super::build_current_chapter_quality_summary_from_plot_analysis(&analysis).is_none());
+}
+
+async fn seed_analysis_result(
+    db: &DatabaseConnection,
+) -> (
+    batch_generation_task::Model,
+    BatchGenerationAnalysisAttemptPlan,
+    chapter::Model,
+    crate::models::analysis_task::Model,
+) {
+    use crate::models::{analysis_task, generation_history, plot_analysis, story_memory};
+    use sea_orm::IntoActiveModel;
+    let (task, mut plan) = seed_analysis_start(db).await;
+    let backend = db.get_database_backend();
+    let schema = Schema::new(backend);
+    for table in [
+        schema.create_table_from_entity(plot_analysis::Entity),
+        schema.create_table_from_entity(story_memory::Entity),
+        schema.create_table_from_entity(generation_history::Entity),
+    ] {
+        db.execute(backend.build(&table)).await.unwrap();
+    }
+    let attempt = attempt_for_task(&task);
+    let chapter = chapter::Entity::find_by_id(attempt.chapter_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    plan.generated_result.content = chapter.content.clone().unwrap();
+    plan.generated_result.content_applied = true;
+    plan.analysis_retry_count = 2;
+    attempt.record(db, &plan.generated_result).await.unwrap();
+    let AnalysisStart::Run(Some(prepared)) = plan.persist_started(db, &attempt).await.unwrap()
+    else {
+        panic!("expected prepared analysis");
+    };
+    let mut child = analysis_task::Entity::find_by_id(prepared.task_id())
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    child.status = Set("running".into());
+    child.started_at = Set(Some(chrono::Utc::now().naive_utc()));
+    let child = child.update(db).await.unwrap();
+    (task, plan, chapter, child)
+}
+
+async fn save_test_analysis(
+    db: &DatabaseConnection,
+    attempt: &super::chapter_commit::ChapterAttempt<'_>,
+    chapter: &chapter::Model,
+    task_id: &str,
+) -> Result<Value, String> {
+    use crate::services::chapters::analysis::runtime::persistence_owner::persist_chapter_analysis_result;
+    use crate::services::chapters::content_digest::chapter_content_digest;
+    persist_chapter_analysis_result(
+        db,
+        attempt.user_id,
+        chapter,
+        task_id,
+        &chapter_content_digest(chapter.content.as_deref().unwrap()),
+        &json!({"scores":{"overall":7.5}}),
+        Some(attempt),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn batch_analysis_rejects_stale_attempt_and_rolls_back_link_failure() {
+    use crate::models::{analysis_task, plot_analysis, story_memory};
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db).await;
+    let mut attempt = attempt_for_task(&task);
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    attempt.retry += 1;
+    assert_eq!(
+        save_test_analysis(&db, &attempt, &chapter, &child.id)
+            .await
+            .unwrap_err(),
+        super::chapter_commit::STALE
+    );
+    attempt.retry -= 1;
+    assert_eq!(
+        save_test_analysis(&db, &attempt, &chapter, "")
+            .await
+            .unwrap_err(),
+        super::chapter_commit::STALE
+    );
+    db.execute_unprepared(
+        "CREATE TRIGGER reject_link BEFORE UPDATE ON batch_generation_snapshots
+         WHEN json_extract(NEW.workflow_runtime_state, '$.batch_chapter_commit_v1.analysis.id') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'link rejected'); END"
+    ).await.unwrap();
+    assert!(save_test_analysis(&db, &attempt, &chapter, &child.id)
+        .await
+        .unwrap_err()
+        .contains("link rejected"));
+    assert_eq!(snapshot().await.unwrap(), before);
+    assert_eq!(
+        analysis_task::Entity::find().one(&db).await.unwrap(),
+        Some(child.clone())
+    );
+    assert!(plot_analysis::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(story_memory::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    let mut changed: chapter::ActiveModel = chapter.clone().into();
+    changed.content = Set(Some("用户改写".into()));
+    changed.update(&db).await.unwrap();
+    let result = save_test_analysis(&db, &attempt, &chapter, &child.id).await;
+    assert_eq!(result.as_ref().unwrap_err(), super::chapter_commit::CHANGED);
+    assert!(matches!(
+        BatchGenerationAnalysisAttemptPlan::resolve_result(
+            &db,
+            &attempt,
+            &plan.generated_result,
+            plan.analysis_retry_count,
+            result,
+        )
+        .await,
+        Err(super::follow_up_analysis_owner::FollowUpAnalysisError::Changed)
+    ));
+    assert!(matches!(
+        plan.persist_started(&db, &attempt).await,
+        Err(super::follow_up_analysis_owner::FollowUpAnalysisError::Changed)
+    ));
+    assert_eq!(snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn broken_analysis_link_is_rejected_before_requeue() {
+    use crate::models::plot_analysis;
+    use crate::services::chapters::batch_generation::resume_task_command::{
+        resume_task_command_owner::prepare_owned_batch_generation_resume,
+        PrepareOwnedBatchGenerationResumeError, ResumeBatchGenerationDomainError,
+    };
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, _, chapter, child) = seed_analysis_result(&db).await;
+    let task = seed_analysis_resume(&db, task).await;
+    save_test_analysis(&db, &attempt_for_task(&task), &chapter, &child.id)
+        .await
+        .unwrap();
+    let mut active: batch_generation_task::ActiveModel = task.clone().into();
+    active.status = Set("failed".to_owned());
+    let failed = active.update(&db).await.unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let original = snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow_runtime_state
+        .unwrap();
+    let key = super::chapter_commit::KEY;
+    let prepare = || {
+        prepare_owned_batch_generation_resume(
+            &db,
+            &task.id,
+            &task.user_id,
+            test_candidate_gateway_config(),
+        )
+    };
+    prepare()
+        .await
+        .expect("valid linked analysis should resume");
+    let mut legacy = original[key].clone();
+    legacy.as_object_mut().unwrap().remove("analysis");
+    super::upsert_batch_generation_runtime_snapshot(&db, &task.id, json!({(key):legacy}))
+        .await
+        .unwrap();
+    prepare()
+        .await
+        .expect("historical commit without an analysis link should resume");
+    for (field, value) in [
+        ("id", json!("missing")),
+        ("project_id", json!("wrong")),
+        ("retry_count", json!(-1)),
+        ("published", Value::Null),
+    ] {
+        let mut commit = original[key].clone();
+        commit["analysis"][field] = value;
+        super::upsert_batch_generation_runtime_snapshot(&db, &task.id, json!({(key):commit}))
+            .await
+            .unwrap();
+        let before = snapshot().await.unwrap();
+        let error = prepare().await.unwrap_err();
+        assert_eq!(
+            error,
+            PrepareOwnedBatchGenerationResumeError::Domain(
+                ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint
+            ),
+            "{field}"
+        );
+        assert_eq!(snapshot().await.unwrap(), before);
+    }
+    super::upsert_batch_generation_runtime_snapshot(&db, &task.id, json!({(key):original[key]}))
+        .await
+        .unwrap();
+    let mut row: plot_analysis::ActiveModel = plot_analysis::Entity::find()
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.source_content_digest = Set(Some("different-body".into()));
+    row.update(&db).await.unwrap();
+    let before = snapshot().await.unwrap();
+    assert_eq!(
+        prepare().await.unwrap_err(),
+        PrepareOwnedBatchGenerationResumeError::Domain(
+            ResumeBatchGenerationDomainError::InvalidBusinessCheckpoint
+        )
+    );
+    assert_eq!(snapshot().await.unwrap(), before);
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(&task.id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(failed)
+    );
+}
+
+#[tokio::test]
+async fn batch_analysis_never_replays_or_accepts_a_broken_result_link() {
+    use super::chapter_commit::KEY;
+    use crate::models::{analysis_task, plot_analysis};
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, chapter, child) = seed_analysis_result(&db).await;
+    let attempt = attempt_for_task(&task);
+    save_test_analysis(&db, &attempt, &chapter, &child.id)
+        .await
+        .unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let commit = snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow_runtime_state
+        .unwrap()[KEY]
+        .clone();
+    for published in [false, true] {
+        for (key, value) in [
+            ("id", json!("missing")),
+            ("retry_count", json!(3)),
+            ("project_id", json!("other")),
+        ] {
+            let mut broken = commit.clone();
+            broken["analysis"]["published"] = json!(published);
+            broken["analysis"][key] = value;
+            super::upsert_batch_generation_runtime_snapshot(&db, &task.id, json!({(KEY):broken}))
+                .await
+                .unwrap();
+            let before = snapshot().await.unwrap();
+            assert!(
+                plan.persist_started(&db, &attempt).await.is_err(),
+                "{key} published={published}"
+            );
+            assert_eq!(snapshot().await.unwrap(), before);
+        }
+    }
+    let mut row: plot_analysis::ActiveModel = plot_analysis::Entity::find()
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.source_content_digest = Set(Some("stale".into()));
+    row.update(&db).await.unwrap();
+    super::upsert_batch_generation_runtime_snapshot(&db, &task.id, json!({(KEY):commit}))
+        .await
+        .unwrap();
+    assert!(plan.persist_started(&db, &attempt).await.is_err());
+    assert_eq!(
+        analysis_task::Entity::find().all(&db).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn batch_analysis_recovery_publishes_only_the_linked_result_once() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    assert_analysis_result_recovery(&db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MUMU_R3_POSTGRES_URL for a fresh isolated PostgreSQL database"]
+async fn postgres_batch_analysis_result_recovery() {
+    let db = Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    crate::services::chapters::test_support::create_task_tables(&db).await;
+    assert_analysis_result_recovery(&db).await;
+}
+
+async fn assert_analysis_result_recovery(db: &DatabaseConnection) {
+    use super::chapter_commit::KEY;
+    use crate::models::analysis_task;
+    use crate::services::chapters::analysis::runtime::persistence_owner::build_plot_analysis_active_model;
+    let (task, mut plan, chapter, child) = seed_analysis_result(db).await;
+    let attempt = attempt_for_task(&task);
+    let snapshot = || super::load_chapter_generation_snapshot(db, &task.id);
+    let result = save_test_analysis(db, &attempt, &chapter, &child.id)
+        .await
+        .unwrap();
+    let pending = snapshot().await.unwrap().unwrap();
+    let link = &pending.workflow_runtime_state.as_ref().unwrap()[KEY]["analysis"];
+    assert_eq!(link["id"], result["analysis"]["id"]);
+    assert_eq!(link["published"], false);
+    assert_eq!(link["retry_count"], 2);
+    // 即时返回的旧轮次不能发布新结果，稍后恢复仍由凭据决定轮次。
+    assert!(BatchGenerationAnalysisAttemptPlan::resolve_result(
+        db,
+        &attempt,
+        &plan.generated_result,
+        1,
+        Ok(result.clone())
+    )
+    .await
+    .is_err());
+    assert_eq!(snapshot().await.unwrap().unwrap(), pending);
+    assert_eq!(
+        analysis_task::Entity::find_by_id(&child.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed"
+    );
+    if db.get_database_backend() == sea_orm::DbBackend::Sqlite {
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_completion BEFORE UPDATE ON batch_generation_snapshots
+             WHEN json_extract(NEW.workflow_runtime_state, '$.last_event') = 'analysis_completed'
+             AND json_extract(OLD.workflow_runtime_state, '$.last_event') = 'analysis_started'
+             BEGIN SELECT RAISE(ABORT, 'completion rejected'); END",
+        )
+        .await
+        .unwrap();
+        assert!(BatchGenerationAnalysisAttemptPlan::resolve_result(
+            db,
+            &attempt,
+            &plan.generated_result,
+            2,
+            Ok(result)
+        )
+        .await
+        .is_err());
+        assert_eq!(snapshot().await.unwrap().unwrap(), pending);
+    }
+    // 后续另一个分析得到高分，恢复仍应保留本批次原始低分和修复决策。
+    build_plot_analysis_active_model(
+        &chapter,
+        &json!({"scores":{"overall":9.5}}),
+        chrono::Utc::now().naive_utc() + chrono::Duration::seconds(1),
+    )
+    .insert(db)
+    .await
+    .unwrap();
+    super::upsert_batch_generation_runtime_snapshot(db, &task.id, json!({"last_event":"resumed"}))
+        .await
+        .unwrap();
+    plan.analysis_retry_count = 0;
+    assert!(matches!(
+        plan.persist_started(db, &attempt).await.unwrap(),
+        AnalysisStart::Restored(Some(_))
+    ));
+    let saved = snapshot().await.unwrap().unwrap();
+    let state = saved.workflow_runtime_state.as_ref().unwrap();
+    assert_eq!(state["last_event"], "analysis_completed");
+    assert_eq!(state["analysis_retry_count"], 2);
+    assert_eq!(state[KEY]["analysis"]["published"], true);
+    assert_eq!(
+        saved.latest_quality_metrics.as_ref().unwrap()["overall_score"],
+        7.5
+    );
+    assert_eq!(
+        saved.latest_quality_metrics.as_ref().unwrap()["quality_gate"]["decision"],
+        "auto_repair"
+    );
+    assert!(matches!(
+        plan.persist_started(db, &attempt).await.unwrap(),
+        AnalysisStart::Restored(None)
+    ));
+    assert_eq!(snapshot().await.unwrap().unwrap(), saved);
+    assert_eq!(
+        analysis_task::Entity::find().all(db).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn batch_analysis_direct_fallback_links_and_publishes_without_a_child() {
+    use super::chapter_commit::KEY;
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, chapter, earlier_child) = seed_analysis_result(&db).await;
+    let attempt = attempt_for_task(&task);
+    db.execute_unprepared(
+        "CREATE TRIGGER reject_insert BEFORE INSERT ON analysis_tasks
+         BEGIN SELECT RAISE(ABORT, 'force direct analysis'); END",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        plan.persist_started(&db, &attempt).await.unwrap(),
+        AnalysisStart::Run(None)
+    ));
+    let result = save_test_analysis(&db, &attempt, &chapter, "")
+        .await
+        .unwrap();
+    let id = result["analysis"]["id"].clone();
+    BatchGenerationAnalysisAttemptPlan::resolve_result(
+        &db,
+        &attempt,
+        &plan.generated_result,
+        2,
+        Ok(result),
+    )
+    .await
+    .unwrap();
+    let snapshot = super::load_chapter_generation_snapshot(&db, &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = snapshot.workflow_runtime_state.unwrap();
+    assert_eq!(state[KEY]["analysis"]["id"], id);
+    assert_eq!(state[KEY]["analysis"]["published"], true);
+    assert!(state["analysis_task_id"].is_null());
+    assert_eq!(
+        crate::models::analysis_task::Entity::find()
+            .all(&db)
+            .await
+            .unwrap(),
+        vec![earlier_child]
+    );
 }
 
 #[tokio::test]
@@ -4923,10 +6078,8 @@ async fn batch_analysis_uses_its_own_result_even_after_a_newer_review() {
 
 #[tokio::test]
 async fn should_build_batch_generation_analysis_completion_persistence_plan() {
-    let (db, _) = analysis_task_db().await;
     let plan = super::BatchGenerationAnalysisCompletionPersistencePlan::from_generated_result(
-        &db,
-        "task-3",
+        None,
         &GeneratedChapterResult {
             chapter_id: "chapter-3".to_string(),
             chapter_number: 3,
@@ -4935,10 +6088,10 @@ async fn should_build_batch_generation_analysis_completion_persistence_plan() {
             word_count: 1234,
             ..Default::default()
         },
-        1,
-        json!({"status":"completed"}),
+        Some(1),
+        None,
     )
-    .await
+    .unwrap()
     .unwrap();
 
     assert_eq!(
@@ -6720,18 +7873,82 @@ async fn should_skip_batch_generation_follow_up_analysis_when_disabled() {
 }
 
 #[tokio::test]
-async fn should_keep_batch_generation_runtime_dispatch_contract() {
+async fn failed_claim_rolls_back_before_replacing_any_registration() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let id = "claim-failed-checkpoint";
+    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-claim").await;
+    let mut active: batch_generation_task::ActiveModel = task.into();
+    active.status = Set("pending".into());
+    active.started_at = Set(None);
+    let pending = active.update(&db).await.unwrap();
+    let before = super::load_chapter_generation_snapshot(&db, id)
+        .await
+        .unwrap();
+    let previous = global_cooperative_cancellation_registry()
+        .register(CooperativeCancellationScope::BatchGeneration, id);
+    db.execute_unprepared("CREATE TRIGGER reject_claim BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT, 'claim rejected'); END").await.unwrap();
+    let result =
+        super::BatchGenerationRuntimePersistencePlan::claim(&db, id, "user-claim", 3).await;
+    assert!(matches!(result, Err(error) if error.contains("claim rejected")));
+    assert!(!previous.token().is_cancelled());
+    assert!(previous.cleanup());
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(pending)
+    );
+    assert_eq!(
+        super::load_chapter_generation_snapshot(&db, id)
+            .await
+            .unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn duplicate_dispatch_preserves_running_task_and_cancellation_registration() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    let id = "duplicate-dispatch";
+    let task = seed_cancel_runtime_owner_fixture(&db, id, "user-5").await;
+    let snapshot = batch_generation_snapshot::Entity::find_by_id(format!("snapshot-{id}"))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let registration = global_cooperative_cancellation_registry()
+        .register(CooperativeCancellationScope::BatchGeneration, id);
+    let token = registration.token();
     dispatch_batch_generation_runtime(
-        sea_orm::DatabaseConnection::Disconnected,
-        "task-5".to_string(),
+        db.clone(),
+        id.to_string(),
         BatchGenerationExecutionInput {
             user_id: "user-5".to_string(),
-            chapter_ids: vec!["chapter-5".to_string()],
+            chapter_ids: vec!["chapter-cancel-3".to_string()],
             target_word_count: 2500,
             compat_options: SingleChapterGenerationCompatOptions::default(),
             ai_config: AIConfig::default(),
             role_policy_context: None,
             candidate_gateway_config: test_candidate_gateway_config(),
         },
+    )
+    .await
+    .unwrap();
+    assert!(!token.is_cancelled());
+    assert!(registration.cleanup());
+    assert_eq!(
+        batch_generation_task::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(task)
+    );
+    assert_eq!(
+        batch_generation_snapshot::Entity::find_by_id(snapshot.id.clone())
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(snapshot)
     );
 }

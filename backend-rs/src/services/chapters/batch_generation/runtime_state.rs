@@ -101,9 +101,8 @@ pub(crate) use self::runtime_persistence_owner::{
 };
 pub(crate) use self::runtime_snapshot_owner::{
     build_batch_generation_runtime_snapshot_owner_contract, merge_batch_generation_runtime_state,
-    persist_batch_generation_runtime_plan, project_merged_batch_generation_runtime_state,
-    upsert_batch_generation_runtime_snapshot, BatchGenerationTaskPersistenceSeed,
-    GenerationTaskWrite,
+    persist_batch_generation_runtime_plan, upsert_batch_generation_runtime_snapshot,
+    BatchGenerationTaskPersistenceSeed, GenerationTaskWrite,
 };
 pub(crate) use self::selected_candidate_event_owner::{
     build_batch_generation_selected_candidate_event_owner_contract,
@@ -134,9 +133,7 @@ pub(crate) use self::terminal_semantics_owner::{
     resolve_batch_generation_quality_gate_terminal_semantics,
 };
 
-use crate::services::chapters::batch_generation::task_payload_base::{
-    estimated_task_minutes, BatchGenerationQualityStatusContext,
-};
+use crate::services::chapters::batch_generation::task_payload_base::estimated_task_minutes;
 use crate::services::chapters::generation::execution_contract::{
     build_batch_request_runtime_state_owner_contract, PreparedGenerationExecutionConfig,
 };

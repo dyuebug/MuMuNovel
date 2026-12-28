@@ -6,8 +6,8 @@ use crate::ai::service::AIService;
 use crate::models::{analysis_task, chapter, project};
 use crate::services::chapters::access::{load_accessible_chapter, LoadAccessibleChapterError};
 use crate::services::chapters::analysis::analyze::{
-    apply_analysis_task_state_by_id, build_analysis_task_active_model, AnalysisTaskStage,
-    CreateChapterAnalysisTaskError,
+    apply_analysis_task_state_by_id, build_analysis_task_active_model, AnalysisTaskIdentity,
+    AnalysisTaskStage, CreateChapterAnalysisTaskError,
 };
 use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
     build_analysis_runtime_chapter_model, build_generated_chapter_analysis_overrides,
@@ -15,6 +15,7 @@ use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
 };
 use crate::services::chapters::analysis::runtime::persistence_owner::persist_chapter_analysis_result;
 use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
+use crate::services::chapters::batch_generation::runtime_state::chapter_commit::ChapterAttempt;
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::crud::ChapterService;
 use crate::services::chapters::generation::contract_prepare::{
@@ -45,13 +46,24 @@ pub enum PrepareChapterAnalysisTriggerError {
 pub(crate) struct ChapterAnalysisTaskCreateState {
     pub(crate) task_id: String,
     pub(crate) chapter_id: String,
+    project_id: String,
 }
 
 impl ChapterAnalysisTaskCreateState {
-    pub(crate) fn new(task_id: String, chapter_id: String) -> Self {
+    pub(crate) fn new(task_id: String, chapter_id: String, project_id: String) -> Self {
         Self {
             task_id,
             chapter_id,
+            project_id,
+        }
+    }
+
+    fn identity<'a>(&'a self, user_id: &'a str) -> AnalysisTaskIdentity<'a> {
+        AnalysisTaskIdentity {
+            task_id: &self.task_id,
+            chapter_id: &self.chapter_id,
+            project_id: &self.project_id,
+            user_id,
         }
     }
 
@@ -87,8 +99,9 @@ impl PreparedChapterAnalysisTriggerExecution {
         self,
         db: &DatabaseConnection,
         user_id: &str,
+        batch: Option<&ChapterAttempt<'_>>,
     ) -> Result<Value, String> {
-        execute_prepared_chapter_analysis_trigger(db, user_id, &self.create_state).await
+        execute_prepared_chapter_analysis_trigger(db, user_id, &self.create_state, batch).await
     }
 
     #[cfg(test)]
@@ -323,6 +336,7 @@ async fn execute_and_persist_chapter_review(
     project_model: &project::Model,
     task_id: &str,
     expected_persisted_content_digest: &str,
+    batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, String> {
     let prompt = build_chapter_analysis_prompt(db, chapter_model, project_model).await?;
     let executed = execute_chapter_review_prompt(db, user_id, prompt, None)
@@ -338,6 +352,7 @@ async fn execute_and_persist_chapter_review(
         task_id,
         expected_persisted_content_digest,
         &parsed,
+        batch,
     )
     .await?;
     attach_chapter_review_execution_audit(&mut persisted, &executed.audit)?;
@@ -346,11 +361,11 @@ async fn execute_and_persist_chapter_review(
 
 async fn mark_analysis_task_running(
     db: &DatabaseConnection,
-    task_id: &str,
+    task: AnalysisTaskIdentity<'_>,
 ) -> Result<(), sea_orm::DbErr> {
     let updated = apply_analysis_task_state_by_id(
         db,
-        task_id,
+        task,
         AnalysisTaskStage::Running,
         None,
         Utc::now().naive_utc(),
@@ -363,12 +378,12 @@ async fn mark_analysis_task_running(
 
 async fn mark_analysis_task_failed(
     db: &DatabaseConnection,
-    task_id: &str,
+    task: AnalysisTaskIdentity<'_>,
     error_message: String,
 ) -> Result<(), sea_orm::DbErr> {
     let _ = apply_analysis_task_state_by_id(
         db,
-        task_id,
+        task,
         AnalysisTaskStage::Failed,
         Some(error_message),
         Utc::now().naive_utc(),
@@ -410,7 +425,8 @@ async fn create_chapter_analysis_task(
 
     Ok(ChapterAnalysisTaskCreateState::new(
         task.id,
-        chapter_model.id.clone(),
+        task.chapter_id,
+        task.project_id,
     ))
 }
 
@@ -484,6 +500,7 @@ pub async fn analyze_chapter_now(
         user_id,
         chapter_id,
         ChapterAnalysisRuntimeOverrides::default(),
+        None,
     )
     .await
 }
@@ -493,6 +510,7 @@ pub async fn analyze_chapter_now_with_overrides(
     user_id: &str,
     chapter_id: &str,
     overrides: ChapterAnalysisRuntimeOverrides,
+    batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, CreateChapterAnalysisTaskError> {
     let chapter_model = ChapterService::get(db, chapter_id, user_id)
         .await
@@ -523,6 +541,7 @@ pub async fn analyze_chapter_now_with_overrides(
         &project_model,
         "",
         &expected_persisted_content_digest,
+        batch,
     )
     .await
     .map_err(CreateChapterAnalysisTaskError::Internal)?;
@@ -544,12 +563,14 @@ pub(crate) async fn analyze_generated_chapter_follow_up(
     db: &DatabaseConnection,
     user_id: &str,
     generated: &GeneratedChapterResult,
+    batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, CreateChapterAnalysisTaskError> {
     analyze_chapter_now_with_overrides(
         db,
         user_id,
         &generated.chapter_id,
         build_generated_chapter_analysis_overrides(generated),
+        batch,
     )
     .await
 }
@@ -558,6 +579,7 @@ async fn perform_prepared_chapter_analysis_trigger(
     db: &DatabaseConnection,
     user_id: &str,
     create_state: &ChapterAnalysisTaskCreateState,
+    batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, String> {
     let task_id = &create_state.task_id;
     let chapter_id = &create_state.chapter_id;
@@ -567,6 +589,9 @@ async fn perform_prepared_chapter_analysis_trigger(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "章节不存在或内容为空".to_string())?;
 
+    if chapter_model.project_id != create_state.project_id {
+        return Err("项目不存在".to_string());
+    }
     let chapter_content = chapter_model.content.as_deref().unwrap_or_default();
     if chapter_content.trim().is_empty() {
         return Err("章节不存在或内容为空".to_string());
@@ -590,6 +615,7 @@ async fn perform_prepared_chapter_analysis_trigger(
         &project_model,
         task_id,
         &expected_persisted_content_digest,
+        batch,
     )
     .await
 }
@@ -598,15 +624,17 @@ pub(crate) async fn execute_prepared_chapter_analysis_trigger(
     db: &DatabaseConnection,
     user_id: &str,
     create_state: &ChapterAnalysisTaskCreateState,
+    batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, String> {
     // 未领取到任务的执行者不能把其他执行者的运行状态改成失败。
-    mark_analysis_task_running(db, create_state.task_id())
+    let task = create_state.identity(user_id);
+    mark_analysis_task_running(db, task)
         .await
         .map_err(|error| error.to_string())?;
-    let run = perform_prepared_chapter_analysis_trigger(db, user_id, create_state).await;
+    let run = perform_prepared_chapter_analysis_trigger(db, user_id, create_state, batch).await;
 
     if let Err(error_message) = &run {
-        let _ = mark_analysis_task_failed(db, &create_state.task_id, error_message.clone()).await;
+        let _ = mark_analysis_task_failed(db, task, error_message.clone()).await;
     }
 
     run
@@ -617,7 +645,7 @@ async fn execute_chapter_analysis_background(
     user_id: String,
     create_state: ChapterAnalysisTaskCreateState,
 ) {
-    let _ = execute_prepared_chapter_analysis_trigger(&db, &user_id, &create_state).await;
+    let _ = execute_prepared_chapter_analysis_trigger(&db, &user_id, &create_state, None).await;
 }
 
 pub(crate) fn build_chapter_analysis_trigger_runtime_owner_contract() -> Value {
@@ -786,15 +814,22 @@ mod tests {
             .insert(&db)
             .await
             .unwrap();
-            let state = ChapterAnalysisTaskCreateState::new(task.id, task.chapter_id);
+            let state =
+                ChapterAnalysisTaskCreateState::new(task.id, task.chapter_id, task.project_id);
+            let read = || analysis_task::Entity::find_by_id(state.task_id()).one(&db);
+            let pending = read().await.unwrap();
+            let error = execute_prepared_chapter_analysis_trigger(&db, "other", &state, None)
+                .await
+                .unwrap_err();
+            assert!(error.contains(AnalysisTaskStage::STATE_CHANGED_ERROR));
+            assert_eq!(read().await.unwrap(), pending);
             if claimed {
-                mark_analysis_task_running(&db, state.task_id())
+                mark_analysis_task_running(&db, state.identity("user"))
                     .await
                     .unwrap();
             }
-            let read = || analysis_task::Entity::find_by_id(state.task_id()).one(&db);
             let before = read().await.unwrap().unwrap();
-            let error = execute_prepared_chapter_analysis_trigger(&db, "user", &state)
+            let error = execute_prepared_chapter_analysis_trigger(&db, "user", &state, None)
                 .await
                 .unwrap_err();
             let after = read().await.unwrap().unwrap();

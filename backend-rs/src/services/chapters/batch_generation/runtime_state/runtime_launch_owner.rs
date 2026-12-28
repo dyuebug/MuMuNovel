@@ -10,9 +10,6 @@ use crate::services::chapters::generation::execution_contract::{
     SingleChapterGenerationCompatOptions,
 };
 use crate::services::generation::contract::GenerationIntentKind;
-use crate::services::workflows::cooperative_cancellation::{
-    global_cooperative_cancellation_registry, CooperativeCancellationScope,
-};
 
 use super::{
     restore_batch_generation_runtime_compat_options_from_persisted_runtime_context,
@@ -193,20 +190,10 @@ pub(crate) fn dispatch_batch_generation_runtime(
     db: DatabaseConnection,
     task_id: String,
     execution_input: BatchGenerationExecutionInput,
-) {
-    let cancellation_registration = global_cooperative_cancellation_registry().register(
-        CooperativeCancellationScope::BatchGeneration,
-        task_id.clone(),
-    );
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let cancellation_token = cancellation_registration.token();
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => {}
-            _ = BatchGenerationRuntimeLifecyclePlan::start(&db, &task_id, execution_input) => {}
-        }
-        cancellation_registration.cleanup();
-    });
+        BatchGenerationRuntimeLifecyclePlan::start(&db, &task_id, execution_input).await;
+    })
 }
 
 pub(crate) struct BatchGenerationRuntimeSession {

@@ -63,11 +63,23 @@ React 浏览器端
 
 批量生成在正文提交和分析之间保留[正文凭据](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs)。生成前用同一次快照读取决定复用正文或准备生成输入。有凭据时，章节成功和质量重试在各自事务内先锁任务、再锁章节，核对所属项目、当前章节、正文摘要和采纳标记。若正文已变化，保留凭据并尝试将当前批次标为失败。没有凭据的历史任务仍按原路径处理。该校验截至清除凭据的事务提交，不覆盖之后的用户编辑。
 
+[批量执行器](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_driver_owner.rs)启动时先在事务内核对用户和排队状态，写入运行状态和准备检查点。仅领取成功的执行者在释放任务写锁前注册本进程的取消令牌，提交后才开始逐章执行。重复派发不能替换正在运行的令牌。不同进程不共享令牌，跨进程取消或接管后，旧执行者仍可能等到模型返回，后续写入必须继续校验数据库中的运行状态和启动时间。
+
+章节准备重试在退避结束后核对已提交的重试次数。单次执行依次检查前置章节、生成结果、质量门、正文写入和分析结果，外层循环统一决定重试或退出。[普通生成与质量修复](../../backend-rs/src/services/chapters/batch_generation/runtime_state/retry_routing_owner.rs)共用生成重试上限，计数无法再递增时停止重试。分析仍有独立的三次尝试预算。
+
 正文提交、候选事件和分析进度共用 [ChapterAttempt](../../backend-rs/src/services/chapters/batch_generation/runtime_state/chapter_commit.rs) 的任务行锁校验，核对运行状态、用户、启动时间、当前章节、完成数和生成重试次数。[章节状态迁移](../../backend-rs/src/services/chapters/batch_generation/runtime_state/runtime_persistence_owner.rs)在锁内复核进度和预期生成轮次。成功只能确认当前章节一次，并清零生成重试次数。分析失败记录的分析次数与写入前核对的生成重试次数分开处理。
 
 [分析检查点](../../backend-rs/src/services/chapters/batch_generation/runtime_state/follow_up_analysis_owner.rs)使用本次分析返回的已保存记录，避免同章并发分析串用评分。[质量摘要与最新指标](../../backend-rs/src/services/chapters/batch_generation/runtime_state/quality_payload_owner.rs)共用最弱项、修复建议和质量门判断。质量结果和分析完成事件一次提交。分析启动或重试检查点写入失败时停止推进。分析失败诊断随任务失败一同提交，下一章修复提示随本章成功一同提交。
 
 批次在当前生成尝试的任务行锁内创建分析任务，与 `analysis_started` 检查点一起提交。分析任务准备失败时，先回滚，再重新校验执行权并写入无任务 ID 的启动检查点，沿用直接分析路径。两条路径都在提交后才调用模型。正文写入、分析结果与批次终态仍分阶段提交，进程退出后不能据此推断模型是否已执行或计费。
+
+[分析任务状态迁移](../../backend-rs/src/services/chapters/analysis/analyze/analysis_owner.rs)按任务、用户、项目、章节和允许的前态共同更新。[分析落库](../../backend-rs/src/services/chapters/analysis/runtime/persistence_owner.rs)在事务内复核章节所属项目、当前正文和项目所有者。批次分析先锁定本次执行的任务，有正文凭据时还核对启动检查点与分析任务 ID。直接分析回退要求检查点的任务 ID 为空。
+
+有正文凭据时，分析记录、衍生数据、分析任务完成状态和 `batch_chapter_commit_v1.analysis` 关联一起提交。恢复时按关联 ID 读取原分析，复核项目、章节、正文摘要和分析重试次数。尚未发布的评分随完成事件和发布标记一起提交，已发布的结果直接沿用快照，避免重复追加质量历史。关联损坏或记录缺失时停止推进。无关联的历史凭据仍走原分析流程，结果事务提交前的中断仍可能导致模型重复调用。
+
+[恢复准备](../../backend-rs/src/services/chapters/batch_generation/resume_task_command/resume_launch_owner.rs)在重新排队前检查已有分析关联。记录缺失、归属或正文摘要不符、分析轮次或发布标记无效时，保留原任务和快照，返回已有的检查点错误。数据库读取失败按内部错误处理。执行器取得任务行锁后再次校验，防止预检后的数据变化被忽略。
+
+[取消批次](../../backend-rs/src/services/chapters/batch_generation/runtime_state/startup_and_command_projection_owner.rs)在事务内按任务、用户、项目和活动状态更新。运行中发出的取消还要匹配原启动时间，排队时发出的取消允许命中刚领取的任务。取得写入权后按当前完成数构造取消检查点，只合并取消字段，保留已提交的正文凭据、分析关联和质量历史。响应使用该事务保存的快照。事务提交前取得本进程当前执行器的令牌，成功提交后仅通知该令牌，避免误停刚恢复的新执行器。
 
 草稿快照保护覆盖一次读取到提交之间的竞争。用户刷新后主动再次强制应用会产生新的请求快照，不能用草稿 ID 当作永久去重键。导入新章节、单段润色的生成历史和正式章节更新也有不同的写入含义。
 

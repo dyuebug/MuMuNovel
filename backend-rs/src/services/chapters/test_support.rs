@@ -34,6 +34,31 @@ pub(super) async fn create_task_tables(db: &DatabaseConnection) {
     }
 }
 
+pub(super) async fn seed_resume_settings(db: &DatabaseConnection, user_id: &str) {
+    use crate::models::settings;
+    use sea_orm::{ActiveModelTrait, Set};
+    let now = Utc::now().naive_utc();
+    let settings = settings::ActiveModel {
+        id: Set("settings-1".to_string()),
+        user_id: Set(user_id.to_string()),
+        api_provider: Set("openai".to_string()),
+        api_key: Set("sk-resume-owner".to_string()),
+        api_base_url: Set("https://api.example.com/v1".to_string()),
+        api_backup_urls: Set(None),
+        provider_type: Set("openai".to_string()),
+        fallback_strategy: Set("manual".to_string()),
+        azure_api_version: Set(None),
+        llm_model: Set("stored-model".to_string()),
+        temperature: Set(0.6),
+        max_tokens: Set(2048),
+        system_prompt: Set(Some("resume-owner-prompt".to_string())),
+        preferences: Set(Some("{}".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    settings.insert(db).await.expect("insert settings");
+}
+
 pub(super) fn prerequisite_test_chapter(
     chapter_number: i32,
     content: Option<&str>,

@@ -979,6 +979,9 @@ mod error_mapper {
 }
 
 #[cfg(test)]
+pub(crate) use tests::resume_batch_via_http;
+
+#[cfg(test)]
 mod tests {
     use crate::config::{AppConfig, AppRuntimeMode};
     use crate::models::{
@@ -1341,6 +1344,53 @@ mod tests {
             exp: usize::MAX,
             iat: 0,
         }
+    }
+
+    pub(crate) async fn resume_batch_via_http(db: &DatabaseConnection, id: &str, user_id: &str) {
+        use crate::services::accounts::auth::AuthService;
+        let config = app_config();
+        let token = AuthService::new(&config.jwt_secret)
+            .create_token(&crate::models::user::Model {
+                user_id: user_id.into(),
+                username: "batch-resume".into(),
+                display_name: "测试".into(),
+                avatar_url: None,
+                trust_level: 0,
+                is_admin: false,
+                linuxdo_id: String::new(),
+                created_at: Utc::now(),
+                last_login: Utc::now(),
+            })
+            .unwrap();
+        let app = crate::api::router::build(
+            Some(db.clone()),
+            &config,
+            crate::tasks::registry::TaskRegistry::new(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/api/chapters/batch-generate/{id}/resume");
+        let unauthenticated = client.post(&url).send().await.unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let response = client.post(url).bearer_auth(token).send().await.unwrap();
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "pending");
+        assert_eq!(body["batch_id"], id);
+        assert_eq!(body["resumed_from_batch_id"], id);
+        // 排队响应沿用重置前的批次总数，开始执行章节时才按剩余范围更新。
+        assert_eq!(body["completed_chapters"], 0);
+        assert_eq!(body["total_chapters"], 2);
     }
 
     async fn setup_batch_generation_route_db() -> DatabaseConnection {

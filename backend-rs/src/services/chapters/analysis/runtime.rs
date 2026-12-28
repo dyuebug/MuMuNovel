@@ -202,9 +202,12 @@ mod tests {
 
     #[test]
     fn should_build_chapter_analysis_task_create_payload() {
-        let payload =
-            ChapterAnalysisTaskCreateState::new("task-123".to_string(), "chapter-456".to_string())
-                .compatibility_payload();
+        let payload = ChapterAnalysisTaskCreateState::new(
+            "task-123".into(),
+            "chapter-456".into(),
+            "project".into(),
+        )
+        .compatibility_payload();
 
         assert_eq!(
             payload,
@@ -219,8 +222,11 @@ mod tests {
 
     #[test]
     fn should_keep_chapter_analysis_trigger_create_state_contract_minimal() {
-        let create_state =
-            ChapterAnalysisTaskCreateState::new("task-1".to_string(), "chapter-1".to_string());
+        let create_state = ChapterAnalysisTaskCreateState::new(
+            "task-1".into(),
+            "chapter-1".into(),
+            "project".into(),
+        );
 
         assert_eq!(create_state.task_id, "task-1");
         assert_eq!(create_state.chapter_id, "chapter-1");
@@ -230,8 +236,11 @@ mod tests {
 
     #[test]
     fn should_build_chapter_analysis_task_create_response_payload_from_status_owner() {
-        let create_state =
-            ChapterAnalysisTaskCreateState::new("task-10".to_string(), "chapter-20".to_string());
+        let create_state = ChapterAnalysisTaskCreateState::new(
+            "task-10".into(),
+            "chapter-20".into(),
+            "project".into(),
+        );
         let payload = build_chapter_analysis_task_create_response_payload(
             json!({
                 "has_task": true,
@@ -261,7 +270,11 @@ mod tests {
     #[test]
     fn should_keep_prepared_chapter_analysis_trigger_execution_task_identity() {
         let prepared = PreparedChapterAnalysisTriggerExecution::from_create_state(
-            ChapterAnalysisTaskCreateState::new("task-2".to_string(), "chapter-2".to_string()),
+            ChapterAnalysisTaskCreateState::new(
+                "task-2".into(),
+                "chapter-2".into(),
+                "project".into(),
+            ),
         );
 
         assert_eq!(prepared.task_id(), "task-2");

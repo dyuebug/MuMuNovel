@@ -98,6 +98,12 @@ pub(crate) fn should_retry_batch_generation_attempt(
     next_retry_count >= 0 && next_retry_count <= max_retries.max(0)
 }
 
+fn next_retry_within_budget(current: i32, max_retries: i32) -> Option<i32> {
+    current
+        .checked_add(1)
+        .filter(|&next| should_retry_batch_generation_attempt(next, max_retries))
+}
+
 pub(crate) fn batch_generation_retry_backoff_seconds(next_retry_count: i32) -> u64 {
     let exponent = next_retry_count.clamp(0, 4) as u32;
     2_u64.pow(exponent).min(10)
@@ -441,8 +447,9 @@ impl BatchGenerationGenericFailureRoutingPlan {
         max_retries: i32,
         failure_kind: BatchGenerationFailureKind,
     ) -> Self {
-        let next_retry_count = context.current_retry_count + 1;
-        if should_retry_batch_generation_attempt(next_retry_count, max_retries) {
+        if let Some(next_retry_count) =
+            next_retry_within_budget(context.current_retry_count, max_retries)
+        {
             return Self::Retry(BatchGenerationRetryPersistencePlan::from_step_context(
                 context.chapter_id,
                 context.chapter_number,
@@ -517,10 +524,7 @@ impl BatchGenerationQualityGateRoutingPlan {
         match terminal_semantics.kind {
             BatchGenerationFailedTerminalKind::ManualReview => None,
             BatchGenerationFailedTerminalKind::Retry => {
-                let next_retry_count = current_retry_count + 1;
-                if !should_retry_batch_generation_attempt(next_retry_count, max_retries) {
-                    return None;
-                }
+                let next_retry_count = next_retry_within_budget(current_retry_count, max_retries)?;
 
                 let retry_label = terminal_semantics.label.clone();
                 let retry_message = format!(

@@ -5,12 +5,11 @@ use serde_json::{json, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::batch_generation::read_context::{
-    load_owned_batch_generation_task_sources, LoadOwnedBatchGenerationTaskError,
-    LoadOwnedBatchGenerationTaskSourcesError,
+    load_owned_task, LoadOwnedBatchGenerationTaskError,
 };
 use crate::services::chapters::batch_generation::task_payload_base::{
     batch_generation_task_type, build_batch_generation_command_summary_payload,
-    build_batch_generation_status_task_payload_with_quality_context,
+    build_batch_generation_status_task_payload_from_task_and_snapshot_projection,
     build_batch_generation_task_response_payload_from_runtime_parts,
     BatchGenerationCommandProgressSummary, BatchGenerationTaskKind,
     BatchGenerationTaskResponsePayloadOptions, BatchGenerationTaskResponseQualityPayload,
@@ -33,11 +32,11 @@ use crate::services::workflows::cooperative_cancellation::{
 use super::{
     build_batch_generation_runtime_checkpoint_for_stage,
     build_batch_generation_runtime_launch_input_from_runtime_state_seed,
-    merge_batch_generation_runtime_state, project_merged_batch_generation_runtime_state,
-    upsert_batch_generation_runtime_snapshot, BatchGenerationExecutionInput,
-    BatchGenerationResumeTaskResetMutationPlan, BatchGenerationSnapshotStage,
-    BatchGenerationStepProgress, BatchGenerationTaskStage, BatchGenerationTaskStageMutation,
-    GenerationTaskWrite, ResumeBatchGenerationCommandState, ResumeResetSemantics,
+    merge_batch_generation_runtime_state, upsert_batch_generation_runtime_snapshot,
+    BatchGenerationExecutionInput, BatchGenerationResumeTaskResetMutationPlan,
+    BatchGenerationSnapshotStage, BatchGenerationStepProgress, BatchGenerationTaskStage,
+    BatchGenerationTaskStageMutation, GenerationTaskWrite, ResumeBatchGenerationCommandState,
+    ResumeResetSemantics,
 };
 
 pub(crate) fn build_batch_generation_startup_and_command_projection_owner_contract() -> Value {
@@ -408,19 +407,6 @@ pub(crate) enum CancelBatchGenerationTaskCommandError {
     Domain(String),
 }
 
-fn map_prepare_owned_batch_generation_cancel_sources_error(
-    error: LoadOwnedBatchGenerationTaskSourcesError,
-) -> CancelBatchGenerationTaskCommandError {
-    match error {
-        LoadOwnedBatchGenerationTaskSourcesError::Task(error) => {
-            CancelBatchGenerationTaskCommandError::Task(error)
-        }
-        LoadOwnedBatchGenerationTaskSourcesError::Snapshot(error) => {
-            CancelBatchGenerationTaskCommandError::Domain(error)
-        }
-    }
-}
-
 fn map_prepare_batch_generation_cancel_persistence_error(
     error: PrepareBatchGenerationCancelPersistenceError,
 ) -> CancelBatchGenerationTaskCommandError {
@@ -428,57 +414,39 @@ fn map_prepare_batch_generation_cancel_persistence_error(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BatchGenerationCancelledPersistencePlan {
-    batch_id: String,
-    merged_runtime_state: Value,
-    quality_status_context: super::BatchGenerationQualityStatusContext,
+pub(crate) struct BatchGenerationCancelledPersistencePlan<'a> {
+    task: &'a batch_generation_task::Model,
 }
 
-impl BatchGenerationCancelledPersistencePlan {
-    pub(crate) fn from_sources(
-        task: &batch_generation_task::Model,
-        snapshot: Option<&batch_generation_snapshot::Model>,
-    ) -> Self {
-        let checkpoint = build_batch_generation_runtime_checkpoint_for_stage(
+impl<'a> BatchGenerationCancelledPersistencePlan<'a> {
+    pub(crate) fn from_sources(task: &'a batch_generation_task::Model) -> Self {
+        Self { task }
+    }
+
+    fn checkpoint(task: &batch_generation_task::Model) -> Value {
+        build_batch_generation_runtime_checkpoint_for_stage(
             BatchGenerationSnapshotStage::Cancelled,
             None,
             None,
             task.completed_chapters,
             task.total_chapters,
-        );
-        let merged_runtime_state = project_merged_batch_generation_runtime_state(
-            snapshot.and_then(|item| item.workflow_runtime_state.as_ref()),
-            &checkpoint,
-        );
-        let quality_status_context =
-            super::BatchGenerationQualityStatusContext::from_snapshot_and_runtime_state(
-                snapshot,
-                Some(&merged_runtime_state),
-            );
-
-        Self {
-            batch_id: task.id.clone(),
-            merged_runtime_state,
-            quality_status_context,
-        }
-    }
-
-    fn build_status_payload_for_task(&self, task: &batch_generation_task::Model) -> Value {
-        build_batch_generation_status_task_payload_with_quality_context(
-            task,
-            Some(&self.merged_runtime_state),
-            &self.quality_status_context,
         )
     }
 
     pub(crate) fn build_response_payload_for_task(
-        &self,
-        task: batch_generation_task::Model,
+        task: &batch_generation_task::Model,
+        snapshot: Option<&batch_generation_snapshot::Model>,
+        runtime_state: Option<&Value>,
     ) -> Value {
-        let mut payload = match self.build_status_payload_for_task(&task) {
-            Value::Object(payload) => payload,
-            _ => serde_json::Map::new(),
-        };
+        let mut payload =
+            match build_batch_generation_status_task_payload_from_task_and_snapshot_projection(
+                task,
+                snapshot,
+                runtime_state,
+            ) {
+                Value::Object(payload) => payload,
+                _ => serde_json::Map::new(),
+            };
         let summary_payload = build_batch_generation_command_summary_payload(
             BatchGenerationCommandProgressSummary {
                 batch_id: task.id.clone(),
@@ -494,44 +462,37 @@ impl BatchGenerationCancelledPersistencePlan {
         Value::Object(payload)
     }
 
-    #[cfg(test)]
-    pub(crate) fn response_payload_for_test(&self, task: batch_generation_task::Model) -> Value {
-        self.build_response_payload_for_task(task)
-    }
-
     pub(crate) async fn persist(self, db: &DatabaseConnection) -> Result<Value, String> {
-        let BatchGenerationCancelledPersistencePlan {
-            batch_id,
-            merged_runtime_state,
-            quality_status_context,
-        } = self;
+        use batch_generation_task::Column;
+        let task = self.task;
         let transaction = db.begin().await.map_err(|error| error.to_string())?;
-
-        let task_model = batch_generation_task::Entity::find_by_id(&batch_id)
-            .one(&transaction)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| {
-                "Batch generation task not found during cancel persistence".to_string()
-            })?;
-        let completed_chapters = task_model.completed_chapters;
-        let total_chapters = task_model.total_chapters;
-        let mut active: batch_generation_task::ActiveModel = task_model.into();
+        let mut changes = batch_generation_task::ActiveModel::default();
         BatchGenerationTaskStage::Cancelled.apply_to_active_model(
-            &mut active,
+            &mut changes,
             BatchGenerationTaskStageMutation::new(
                 None,
                 None,
-                BatchGenerationStepProgress::new(completed_chapters, total_chapters),
+                BatchGenerationStepProgress::new(task.completed_chapters, task.total_chapters),
                 None,
                 Utc::now().naive_utc(),
             ),
         );
-
-        let update_result = batch_generation_task::Entity::update_many()
-            .set(active)
-            .filter(batch_generation_task::Column::Id.eq(&batch_id))
-            .filter(batch_generation_task::Column::Status.is_in(ChapterTaskStatus::ACTIVE))
+        // 排队时发出的取消仍可命中刚领取的任务，运行中发出的取消只作用于原轮次。
+        let mut update = batch_generation_task::Entity::update_many()
+            .set(changes)
+            .filter(Column::Id.eq(&task.id))
+            .filter(Column::UserId.eq(&task.user_id))
+            .filter(Column::ProjectId.eq(&task.project_id))
+            .filter(Column::Status.is_in(ChapterTaskStatus::ACTIVE));
+        if task.status == ChapterTaskStatus::RUNNING {
+            update = update
+                .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
+                .filter(match task.started_at {
+                    Some(time) => Column::StartedAt.eq(time),
+                    None => Column::StartedAt.is_null(),
+                });
+        }
+        let update_result = update
             .exec(&transaction)
             .await
             .map_err(|error| error.to_string())?;
@@ -541,46 +502,64 @@ impl BatchGenerationCancelledPersistencePlan {
             );
         }
 
-        upsert_batch_generation_runtime_snapshot(
-            &transaction,
-            &batch_id,
-            merged_runtime_state.clone(),
-        )
-        .await?;
-        let response_task = batch_generation_task::Entity::find_by_id(&batch_id)
+        // 取得任务写入权后才读取快照。只合并取消字段，保留刚提交的正文、分析和质量历史。
+        let response_task = batch_generation_task::Entity::find_by_id(&task.id)
             .one(&transaction)
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| {
                 "Batch generation task not found after cancel persistence".to_string()
             })?;
+        let saved = upsert_batch_generation_runtime_snapshot(
+            &transaction,
+            &task.id,
+            Self::checkpoint(&response_task),
+        )
+        .await?;
+        // 提交后同一任务可能立刻恢复。持有任务写入权时固定信号接收者，回滚时不通知。
+        let token = global_cooperative_cancellation_registry()
+            .current_token(CooperativeCancellationScope::BatchGeneration, &task.id);
         transaction
             .commit()
             .await
             .map_err(|error| error.to_string())?;
-
-        Ok(BatchGenerationCancelledPersistencePlan {
-            batch_id,
-            merged_runtime_state,
-            quality_status_context,
+        if let Some(token) = token {
+            token.cancel();
         }
-        .build_response_payload_for_task(response_task))
+
+        Ok(Self::build_response_payload_for_task(
+            &response_task,
+            Some(&saved),
+            saved.workflow_runtime_state.as_ref(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn response_payload_for_test(
+        &self,
+        snapshot: Option<&batch_generation_snapshot::Model>,
+    ) -> Value {
+        let mut task = self.task.clone();
+        task.status = ChapterTaskStatus::CANCELLED.to_string();
+        let merged = super::runtime_snapshot_owner::project_merged_batch_generation_runtime_state(
+            snapshot.and_then(|item| item.workflow_runtime_state.as_ref()),
+            &Self::checkpoint(&task),
+        );
+        Self::build_response_payload_for_task(&task, snapshot, Some(&merged))
     }
 }
 
 pub(crate) fn prepare_batch_generation_cancel_persistence_plan(
     task: &batch_generation_task::Model,
-    snapshot: Option<&batch_generation_snapshot::Model>,
-) -> Result<BatchGenerationCancelledPersistencePlan, PrepareBatchGenerationCancelPersistenceError> {
+) -> Result<BatchGenerationCancelledPersistencePlan<'_>, PrepareBatchGenerationCancelPersistenceError>
+{
     if !ChapterTaskStatus::can_cancel(&task.status) {
         return Err(PrepareBatchGenerationCancelPersistenceError::InvalidStatus(
             task.status.clone(),
         ));
     }
 
-    Ok(BatchGenerationCancelledPersistencePlan::from_sources(
-        task, snapshot,
-    ))
+    Ok(BatchGenerationCancelledPersistencePlan::from_sources(task))
 }
 
 pub(crate) async fn cancel_owned_batch_generation_runtime_command(
@@ -588,20 +567,14 @@ pub(crate) async fn cancel_owned_batch_generation_runtime_command(
     batch_id: &str,
     user_id: &str,
 ) -> Result<Value, CancelBatchGenerationTaskCommandError> {
-    let (task, snapshot) = load_owned_batch_generation_task_sources(db, batch_id, user_id)
+    let task = load_owned_task(db, batch_id, user_id)
         .await
-        .map_err(map_prepare_owned_batch_generation_cancel_sources_error)?
-        .into_parts();
-
-    let response_payload =
-        prepare_batch_generation_cancel_persistence_plan(&task, snapshot.as_ref())
-            .map_err(map_prepare_batch_generation_cancel_persistence_error)?
-            .persist(db)
-            .await
-            .map_err(CancelBatchGenerationTaskCommandError::Domain)?;
-    global_cooperative_cancellation_registry()
-        .cancel(CooperativeCancellationScope::BatchGeneration, batch_id);
-    Ok(response_payload)
+        .map_err(CancelBatchGenerationTaskCommandError::Task)?;
+    prepare_batch_generation_cancel_persistence_plan(&task)
+        .map_err(map_prepare_batch_generation_cancel_persistence_error)?
+        .persist(db)
+        .await
+        .map_err(CancelBatchGenerationTaskCommandError::Domain)
 }
 
 #[derive(Debug, Clone, PartialEq)]

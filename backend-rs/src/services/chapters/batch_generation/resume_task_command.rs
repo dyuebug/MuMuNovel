@@ -158,6 +158,7 @@ mod tests {
         PrepareSingleChapterGenerationRequestError, SingleChapterGenerationTarget,
     };
     use crate::services::chapters::single_generation::runtime_state::SingleGenerationRuntimeLaunchInput;
+    use crate::services::chapters::test_support::seed_resume_settings;
     use crate::services::generation::contract::{
         build_generation_contract_snapshot, merge_generation_contract_runtime_snapshot,
         GenerationIntentKind, GenerationIntentV1, GenerationTarget, StoryPacketV1,
@@ -477,29 +478,6 @@ mod tests {
             .await
             .expect("create foreshadows table");
         db
-    }
-
-    async fn seed_resume_settings(db: &DatabaseConnection, user_id: &str) {
-        let now = Utc::now().naive_utc();
-        let settings = settings::ActiveModel {
-            id: Set("settings-1".to_string()),
-            user_id: Set(user_id.to_string()),
-            api_provider: Set("openai".to_string()),
-            api_key: Set("sk-resume-owner".to_string()),
-            api_base_url: Set("https://api.example.com/v1".to_string()),
-            api_backup_urls: Set(None),
-            provider_type: Set("openai".to_string()),
-            fallback_strategy: Set("manual".to_string()),
-            azure_api_version: Set(None),
-            llm_model: Set("stored-model".to_string()),
-            temperature: Set(0.6),
-            max_tokens: Set(2048),
-            system_prompt: Set(Some("resume-owner-prompt".to_string())),
-            preferences: Set(Some("{}".to_string())),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        settings.insert(db).await.expect("insert settings");
     }
 
     async fn seed_resume_project_and_chapters(db: &DatabaseConnection, user_id: &str) {

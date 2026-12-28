@@ -6,7 +6,7 @@ use crate::services::chapters::generation::runtime::story_repair_quality_context
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
 use crate::services::chapters::single_generation::prepare::check_chapter_generation_prerequisites;
 
-use super::follow_up_analysis_owner::FollowUpAnalysisError;
+use super::follow_up_analysis_owner::{FollowUpAnalysisError, MAX_ANALYSIS_ATTEMPTS};
 use super::{
     build_batch_generation_selected_candidate_event_snapshot, load_chapter_generation_snapshot,
     persist_batch_generation_runtime_plan,
@@ -147,327 +147,198 @@ impl PreparedBatchGenerationStepExecution {
         chapter_id: &str,
         progress: &BatchGenerationStepProgress,
     ) -> BatchGenerationRuntimeDriverProgression {
-        let mut preparation_retry_count = None;
-
+        let mut expected_retry = None;
         loop {
-            let prepared_step = match Self::prepare(db, task_id, chapter_id, progress).await {
-                Ok(prepared_step) => prepared_step,
-                Err(BatchGenerationAttemptProgression::Retry(next_retry_count)) => {
-                    preparation_retry_count = Some(next_retry_count);
-                    continue;
-                }
-                Err(BatchGenerationAttemptProgression::Driver(driver_progression)) => {
-                    return driver_progression;
-                }
-            };
-
-            let prepared_step = if let Some(retry_count) = preparation_retry_count.take() {
-                Self {
-                    retry_count,
-                    ..prepared_step
-                }
-            } else {
-                prepared_step
-            };
-
-            return prepared_step.execute(db, task_id, session, progress).await;
+            match Self::prepare(db, task_id, chapter_id, progress, expected_retry).await {
+                Ok(step) => return step.execute(db, task_id, session, progress).await,
+                Err(BatchGenerationAttemptProgression::Retry(next)) => expected_retry = Some(next),
+                Err(BatchGenerationAttemptProgression::Driver(outcome)) => return outcome,
+            }
         }
     }
 
-    pub(crate) async fn prepare(
+    async fn prepare(
         db: &DatabaseConnection,
         task_id: &str,
         chapter_id: &str,
         progress: &BatchGenerationStepProgress,
+        expected_retry: Option<i32>,
     ) -> Result<Self, BatchGenerationAttemptProgression> {
-        let Some(task_model) = running_task(db, task_id, None).await else {
+        let Some(task) = running_task(db, task_id, expected_retry).await else {
             return Err(BatchGenerationAttemptProgression::Driver(
                 BatchGenerationRuntimeDriverProgression::Stop,
             ));
         };
-
-        let chapter_model = match chapter::Entity::find_by_id(chapter_id).one(db).await {
-            Ok(Some(chapter_model)) => chapter_model,
-            Ok(None) => {
-                return Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                    BatchGenerationStepFailureContext::new(
-                        chapter_id,
-                        None,
-                        None,
-                        progress,
-                        task_model.current_retry_count,
-                        &format!("章节 {} 不存在", chapter_id),
-                    ),
-                    task_model.max_retries.max(0),
-                    BatchGenerationFailureKind::MissingChapter,
-                )
-                .persist_and_resolve(db, task_id)
-                .await);
+        let (kind, message) = match chapter::Entity::find_by_id(chapter_id).one(db).await {
+            Ok(Some(chapter_model)) if chapter_model.project_id == task.project_id => {
+                return Ok(Self {
+                    chapter_model,
+                    retry_count: task.current_retry_count.max(0),
+                    max_retries: task.max_retries.max(0),
+                });
             }
-            Err(error) => {
-                return Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                    BatchGenerationStepFailureContext::new(
-                        chapter_id,
-                        None,
-                        None,
-                        progress,
-                        task_model.current_retry_count,
-                        &format!("加载章节失败: {}", error),
-                    ),
-                    task_model.max_retries.max(0),
-                    BatchGenerationFailureKind::LoadChapterError,
-                )
-                .persist_and_resolve(db, task_id)
-                .await);
-            }
-        };
-        if chapter_model.project_id != task_model.project_id {
-            return Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
-                BatchGenerationStepFailureContext::new(
-                    chapter_id,
-                    None,
-                    None,
-                    progress,
-                    task_model.current_retry_count,
-                    &format!("章节 {} 项目不匹配", chapter_id),
-                ),
-                task_model.max_retries.max(0),
+            Ok(Some(_)) => (
                 BatchGenerationFailureKind::GenerationError,
-            )
-            .persist_and_resolve(db, task_id)
-            .await);
-        }
+                format!("章节 {chapter_id} 项目不匹配"),
+            ),
+            Ok(None) => (
+                BatchGenerationFailureKind::MissingChapter,
+                format!("章节 {chapter_id} 不存在"),
+            ),
+            Err(error) => (
+                BatchGenerationFailureKind::LoadChapterError,
+                format!("加载章节失败: {error}"),
+            ),
+        };
 
-        Ok(Self {
-            chapter_model,
-            retry_count: task_model.current_retry_count.max(0),
-            max_retries: task_model.max_retries.max(0),
-        })
+        let failure = BatchGenerationStepFailureContext::new(
+            chapter_id,
+            None,
+            None,
+            progress,
+            task.current_retry_count,
+            &message,
+        );
+        Err(BatchGenerationGenericFailureRoutingPlan::from_step_context(
+            failure,
+            task.max_retries.max(0),
+            kind,
+        )
+        .persist_and_resolve(db, task_id)
+        .await)
     }
 
-    pub(crate) async fn execute(
-        self,
+    async fn execute(
+        mut self,
         db: &DatabaseConnection,
         task_id: &str,
         session: &BatchGenerationRuntimeSession,
         progress: &BatchGenerationStepProgress,
     ) -> BatchGenerationRuntimeDriverProgression {
-        let Self {
-            chapter_model,
-            retry_count: initial_retry_count,
-            max_retries,
-        } = self;
-        let mut retry_count = initial_retry_count;
-        let started_at = super::chapter_commit::run_timestamp();
-
         loop {
             if BatchGenerationRuntimePersistencePlan::chapter_started(
-                &chapter_model,
+                &self.chapter_model,
                 progress.completed,
                 progress.total_chapters,
-                retry_count,
+                self.retry_count,
             )
             .persist(db, task_id)
             .await
             .is_err()
             {
-                tracing::warn!("批量生成检查点未提交，停止推进");
+                tracing::warn!(task_id, "批量生成检查点未提交，停止推进");
                 return BatchGenerationRuntimeDriverProgression::Stop;
-            }
-
-            let prerequisite =
-                match check_chapter_generation_prerequisites(db, &chapter_model).await {
-                    Ok(prerequisite) => prerequisite,
-                    Err(error) => {
-                        match BatchGenerationGenericFailureRoutingPlan::from_step_error(
-                            &chapter_model,
-                            progress,
-                            retry_count,
-                            max_retries,
-                            BatchGenerationFailureKind::GenerationError,
-                            &error,
-                        )
-                        .persist_and_resolve(db, task_id)
-                        .await
-                        {
-                            BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                                retry_count = next_retry_count;
-                                continue;
-                            }
-                            BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                                return driver_progression;
-                            }
-                        }
-                    }
-                };
-            if !prerequisite.can_generate {
-                match BatchGenerationGenericFailureRoutingPlan::from_step_error(
-                    &chapter_model,
-                    progress,
-                    retry_count,
-                    max_retries,
-                    BatchGenerationFailureKind::GenerationError,
-                    &format!("章节生成失败: {}", prerequisite.error_message),
-                )
-                .persist_and_resolve(db, task_id)
-                .await
-                {
-                    BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                        retry_count = next_retry_count;
-                        continue;
-                    }
-                    BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                        return driver_progression;
-                    }
-                }
             }
 
             let attempt = super::chapter_commit::ChapterAttempt {
                 task_id,
                 user_id: &session.user_id,
-                chapter_id: &chapter_model.id,
-                started_at,
+                chapter_id: &self.chapter_model.id,
+                started_at: super::chapter_commit::run_timestamp(),
                 completed: progress.completed,
-                retry: retry_count,
+                retry: self.retry_count,
             };
-            match BatchGenerationAttemptInputPlan::execute(db, &attempt, session, &chapter_model)
-                .await
-            {
-                Ok(generated_result) => {
-                    if let Some(selected_candidate_event_snapshot) =
-                        build_batch_generation_selected_candidate_event_snapshot(
-                            &generated_result,
-                            session.total_chapters == 1,
-                        )
-                    {
-                        let _ = persist_running_snapshot(
-                            db,
-                            &attempt,
-                            selected_candidate_event_snapshot,
-                        )
-                        .await;
-                    }
-
-                    if let Some(quality_gate_outcome) =
-                        resolve_non_applied_generated_result_quality_gate_outcome(
-                            db,
-                            task_id,
-                            retry_count,
-                            &chapter_model,
-                            progress,
-                            &generated_result,
-                        )
-                        .await
-                    {
-                        match quality_gate_outcome {
-                            BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                                retry_count = next_retry_count;
-                                continue;
-                            }
-                            BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                                return driver_progression;
-                            }
-                        }
-                    }
-
-                    match BatchGenerationPostWriteGuardPlan::for_chapter(&chapter_model.id)
-                        .execute(db, task_id)
-                        .await
-                    {
-                        Ok(BatchGenerationPostWriteGuardOutcome::Continue) => {}
-                        Ok(BatchGenerationPostWriteGuardOutcome::Stop) => {
-                            return BatchGenerationRuntimeDriverProgression::Stop;
-                        }
-                        Err(error) => {
-                            match BatchGenerationGenericFailureRoutingPlan::from_step_error(
-                                &chapter_model,
-                                progress,
-                                retry_count,
-                                max_retries,
-                                BatchGenerationFailureKind::GenerationError,
-                                &error,
-                            )
-                            .persist_and_resolve(db, task_id)
-                            .await
-                            {
-                                BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                                    retry_count = next_retry_count;
-                                    continue;
-                                }
-                                BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                                    return driver_progression;
-                                }
-                            }
-                        }
-                    }
-
-                    let analysis = BatchGenerationFollowUpAnalysisPlan::from_generated_result(
-                        &generated_result,
-                    )
-                    .execute(db, &attempt, session)
-                    .await;
-                    let terminal = match analysis {
-                        Ok(state) => BatchGenerationPostAnalysisTerminalPlan::on_success(
-                            &chapter_model,
-                            progress,
-                            state,
-                        ),
-                        Err(FollowUpAnalysisError::Checkpoint) => {
-                            tracing::warn!(task_id, "分析检查点未提交，停止推进");
-                            return BatchGenerationRuntimeDriverProgression::Stop;
-                        }
-                        Err(FollowUpAnalysisError::Analysis(error)) => {
-                            BatchGenerationPostAnalysisTerminalPlan::on_failure(
-                                &chapter_model,
-                                progress,
-                                error,
-                            )
-                        }
-                    };
-                    match terminal.execute(db, task_id, retry_count).await {
-                        BatchGenerationAttemptProgression::Retry(next) => retry_count = next,
-                        BatchGenerationAttemptProgression::Driver(progression) => {
-                            return progression
-                        }
-                    }
-                }
-                Err(error) if error == super::chapter_commit::CHANGED => {
-                    let failed = BatchGenerationStepFailureContext::from_chapter(
-                        &chapter_model,
+            let progression = match self.execute_attempt(db, &attempt, session, progress).await {
+                Ok(progression) => progression,
+                Err(error) => {
+                    BatchGenerationGenericFailureRoutingPlan::from_step_error(
+                        &self.chapter_model,
                         progress,
-                        retry_count,
-                        &error,
-                    )
-                    .failure_plan(BatchGenerationFailureKind::GenerationError);
-                    persist_batch_generation_runtime_plan(db, task_id, failed).await;
-                    return BatchGenerationRuntimeDriverProgression::Stop;
-                }
-                Err(error) if error == super::chapter_commit::STALE => {
-                    tracing::warn!(task_id, "批量章节写入已过期或内容已变更，停止执行");
-                    return BatchGenerationRuntimeDriverProgression::Stop;
-                }
-                Err(task_error_message) => {
-                    match BatchGenerationGenericFailureRoutingPlan::from_step_error(
-                        &chapter_model,
-                        progress,
-                        retry_count,
-                        max_retries,
+                        self.retry_count,
+                        self.max_retries,
                         BatchGenerationFailureKind::GenerationError,
-                        &task_error_message,
+                        &error,
                     )
                     .persist_and_resolve(db, task_id)
                     .await
-                    {
-                        BatchGenerationAttemptProgression::Retry(next_retry_count) => {
-                            retry_count = next_retry_count;
-                        }
-                        BatchGenerationAttemptProgression::Driver(driver_progression) => {
-                            return driver_progression;
-                        }
-                    }
                 }
+            };
+            match progression {
+                BatchGenerationAttemptProgression::Retry(next) => self.retry_count = next,
+                BatchGenerationAttemptProgression::Driver(outcome) => return outcome,
             }
         }
+    }
+
+    // 只有普通生成错误交给外层重试。执行权、正文冲突和分析失败各自保留原有终止语义。
+    async fn execute_attempt(
+        &self,
+        db: &DatabaseConnection,
+        attempt: &super::chapter_commit::ChapterAttempt<'_>,
+        session: &BatchGenerationRuntimeSession,
+        progress: &BatchGenerationStepProgress,
+    ) -> Result<BatchGenerationAttemptProgression, String> {
+        use BatchGenerationAttemptProgression::Driver;
+        use BatchGenerationRuntimeDriverProgression::Stop;
+        let chapter = &self.chapter_model;
+        let task_id = attempt.task_id;
+        let prerequisite = check_chapter_generation_prerequisites(db, chapter).await?;
+        if !prerequisite.can_generate {
+            return Err(format!("章节生成失败: {}", prerequisite.error_message));
+        }
+
+        let generated =
+            match BatchGenerationAttemptInputPlan::execute(db, attempt, session, chapter).await {
+                Ok(result) => result,
+                Err(error) if error == super::chapter_commit::CHANGED => {
+                    return Ok(Driver(
+                        fail_changed_chapter(db, task_id, chapter, progress, attempt.retry).await,
+                    ));
+                }
+                Err(error) if error == super::chapter_commit::STALE => {
+                    tracing::warn!(task_id, "批量章节写入已过期或内容已变更，停止执行");
+                    return Ok(Driver(Stop));
+                }
+                Err(error) => return Err(error),
+            };
+        if let Some(snapshot) = build_batch_generation_selected_candidate_event_snapshot(
+            &generated,
+            session.total_chapters == 1,
+        ) {
+            let _ = persist_running_snapshot(db, attempt, snapshot).await;
+        }
+
+        if let Some(outcome) = resolve_non_applied_generated_result_quality_gate_outcome(
+            db,
+            task_id,
+            attempt.retry,
+            chapter,
+            progress,
+            &generated,
+        )
+        .await
+        {
+            return Ok(outcome);
+        }
+        if BatchGenerationPostWriteGuardPlan::for_chapter(&chapter.id)
+            .execute(db, task_id)
+            .await?
+            == BatchGenerationPostWriteGuardOutcome::Stop
+        {
+            return Ok(Driver(Stop));
+        }
+
+        let analysis = BatchGenerationFollowUpAnalysisPlan::from_generated_result(&generated)
+            .execute(db, attempt, session)
+            .await;
+        let terminal = match analysis {
+            Ok(state) => {
+                BatchGenerationPostAnalysisTerminalPlan::on_success(chapter, progress, state)
+            }
+            Err(FollowUpAnalysisError::Changed) => {
+                return Ok(Driver(
+                    fail_changed_chapter(db, task_id, chapter, progress, attempt.retry).await,
+                ));
+            }
+            Err(FollowUpAnalysisError::Checkpoint) => {
+                tracing::warn!(task_id, "分析检查点未提交，停止推进");
+                return Ok(Driver(Stop));
+            }
+            Err(FollowUpAnalysisError::Analysis(error)) => {
+                BatchGenerationPostAnalysisTerminalPlan::on_failure(chapter, progress, error)
+            }
+        };
+        Ok(terminal.execute(db, task_id, attempt.retry).await)
     }
 
     #[cfg(test)]
@@ -590,6 +461,24 @@ async fn running_task(
     }
 }
 
+async fn fail_changed_chapter(
+    db: &DatabaseConnection,
+    task_id: &str,
+    chapter: &chapter::Model,
+    progress: &BatchGenerationStepProgress,
+    retry_count: i32,
+) -> BatchGenerationRuntimeDriverProgression {
+    let failed = BatchGenerationStepFailureContext::from_chapter(
+        chapter,
+        progress,
+        retry_count,
+        super::chapter_commit::CHANGED,
+    )
+    .failure_plan(BatchGenerationFailureKind::GenerationError);
+    persist_batch_generation_runtime_plan(db, task_id, failed).await;
+    BatchGenerationRuntimeDriverProgression::Stop
+}
+
 fn quality_retry_plan(
     chapter: &chapter::Model,
     progress: &BatchGenerationStepProgress,
@@ -645,14 +534,26 @@ impl BatchGenerationRuntimeLifecyclePlan {
     }
 
     async fn execute_run(self, db: &DatabaseConnection, task_id: &str) {
-        if BatchGenerationRuntimePersistencePlan::preparing(self.session.total_chapters)
-            .persist(db, task_id)
-            .await
-            .is_err()
-        {
-            tracing::warn!("批量生成检查点未提交，停止推进");
+        let Ok(registration) = BatchGenerationRuntimePersistencePlan::claim(
+            db,
+            task_id,
+            &self.session.user_id,
+            self.session.total_chapters,
+        )
+        .await
+        else {
+            tracing::warn!(task_id, "批量生成任务未领取，停止推进");
             return;
+        };
+        let token = registration.token();
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {}
+            _ = self.run_chapters(db, task_id) => {}
         }
+    }
+
+    async fn run_chapters(self, db: &DatabaseConnection, task_id: &str) {
         let mut progress = BatchGenerationStepProgress::new(0, self.session.total_chapters);
 
         for chapter_id in &self.chapter_ids {
@@ -836,15 +737,16 @@ impl BatchGenerationPostAnalysisTerminalPlan {
                 BatchGenerationRuntimeDriverProgression::Continue(next),
             ),
             Err(error) if error == super::chapter_commit::CHANGED => {
-                let failed = BatchGenerationStepFailureContext::from_chapter(
-                    &self.chapter_model,
-                    &self.progress,
-                    task.current_retry_count,
-                    &error,
+                BatchGenerationAttemptProgression::Driver(
+                    fail_changed_chapter(
+                        db,
+                        task_id,
+                        &self.chapter_model,
+                        &self.progress,
+                        task.current_retry_count,
+                    )
+                    .await,
                 )
-                .failure_plan(BatchGenerationFailureKind::GenerationError);
-                persist_batch_generation_runtime_plan(db, task_id, failed).await;
-                stop
             }
             Err(_) => {
                 tracing::warn!(task_id, "章节成功检查点未提交，停止推进");
@@ -866,20 +768,23 @@ impl BatchGenerationPostAnalysisTerminalPlan {
                 Some(self.chapter_model.chapter_number),
                 Some(&self.chapter_model.title),
                 self.progress.clone(),
-                3,
+                MAX_ANALYSIS_ATTEMPTS,
             ),
             BatchGenerationFailureKind::GenerationError,
-            format!("章节分析失败，已重试3次: {}", analysis_error),
             format!(
-                "第{}章分析失败，已重试3次: {}",
+                "章节分析失败，已重试{MAX_ANALYSIS_ATTEMPTS}次: {}",
+                analysis_error
+            ),
+            format!(
+                "第{}章分析失败，已重试{MAX_ANALYSIS_ATTEMPTS}次: {}",
                 self.chapter_model.chapter_number, analysis_error
             ),
         );
         failure.expected_retry_count = Some(retry_count);
         failure.runtime_patch = Some(json!({
             "analysis_last_error": analysis_error,
-            "analysis_retry_count": 3,
-            "analysis_max_retries": 3,
+            "analysis_retry_count": MAX_ANALYSIS_ATTEMPTS,
+            "analysis_max_retries": MAX_ANALYSIS_ATTEMPTS,
         }));
         persist_batch_generation_runtime_plan(db, task_id, failure).await;
         BatchGenerationAttemptProgression::Driver(BatchGenerationRuntimeDriverProgression::Stop)

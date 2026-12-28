@@ -1,4 +1,4 @@
-use crate::models::batch_generation_task;
+use crate::models::{batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::task_status::ChapterTaskStatus;
 use crate::tasks::batch_capacity::{self, AdmissionError};
 use chrono::{NaiveDateTime, Utc};
@@ -85,6 +85,7 @@ pub(crate) fn merge_batch_generation_runtime_state(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn project_merged_batch_generation_runtime_state(
     current_workflow_runtime_state: Option<&Value>,
     incoming_workflow_runtime_state: &Value,
@@ -110,7 +111,7 @@ pub(crate) async fn upsert_batch_generation_runtime_snapshot(
     db: &impl ConnectionTrait,
     task_id: &str,
     workflow_runtime_state: Value,
-) -> Result<(), String> {
+) -> Result<batch_generation_snapshot::Model, String> {
     upsert_chapter_generation_runtime_snapshot(
         db,
         task_id,

@@ -248,14 +248,13 @@ pub(crate) async fn persist_chapter_generation_runtime_snapshot(
     workflow_runtime_state: Value,
     write_mode: ChapterGenerationSnapshotWriteMode,
     now: NaiveDateTime,
-) -> Result<(), String> {
+) -> Result<batch_generation_snapshot::Model, String> {
     let existing = load_chapter_generation_snapshot(db, task_id).await?;
 
     if let Some(snapshot) = existing {
         let mut active: batch_generation_snapshot::ActiveModel = snapshot.into();
         write_mode.apply_to_active_model(&mut active, workflow_runtime_state, now);
-        active.update(db).await.map_err(|error| error.to_string())?;
-        return Ok(());
+        return active.update(db).await.map_err(|error| error.to_string());
     }
 
     let active = batch_generation_snapshot::ActiveModel {
@@ -273,8 +272,7 @@ pub(crate) async fn persist_chapter_generation_runtime_snapshot(
         created_at: Set(Some(now)),
         updated_at: Set(Some(now)),
     };
-    active.insert(db).await.map_err(|error| error.to_string())?;
-    Ok(())
+    active.insert(db).await.map_err(|error| error.to_string())
 }
 
 pub(crate) async fn upsert_chapter_generation_runtime_snapshot(
@@ -282,7 +280,7 @@ pub(crate) async fn upsert_chapter_generation_runtime_snapshot(
     task_id: &str,
     workflow_runtime_state: Value,
     now: NaiveDateTime,
-) -> Result<(), String> {
+) -> Result<batch_generation_snapshot::Model, String> {
     persist_chapter_generation_runtime_snapshot(
         db,
         task_id,

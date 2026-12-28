@@ -126,14 +126,20 @@ impl CooperativeCancellationRegistry {
         }
     }
 
-    pub(crate) fn cancel(&self, scope: CooperativeCancellationScope, task_id: &str) -> bool {
+    pub(crate) fn current_token(
+        &self,
+        scope: CooperativeCancellationScope,
+        task_id: &str,
+    ) -> Option<CooperativeCancellationToken> {
         let key = CooperativeCancellationKey::new(scope, task_id);
-        let token = self
-            .read_registrations()
+        self.read_registrations()
             .get(&key)
-            .map(|registration| registration.token.clone());
+            .map(|registration| registration.token.clone())
+    }
 
-        token.map(|token| token.cancel()).unwrap_or(false)
+    pub(crate) fn cancel(&self, scope: CooperativeCancellationScope, task_id: &str) -> bool {
+        self.current_token(scope, task_id)
+            .is_some_and(|token| token.cancel())
     }
 
     fn remove_if_current(&self, key: &CooperativeCancellationKey, registration_id: u64) -> bool {
@@ -232,6 +238,24 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), token.cancelled())
             .await
             .expect("cancelled token should resolve immediately");
+    }
+
+    #[test]
+    fn deferred_cancel_does_not_signal_a_replacement_run() {
+        let registry = CooperativeCancellationRegistry::default();
+        let scope = CooperativeCancellationScope::BatchGeneration;
+        let id = "immediate-resume";
+        let original = registry.register(scope, id);
+        let pending = registry.current_token(scope, id).unwrap();
+        assert!(!original.token().is_cancelled());
+        // 原执行器在事务提交后退出，同一任务立即恢复，再投递旧取消。
+        assert!(original.cleanup());
+        let replacement = registry.register(scope, id);
+        assert!(pending.cancel());
+        assert!(original.token().is_cancelled());
+        assert!(!replacement.token().is_cancelled());
+        assert!(replacement.cleanup());
+        assert!(registry.current_token(scope, id).is_none());
     }
 
     #[test]
