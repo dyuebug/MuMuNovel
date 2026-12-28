@@ -4810,7 +4810,11 @@ async fn assert_single_terminal_owner(db: DatabaseConnection, batch_id: &str) {
     let mut stale = terminal_task.clone();
     stale.status = "running".into();
     stale.started_at = Some(chrono::Utc::now().naive_utc() - chrono::Duration::hours(1));
-    let (observed,changed)=crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed_with_snapshot(&db,stale,None).await.unwrap();
+    use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed_with_snapshot;
+    let (state, changed) = recover_generation_task_if_needed_with_snapshot(&db, stale, None)
+        .await
+        .unwrap();
+    let (observed, observed_snapshot) = state.into_parts();
     assert!(!changed);
     assert_eq!(observed, terminal_task);
     let terminal_snapshot = batch_generation_snapshot::Entity::find()
@@ -4819,6 +4823,7 @@ async fn assert_single_terminal_owner(db: DatabaseConnection, batch_id: &str) {
         .await
         .expect("load terminal race snapshot")
         .expect("terminal race snapshot exists");
+    assert_eq!(observed_snapshot.as_ref(), Some(&terminal_snapshot));
     let terminal_runtime_state = terminal_snapshot
         .workflow_runtime_state
         .expect("terminal race runtime state");
@@ -5759,9 +5764,10 @@ async fn assert_analysis_after_exit(db: &DatabaseConnection, phase: &str, state:
     // 重启后只模拟时间流逝，原请求、章节范围和分析关联均来自退出前的数据库。
     let task_row = task().await.unwrap().unwrap();
     let (expired, _) = expire_analysis_batch(db, task_row).await;
-    let (failed, changed) = recover_generation_task_if_needed(db, expired)
+    let (state, changed) = recover_generation_task_if_needed(db, expired)
         .await
         .unwrap();
+    let (failed, _) = state.into_parts();
     assert!(changed);
     assert_eq!(failed.status, "failed");
     if phase == "after-publish" {
@@ -5918,7 +5924,8 @@ async fn assert_analysis_recovery(db: &DatabaseConnection, case: &str) {
     } else {
         let (updated, changed) = result.unwrap();
         assert!(changed);
-        assert_eq!(updated.status, "failed");
+        assert_eq!(updated.task().status, "failed");
+        assert_eq!(updated.snapshot(), Some(&snapshot));
     }
     assert_eq!(
         super::load_chapter_generation_snapshot(db, &batch.id)
@@ -9216,6 +9223,10 @@ async fn assert_resume_position_until_claim(db: &DatabaseConnection) {
             patch,
         )));
         let damaged = row.update(db).await.unwrap();
+        assert_eq!(
+            queued.check_dispatch(damaged.workflow_runtime_state.as_ref()),
+            Err("checkpoint_changed")
+        );
         assert!(Plan::claim(db, &queued, &task.user_id, 1).await.is_err());
         assert_eq!(read_task().await.unwrap().as_ref(), Some(&pending));
         assert_eq!(snapshot().await.unwrap(), Some(damaged));
@@ -9228,10 +9239,15 @@ async fn assert_resume_position_until_claim(db: &DatabaseConnection) {
 
 #[tokio::test]
 async fn invalid_dispatch_marker_does_not_consume_the_pending_task() {
-    use super::BatchGenerationRuntimePersistencePlan as Plan;
+    use super::{
+        BatchGenerationResumeResetPersistencePlan as Reset,
+        BatchGenerationRuntimePersistencePlan as Plan, ResumeBatchGenerationCommandState,
+    };
+    use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed;
     let db = crate::services::chapters::test_support::task_db().await;
     let mut task = build_task("pending");
     task.id = "damaged-dispatch".into();
+    task.created_at = Some(chrono::Utc::now().naive_utc() - chrono::Duration::minutes(10));
     let id = task.id.as_str();
     let queued = super::GenerationTaskWrite::Create
         .persist(&db, id, task.clone().into(), json!({"phase":"pending"}))
@@ -9239,7 +9255,25 @@ async fn invalid_dispatch_marker_does_not_consume_the_pending_task() {
         .unwrap();
     let snapshot = || super::load_chapter_generation_snapshot(&db, id);
     let original = snapshot().await.unwrap().unwrap();
-    for state in [json!({}), json!({"generation_dispatch_id": 1}), Value::Null] {
+    assert_eq!(
+        queued.check_dispatch(original.workflow_runtime_state.as_ref()),
+        Ok(())
+    );
+    assert_eq!(queued.check_dispatch(None), Err("invalid_snapshot"));
+    for (state, reason) in [
+        (Value::Null, "invalid_snapshot"),
+        (json!({}), "invalid_dispatch_id"),
+        (json!({"generation_dispatch_id":" "}), "invalid_dispatch_id"),
+        (
+            json!({"generation_dispatch_id":"another"}),
+            "dispatch_mismatch",
+        ),
+        (
+            json!({"generation_dispatch_id": 1, "phase":"pending"}),
+            "invalid_dispatch_id",
+        ),
+    ] {
+        assert_eq!(queued.check_dispatch(Some(&state)), Err(reason));
         let mut row: batch_generation_snapshot::ActiveModel = original.clone().into();
         row.workflow_runtime_state = Set(Some(state));
         let damaged = row.update(&db).await.unwrap();
@@ -9254,6 +9288,41 @@ async fn invalid_dispatch_marker_does_not_consume_the_pending_task() {
             Some(&task)
         );
     }
+    let (state, changed) = recover_generation_task_if_needed(&db, task.clone())
+        .await
+        .unwrap();
+    let (waiting, _) = state.into_parts();
+    assert!(!changed);
+    assert_eq!(waiting, task);
+
+    let mut row: batch_generation_snapshot::ActiveModel = snapshot().await.unwrap().unwrap().into();
+    row.updated_at = Set(task.created_at);
+    let damaged = row.update(&db).await.unwrap();
+    let (state, changed) = recover_generation_task_if_needed(&db, waiting)
+        .await
+        .unwrap();
+    let (failed, retained) = state.into_parts();
+    assert_eq!(retained.as_ref(), Some(&damaged));
+    assert!(changed);
+    assert_eq!(failed.status, "failed");
+    assert!(failed
+        .error_message
+        .as_deref()
+        .unwrap()
+        .contains("启动超时"));
+    assert_eq!(snapshot().await.unwrap().as_ref(), Some(&damaged));
+
+    let fresh = Reset::from_resume_task_with_existing_runtime_state(
+        &ResumeBatchGenerationCommandState::from_task(&failed),
+        None,
+        damaged.workflow_runtime_state,
+    )
+    .persist(&db)
+    .await
+    .unwrap();
+    assert_ne!(queued, fresh);
+    assert!(Plan::claim(&db, &queued, &task.user_id, 1).await.is_err());
+    let _registration = Plan::claim(&db, &fresh, &task.user_id, 1).await.unwrap();
 }
 
 #[tokio::test]

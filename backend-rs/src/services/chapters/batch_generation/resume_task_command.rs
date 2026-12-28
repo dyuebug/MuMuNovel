@@ -2157,9 +2157,9 @@ mod tests {
         snapshot.workflow_runtime_state = Set(Some(state));
         snapshot.update(&db).await.unwrap();
 
-        let (failed, recovered) = recover_generation_task_if_needed(&db, task).await.unwrap();
+        let (state, recovered) = recover_generation_task_if_needed(&db, task).await.unwrap();
         assert!(recovered);
-        assert_eq!(failed.status, "failed");
+        assert_eq!(state.task().status, "failed");
         let plan = prepare_single_resume(&db).await.unwrap();
         plan.persist_and_dispatch(&db).await.unwrap();
         assert_eq!(wait_single_terminal(&db).await.status, "completed");

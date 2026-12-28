@@ -49,10 +49,12 @@ pub(crate) use self::stream_state_owner::{
     BatchGenerationStreamState,
 };
 #[cfg(test)]
+pub(crate) use self::task_recovery_owner::recover_generation_task_if_needed_with_snapshot;
+#[cfg(test)]
 use self::task_recovery_owner::resolve_generation_task_auto_recovery_error;
 pub(crate) use self::task_recovery_owner::{
-    build_batch_generation_task_recovery_owner_contract, recover_generation_task_if_needed,
-    recover_generation_task_if_needed_with_snapshot,
+    build_batch_generation_task_recovery_owner_contract, load_active_generation_task_states,
+    recover_generation_task_if_needed,
 };
 
 use crate::models::batch_generation_task;
@@ -628,6 +630,72 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[tokio::test]
     #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_timeout_read_returns_claimed_task_and_latest_checkpoint() {
+        use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+        use tokio::time::{timeout, Duration};
+
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let now = Utc::now().naive_utc();
+        let mut pending = build_task("pending");
+        pending.created_at = Some(now - ChronoDuration::minutes(5));
+        let pending = batch_generation_task::ActiveModel::from(pending)
+            .insert(&db)
+            .await
+            .unwrap();
+        let mut snapshot = build_snapshot();
+        snapshot.updated_at = pending.created_at;
+        let snapshot = batch_generation_snapshot::ActiveModel::from(snapshot)
+            .insert(&db)
+            .await
+            .unwrap();
+
+        // 两个读者先看到疑似超时的排队任务，再等待领取事务提交。
+        let tx = db.begin().await.unwrap();
+        let mut task: batch_generation_task::ActiveModel = pending.clone().into();
+        task.status = Set("running".into());
+        task.started_at = Set(Some(now));
+        let claimed = task.update(&tx).await.unwrap();
+        let mut row: batch_generation_snapshot::ActiveModel = snapshot.into();
+        row.updated_at = Set(Some(now));
+        row.workflow_runtime_state = Set(Some(json!({"phase":"preparing","progress":0})));
+        let latest = row.update(&tx).await.unwrap();
+
+        let detail = super::load_owned_batch_generation_task_read_state(&db, "task-1", "user-1");
+        let active =
+            super::active_query_owner::load_active_batch_generation_read_contexts_for_tasks(
+                &db,
+                vec![pending],
+            );
+        tokio::pin!(detail, active);
+        let wait = Duration::from_millis(250);
+        let (detail_wait, active_wait) =
+            tokio::join!(timeout(wait, &mut detail), timeout(wait, &mut active));
+        assert!(detail_wait.is_err());
+        assert!(active_wait.is_err());
+        tx.commit().await.unwrap();
+        let (detail, active) = timeout(Duration::from_secs(5), async {
+            tokio::join!(detail, active)
+        })
+        .await
+        .unwrap();
+        let (task, snapshot) = detail.unwrap().into_parts();
+        assert_eq!(task, claimed);
+        assert_eq!(snapshot.as_ref(), Some(&latest));
+        let active = active.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].task, claimed);
+        assert_eq!(
+            active[0].workflow_runtime_state,
+            latest.workflow_runtime_state
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
     async fn postgres_pending_scan_respects_requeue_and_terminal_states() {
         let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
             .await
@@ -643,12 +711,16 @@ mod tests {
         for (id, status) in [
             ("lost", "pending"),
             ("task-1", "pending"),
+            ("legacy", "pending"),
+            ("undated", "pending"),
             ("active", "running"),
             ("cancelled", "cancelled"),
         ] {
             let mut task = build_task(status);
             task.id = id.into();
-            task.created_at = Some(now - ChronoDuration::minutes(10));
+            if !matches!(id, "legacy" | "undated") {
+                task.created_at = Some(now - ChronoDuration::minutes(10));
+            }
             batch_generation_task::ActiveModel::from(task)
                 .insert(&db)
                 .await
@@ -660,15 +732,25 @@ mod tests {
             .insert(&db)
             .await
             .unwrap();
+        let mut legacy = build_snapshot();
+        legacy.id = "legacy-snapshot".into();
+        legacy.batch_task_id = "legacy".into();
+        legacy.updated_at = Some(now - ChronoDuration::minutes(4));
+        batch_generation_snapshot::ActiveModel::from(legacy)
+            .insert(&db)
+            .await
+            .unwrap();
 
         assert_eq!(
             expire_pending_page(&db, Some("lost")).await.unwrap(),
             (None, 0)
         );
-        assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 1));
+        assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 2));
         assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 0));
         for (id, expected) in [
             ("lost", "failed"),
+            ("legacy", "failed"),
+            ("undated", "pending"),
             ("task-1", "pending"),
             ("active", "running"),
             ("cancelled", "cancelled"),
@@ -679,8 +761,71 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(task.status, expected);
-            assert_eq!(task.completed_at.is_some(), id == "lost");
+            assert_eq!(task.completed_at.is_some(), expected == "failed");
         }
+    }
+
+    #[tokio::test]
+    async fn pending_scan_advances_past_an_undated_page() {
+        use super::task_recovery_owner::expire_pending_page;
+        use sea_orm::ActiveModelTrait;
+        let db = crate::services::chapters::test_support::task_db().await;
+        for n in 0..=64 {
+            let mut task = build_task("pending");
+            task.id = format!("queued-{n:02}");
+            if n == 64 {
+                task.created_at = Some(Utc::now().naive_utc() - ChronoDuration::minutes(5));
+            }
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        let (cursor, expired) = expire_pending_page(&db, None).await.unwrap();
+        assert_eq!(expired, 0);
+        assert_eq!(cursor.as_deref(), Some("queued-63"));
+        assert_eq!(
+            expire_pending_page(&db, cursor.as_deref()).await.unwrap(),
+            (None, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_recheck_preserves_fresh_requeue_and_uses_locked_snapshot_on_expiry() {
+        use super::recover_generation_task_if_needed_with_snapshot;
+        use sea_orm::{ActiveModelTrait, Set};
+        let db = crate::services::chapters::test_support::task_db().await;
+        let now = Utc::now().naive_utc();
+        let mut task = build_task("pending");
+        task.created_at = Some(now - ChronoDuration::minutes(10));
+        let task = batch_generation_task::ActiveModel::from(task)
+            .insert(&db)
+            .await
+            .unwrap();
+        let mut snapshot = build_snapshot();
+        snapshot.updated_at = Some(now);
+        let fresh = batch_generation_snapshot::ActiveModel::from(snapshot)
+            .insert(&db)
+            .await
+            .unwrap();
+        // 初读缺少快照，锁内已是同一任务的另一次排队。
+        let (state, changed) =
+            recover_generation_task_if_needed_with_snapshot(&db, task.clone(), None)
+                .await
+                .unwrap();
+        assert!(!changed);
+        assert_eq!(state.into_parts(), (task.clone(), Some(fresh.clone())));
+
+        let mut row: batch_generation_snapshot::ActiveModel = fresh.into();
+        row.updated_at = Set(Some(now - ChronoDuration::minutes(4)));
+        let latest = row.update(&db).await.unwrap();
+        let (state, changed) = recover_generation_task_if_needed_with_snapshot(&db, task, None)
+            .await
+            .unwrap();
+        let (failed, snapshot) = state.into_parts();
+        assert!(changed);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(snapshot, Some(latest));
     }
 
     #[test]
@@ -766,8 +911,8 @@ mod tests {
         let mut running = build_task("running");
         let mut pending = build_task("pending");
         let now = naive_datetime(2026, 5, 31, 21, 0, 0);
-        running.started_at = Some(now - ChronoDuration::minutes(10));
-        pending.created_at = Some(now - ChronoDuration::minutes(2));
+        running.started_at = Some(now - ChronoDuration::minutes(15));
+        pending.created_at = Some(now - ChronoDuration::minutes(3));
 
         assert_eq!(
             resolve_generation_task_auto_recovery_error(&running, now),

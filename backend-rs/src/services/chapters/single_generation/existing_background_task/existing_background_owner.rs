@@ -2,16 +2,14 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOr
 use serde_json::{json, Map, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
-use crate::services::chapters::batch_generation::read_context::recover_generation_task_if_needed;
+use crate::services::chapters::batch_generation::read_context::load_active_generation_task_states;
 use crate::services::chapters::generation::execution_contract::active_story_repair_payload_from_runtime_state;
 use crate::services::chapters::generation::runtime::quality_runtime_context_owner::{
     build_generation_quality_runtime_owner_contract,
     resolve_generation_quality_runtime_context_from_persisted_sources,
     GenerationQualityRuntimeContext,
 };
-use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
-    build_chapter_generation_snapshot_owner_contract, load_chapter_generation_snapshot_map,
-};
+use crate::services::chapters::generation::runtime::snapshot_persistence_owner::build_chapter_generation_snapshot_owner_contract;
 use crate::services::chapters::single_generation::prepare::{
     build_single_generation_prepare_owner_contract,
     build_single_generation_task_view_payload_from_task_state,
@@ -263,24 +261,11 @@ pub(crate) async fn load_active_single_generation_existing_background_task_read_
     db: &DatabaseConnection,
     tasks: Vec<batch_generation_task::Model>,
 ) -> Result<Vec<SingleGenerationExistingBackgroundTaskReadState>, String> {
-    let mut active_tasks = Vec::with_capacity(tasks.len());
-
-    for task in tasks {
-        let (task, _) = recover_generation_task_if_needed(db, task).await?;
-        if !single_generation_active_task_statuses().contains(&task.status.as_str()) {
-            continue;
-        }
-
-        active_tasks.push(task);
-    }
-
-    let task_ids: Vec<String> = active_tasks.iter().map(|task| task.id.clone()).collect();
-    let mut snapshots_by_task_id = load_chapter_generation_snapshot_map(db, &task_ids).await?;
-
-    Ok(active_tasks
+    let active = load_active_generation_task_states(db, tasks).await?;
+    Ok(active
         .into_iter()
-        .map(|task| {
-            let snapshot = snapshots_by_task_id.remove(&task.id);
+        .map(|state| {
+            let (task, snapshot) = state.into_parts();
             SingleGenerationExistingBackgroundTaskReadState::from_task_and_snapshot(
                 task,
                 snapshot.as_ref(),

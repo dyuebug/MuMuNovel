@@ -133,15 +133,13 @@ impl OwnedBatchGenerationTaskReadState {
         (self.task, self.snapshot)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_parts(
+    pub(super) fn from_parts(
         task: batch_generation_task::Model,
         snapshot: Option<batch_generation_snapshot::Model>,
     ) -> Self {
         Self { task, snapshot }
     }
 
-    #[cfg(test)]
     pub(crate) fn task(&self) -> &batch_generation_task::Model {
         &self.task
     }
@@ -172,20 +170,11 @@ pub(crate) async fn load_owned_batch_generation_task_read_state(
     batch_id: &str,
     user_id: &str,
 ) -> Result<OwnedBatchGenerationTaskReadState, LoadOwnedBatchGenerationTaskError> {
-    let (task, snapshot) =
-        match load_owned_batch_generation_task_sources(db, batch_id, user_id).await {
-            Ok(sources) => sources.into_parts(),
-            Err(LoadOwnedBatchGenerationTaskSourcesError::Task(error)) => return Err(error),
-            Err(LoadOwnedBatchGenerationTaskSourcesError::Snapshot(error)) => {
-                return Err(LoadOwnedBatchGenerationTaskError::Internal(error))
-            }
-        };
-    let (task, _) =
-        super::recover_generation_task_if_needed_with_snapshot(db, task, snapshot.as_ref())
-            .await
-            .map_err(LoadOwnedBatchGenerationTaskError::Internal)?;
-
-    Ok(OwnedBatchGenerationTaskReadState { task, snapshot })
+    let task = load_owned_task(db, batch_id, user_id).await?;
+    let (state, _) = super::recover_generation_task_if_needed(db, task)
+        .await
+        .map_err(LoadOwnedBatchGenerationTaskError::Internal)?;
+    Ok(state)
 }
 
 pub(crate) fn build_owned_batch_generation_status_payload_from_read_state(

@@ -1,10 +1,11 @@
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde_json::{json, Value};
 
+use super::owned_task_read_state_owner::OwnedBatchGenerationTaskReadState as ReadState;
 use crate::models::{analysis_task, batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::analysis::runtime::query_owner::recover_analysis_in_transaction;
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
@@ -43,7 +44,12 @@ pub(super) async fn expire_pending_page(
         - ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES);
     let mut query = batch_generation_task::Entity::find()
         .filter(Column::Status.eq(ChapterTaskStatus::PENDING))
-        .filter(Column::CreatedAt.lt(cutoff));
+        // 历史任务可能只在快照中有排队时间。无任何时间依据时由共用的超时判断跳过。
+        .filter(
+            Condition::any()
+                .add(Column::CreatedAt.lt(cutoff))
+                .add(Column::CreatedAt.is_null()),
+        );
     if let Some(id) = after {
         query = query.filter(Column::Id.gt(id));
     }
@@ -59,14 +65,14 @@ pub(super) async fn expire_pending_page(
     } else {
         None
     };
-    let snapshots = load_chapter_generation_snapshot_map(db, &ids).await?;
+    let mut snapshots = load_chapter_generation_snapshot_map(db, &ids).await?;
     let mut expired = 0;
-    for task in tasks {
-        let snapshot = snapshots.get(&task.id);
+    for (task_id, task) in ids.iter().zip(tasks) {
+        let snapshot = snapshots.remove(task_id);
         match recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await {
             Ok((_, true)) => expired += 1,
             Ok((_, false)) => {}
-            Err(_) => tracing::warn!("could not reconcile a pending chapter task"),
+            Err(_) => tracing::warn!(task_id, "could not reconcile a pending chapter task"),
         }
     }
     Ok((next, expired))
@@ -154,27 +160,23 @@ pub(crate) fn resolve_generation_task_auto_recovery_error_with_snapshot(
     snapshot: Option<&batch_generation_snapshot::Model>,
     now: NaiveDateTime,
 ) -> Option<String> {
-    if task.status == ChapterTaskStatus::RUNNING {
-        if let Some(last_activity_at) = resolve_running_task_last_activity_at(task, snapshot) {
-            if now - last_activity_at
-                > ChronoDuration::minutes(RUNNING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES)
-            {
-                return Some("任务超时（超过15分钟未完成，已自动恢复）".to_string());
-            }
+    match task.status.as_str() {
+        ChapterTaskStatus::RUNNING => {
+            let last_activity = resolve_running_task_last_activity_at(task, snapshot)?;
+            (now - last_activity
+                > ChronoDuration::minutes(RUNNING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES))
+            .then(|| "任务超时（超过15分钟未完成，已自动恢复）".to_string())
         }
-    } else if task.status == ChapterTaskStatus::PENDING {
-        // 恢复沿用原任务 ID 和创建时间，快照记录本轮重新排队的时间。
-        let queued_at = task.created_at.max(snapshot.and_then(|row| row.updated_at));
-        if let Some(created_at) = queued_at {
-            if now - created_at
-                > ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES)
-            {
-                return Some("任务启动超时（超过3分钟未启动，已自动恢复）".to_string());
-            }
+        ChapterTaskStatus::PENDING => {
+            // 恢复沿用原任务 ID 和创建时间，快照记录本轮重新排队的时间。
+            let queued_at = task
+                .created_at
+                .max(snapshot.and_then(|row| row.updated_at))?;
+            (now - queued_at > ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES))
+                .then(|| "任务启动超时（超过3分钟未启动，已自动恢复）".to_string())
         }
+        _ => None,
     }
-
-    None
 }
 
 fn resolve_running_task_last_activity_at(
@@ -234,16 +236,16 @@ async fn recover_pending_analysis(
 pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
     db: &DatabaseConnection,
     task: batch_generation_task::Model,
-    snapshot: Option<&batch_generation_snapshot::Model>,
-) -> Result<(batch_generation_task::Model, bool), String> {
+    snapshot: Option<batch_generation_snapshot::Model>,
+) -> Result<(ReadState, bool), String> {
     if resolve_generation_task_auto_recovery_error_with_snapshot(
         &task,
-        snapshot,
+        snapshot.as_ref(),
         Utc::now().naive_utc(),
     )
     .is_none()
     {
-        return Ok((task, false));
+        return Ok((ReadState::from_parts(task, snapshot), false));
     }
 
     // 读取与超时处理之间可能发生了提交、取消或恢复。按写入方的顺序先锁任务再读快照。
@@ -255,15 +257,16 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
         .map_err(|e| e.to_string())?
         .filter(|row| row.user_id == task.user_id && row.project_id == task.project_id)
         .ok_or_else(|| "Generation task no longer available".to_string())?;
-    if current.status != task.status {
-        return Ok((current, false));
-    }
+    // 等锁期间可能已领取或重新排队。即使不执行超时迁移，也不能拼接锁前的旧快照。
     let latest = load_chapter_generation_snapshot(&tx, &task.id).await?;
+    if current.status != task.status {
+        return Ok((ReadState::from_parts(current, latest), false));
+    }
     let now = Utc::now().naive_utc();
     let Some(error_message) =
         resolve_generation_task_auto_recovery_error_with_snapshot(&current, latest.as_ref(), now)
     else {
-        return Ok((current, false));
+        return Ok((ReadState::from_parts(current, latest), false));
     };
     if current.status == ChapterTaskStatus::RUNNING {
         if let Some(state) = latest
@@ -283,13 +286,33 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
         .await
         .map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
-    Ok((updated, true))
+    tracing::warn!(task_id = %updated.id, previous_status = %task.status, "章节生成任务已超时，保留检查点等待恢复");
+    Ok((ReadState::from_parts(updated, latest), true))
 }
 
 pub(crate) async fn recover_generation_task_if_needed(
     db: &DatabaseConnection,
     task: batch_generation_task::Model,
-) -> Result<(batch_generation_task::Model, bool), String> {
+) -> Result<(ReadState, bool), String> {
     let snapshot = load_chapter_generation_snapshot(db, &task.id).await?;
-    recover_generation_task_if_needed_with_snapshot(db, task, snapshot.as_ref()).await
+    recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await
+}
+
+// 单章和批量查询保持调用方的任务顺序，只对疑似超时的任务单独加锁复核。
+pub(crate) async fn load_active_generation_task_states(
+    db: &DatabaseConnection,
+    tasks: Vec<batch_generation_task::Model>,
+) -> Result<Vec<ReadState>, String> {
+    let ids: Vec<_> = tasks.iter().map(|task| task.id.clone()).collect();
+    let mut snapshots = load_chapter_generation_snapshot_map(db, &ids).await?;
+    let mut active = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let snapshot = snapshots.remove(&task.id);
+        let (state, _) =
+            recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await?;
+        if ChapterTaskStatus::ACTIVE.contains(&state.task().status.as_str()) {
+            active.push(state);
+        }
+    }
+    Ok(active)
 }

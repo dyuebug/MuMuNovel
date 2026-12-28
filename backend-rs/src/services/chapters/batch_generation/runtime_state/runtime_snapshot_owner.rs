@@ -214,20 +214,42 @@ impl QueuedGeneration {
             && self.last_completed == state[chapter_commit::LAST_COMPLETED]
     }
 
+    // 原因仅用于运行日志，不把派发标识、正文凭据或快照内容带出事务。
+    pub(super) fn check_dispatch(&self, state: Option<&Value>) -> Result<(), &'static str> {
+        let state = state
+            .filter(|state| state.is_object())
+            .ok_or("invalid_snapshot")?;
+        let dispatch_id = state[Self::KEY]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("invalid_dispatch_id")?;
+        if dispatch_id != self.dispatch_id {
+            return Err("dispatch_mismatch");
+        }
+        if !self.matches_position(state) {
+            return Err("checkpoint_changed");
+        }
+        Ok(())
+    }
+
     // 先锁任务，与取消和恢复保持相同的锁顺序。
     pub(crate) async fn matches_snapshot(
         &self,
         txn: &sea_orm::DatabaseTransaction,
     ) -> Result<bool, String> {
-        let snapshot = super::load_chapter_generation_snapshot(txn, &self.task_id).await?;
-        let Some(state) = snapshot
+        let snapshot = super::load_chapter_generation_snapshot(txn, &self.task_id)
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(task_id = %self.task_id, reason = "snapshot_read_failed", "生成任务领取检查失败");
+            })?;
+        let state = snapshot
             .as_ref()
-            .and_then(|row| row.workflow_runtime_state.as_ref())
-        else {
+            .and_then(|row| row.workflow_runtime_state.as_ref());
+        if let Err(reason) = self.check_dispatch(state) {
+            tracing::warn!(task_id = %self.task_id, reason, "生成任务领取被拒绝");
             return Ok(false);
-        };
-        Ok(state[Self::KEY].as_str() == Some(self.dispatch_id.as_str())
-            && self.matches_position(state))
+        }
+        Ok(true)
     }
 }
 

@@ -11,7 +11,6 @@ use crate::services::chapters::batch_generation::task_payload_base::{
     build_batch_generation_task_view_payload_with_quality_context,
     BatchGenerationQualityStatusContext, BatchGenerationTaskViewPayloadVariant,
 };
-use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot_map;
 use crate::services::projects::manage::{ProjectAccessQueryError, ProjectService};
 
 const ACTIVE_BATCH_GENERATION_TASK_LIST_LIMIT_DEFAULT: u64 = 20;
@@ -272,25 +271,11 @@ pub(crate) async fn load_active_batch_generation_read_contexts_for_tasks(
     db: &DatabaseConnection,
     tasks: Vec<batch_generation_task::Model>,
 ) -> Result<Vec<BatchGenerationReadContext>, String> {
-    let task_ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
-    let mut snapshots_by_task_id = load_chapter_generation_snapshot_map(db, &task_ids).await?;
-    let mut active_tasks = Vec::with_capacity(tasks.len());
-
-    for task in tasks {
-        let snapshot = snapshots_by_task_id.remove(&task.id);
-        let (task, _) =
-            super::recover_generation_task_if_needed_with_snapshot(db, task, snapshot.as_ref())
-                .await?;
-        if !active_batch_generation_statuses().contains(&task.status.as_str()) {
-            continue;
-        }
-
-        active_tasks.push((task, snapshot));
-    }
-
-    Ok(active_tasks
+    let active = super::load_active_generation_task_states(db, tasks).await?;
+    Ok(active
         .into_iter()
-        .map(|(task, snapshot)| {
+        .map(|state| {
+            let (task, snapshot) = state.into_parts();
             build_batch_generation_read_context_for_task_and_snapshot(task, snapshot)
         })
         .collect())

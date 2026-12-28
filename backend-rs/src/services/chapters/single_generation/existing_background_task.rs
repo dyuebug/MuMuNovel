@@ -98,6 +98,70 @@ mod tests {
         assert!(!single_generation_existing_background_task_contains_chapter(&task, "chapter-9"));
     }
 
+    #[tokio::test]
+    async fn active_single_read_keeps_task_order_and_snapshot_after_timeout_filtering() {
+        use super::existing_background_owner::load_active_single_generation_existing_background_task_read_states;
+        use chrono::{Duration, Utc};
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        let db = crate::services::chapters::test_support::task_db().await;
+        let now = Utc::now().naive_utc();
+        let mut tasks = Vec::new();
+        for id in ["recent", "expired", "missing"] {
+            let mut task = build_existing_task();
+            task.id = id.into();
+            task.started_at = Some(if id == "missing" {
+                now
+            } else {
+                now - Duration::minutes(20)
+            });
+            tasks.push(
+                batch_generation_task::ActiveModel::from(task)
+                    .insert(&db)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let snapshot = batch_generation_snapshot::Model {
+            id: "recent-snapshot".into(),
+            batch_task_id: "recent".into(),
+            latest_quality_metrics: Some(json!({"overall_score":91})),
+            quality_metrics_history: None,
+            quality_metrics_summary: None,
+            workflow_runtime_state: Some(json!({"progress":55})),
+            created_at: None,
+            updated_at: Some(now),
+        };
+        batch_generation_snapshot::ActiveModel::from(snapshot)
+            .insert(&db)
+            .await
+            .unwrap();
+        let states = load_active_single_generation_existing_background_task_read_states(&db, tasks)
+            .await
+            .unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].task().id, "recent");
+        assert_eq!(states[0].workflow_runtime_state().unwrap()["progress"], 55);
+        assert_eq!(
+            states[0]
+                .quality_status_context()
+                .latest_quality_metrics()
+                .unwrap()["overall_score"],
+            91
+        );
+        assert_eq!(states[1].task().id, "missing");
+        assert!(states[1].workflow_runtime_state().is_none());
+        assert!(states[1]
+            .quality_status_context()
+            .latest_quality_metrics()
+            .is_none());
+        let expired = batch_generation_task::Entity::find_by_id("expired")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.status, "failed");
+    }
+
     #[test]
     fn should_build_single_generation_existing_background_read_state_from_task_and_snapshot() {
         let snapshot = batch_generation_snapshot::Model {
