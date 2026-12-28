@@ -344,6 +344,7 @@ pub(crate) fn build_single_generation_runtime_generated_result_from_content(
         candidate_draft: None,
         candidate_gateway_metadata: None,
         selected_candidate_event_source: None,
+        single_commit: None,
     })
 }
 

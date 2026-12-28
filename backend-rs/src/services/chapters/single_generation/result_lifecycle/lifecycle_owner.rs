@@ -547,6 +547,15 @@ where
         return Ok(());
     };
 
+    update_history_quality_metrics(db, history_model, content, quality_metrics).await
+}
+
+pub(crate) async fn update_history_quality_metrics(
+    db: &impl ConnectionTrait,
+    history_model: generation_history::Model,
+    content: &str,
+    quality_metrics: &Value,
+) -> Result<(), String> {
     let created_at = history_model
         .created_at
         .unwrap_or_else(|| Utc::now().naive_utc());

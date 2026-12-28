@@ -6,7 +6,7 @@ use sea_orm::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::models::{chapter, plot_analysis, project};
+use crate::models::{chapter, generation_history, plot_analysis, project};
 use crate::services::chapters::analysis::analyze::{
     apply_analysis_task_state_by_id, AnalysisTaskIdentity, AnalysisTaskStage,
 };
@@ -24,7 +24,10 @@ use crate::services::chapters::batch_generation::runtime_state::{
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
 use crate::services::chapters::generation::GenerationAttempt;
-use crate::services::chapters::single_generation::result_lifecycle::update_latest_generated_chapter_history_quality_metrics;
+use crate::services::chapters::single_generation::result_lifecycle::{
+    lifecycle_owner::update_history_quality_metrics,
+    update_latest_generated_chapter_history_quality_metrics,
+};
 
 pub(crate) fn build_plot_analysis_active_model(
     chapter_model: &chapter::Model,
@@ -135,6 +138,7 @@ pub(crate) async fn synchronize_chapter_analysis_derivatives<C>(
     db: &C,
     chapter_model: &chapter::Model,
     payload: &Value,
+    committed_history: Option<generation_history::Model>,
 ) -> Result<Value, String>
 where
     C: ConnectionTrait,
@@ -150,14 +154,22 @@ where
         sync_analysis_organization_states_after_persist(db, chapter_model, payload).await?;
 
     if let Some(quality_metrics_payload) = quality_metrics_payload.as_ref() {
-        let chapter_content = chapter_model.content.clone().unwrap_or_default();
-        update_latest_generated_chapter_history_quality_metrics(
-            db,
-            &chapter_model.id,
-            &chapter_content,
-            quality_metrics_payload,
-        )
-        .await?;
+        let content = chapter_model.content.as_deref().unwrap_or_default();
+        match committed_history {
+            Some(history) => {
+                update_history_quality_metrics(db, history, content, quality_metrics_payload)
+                    .await?
+            }
+            None => {
+                update_latest_generated_chapter_history_quality_metrics(
+                    db,
+                    &chapter_model.id,
+                    content,
+                    quality_metrics_payload,
+                )
+                .await?
+            }
+        }
     }
 
     Ok(json!({
@@ -223,7 +235,7 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
     let now = Utc::now().naive_utc();
     let pending = match attempt {
         GenerationAttempt::Direct => None,
-        GenerationAttempt::Single(run) => {
+        GenerationAttempt::Single(run, _) => {
             if user_id != run.user_id {
                 return Err(SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR.into());
             }
@@ -295,8 +307,16 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
         .insert(txn)
         .await
         .map_err(|error| error.to_string())?;
+    let committed_history = match attempt {
+        GenerationAttempt::Single(run, expected) => {
+            run.link_analysis(txn, &current_chapter, &saved_analysis, expected, now)
+                .await?
+        }
+        _ => None,
+    };
     let derivatives =
-        synchronize_chapter_analysis_derivatives(txn, &current_chapter, payload).await?;
+        synchronize_chapter_analysis_derivatives(txn, &current_chapter, payload, committed_history)
+            .await?;
 
     if !task_id.trim().is_empty() {
         let task = AnalysisTaskIdentity {
@@ -321,9 +341,6 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
             json!({(chapter_commit::KEY):commit}),
         )
         .await?;
-    }
-    if let GenerationAttempt::Single(run) = attempt {
-        run.link_analysis(txn, &saved_analysis, now).await?;
     }
     Ok((current_chapter, saved_analysis, derivatives))
 }
@@ -595,7 +612,7 @@ mod tests {
             &db,
             USER_ID,
             &generated,
-            GenerationAttempt::Single(&run),
+            GenerationAttempt::Single(&run, None),
         )
         .await;
         assert!(
@@ -653,7 +670,7 @@ mod tests {
                 "",
                 &digest,
                 &payload,
-                GenerationAttempt::Single(run),
+                GenerationAttempt::Single(run, None),
             )
         };
         assert_eq!(save(&run).await.unwrap_err(), SingleGenerationRun::STALE);

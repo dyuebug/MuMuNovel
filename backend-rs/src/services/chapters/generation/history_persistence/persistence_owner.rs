@@ -375,7 +375,7 @@ pub(crate) async fn persist_generation_attempt(
     match attempt {
         GenerationAttempt::Direct => {}
         GenerationAttempt::Batch(batch) => batch.guard(&txn, chapter_model).await?,
-        GenerationAttempt::Single(run) => run.guard_generation(&txn, chapter_model).await?,
+        GenerationAttempt::Single(run, _) => run.guard_generation(&txn, chapter_model).await?,
     }
     let previous_word_count = chapter_model.word_count.max(0);
     let should_persist_content = result.writes_chapter_content();
@@ -457,8 +457,8 @@ pub(crate) async fn persist_generation_attempt(
 
     match attempt {
         GenerationAttempt::Batch(batch) => batch.record(&txn, &result).await?,
-        GenerationAttempt::Single(run) if should_persist_content => {
-            run.record_commit(&txn, &history_id, &result, now).await?;
+        GenerationAttempt::Single(run, _) if should_persist_content => {
+            result.single_commit = Some(run.record_commit(&txn, &history_id, &result, now).await?);
         }
         _ => {}
     }

@@ -86,7 +86,7 @@ impl NovelAutopilotRepository {
             .insert(&txn)
             .await
             .map_err(database_error)?;
-        synchronize_chapter_analysis_derivatives(&txn, &chapter_model, &commit.payload)
+        synchronize_chapter_analysis_derivatives(&txn, &chapter_model, &commit.payload, None)
             .await
             .map_err(database_error)?;
 

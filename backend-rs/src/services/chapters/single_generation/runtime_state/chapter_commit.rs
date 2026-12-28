@@ -1,6 +1,8 @@
 //! 单章后台生成提交正文后，恢复只继续原结果的质量判定、分析和终态写入。
 use super::SingleGenerationRun;
-use crate::models::{batch_generation_snapshot, chapter, generation_history, plot_analysis};
+use crate::models::{
+    batch_generation_snapshot, chapter, generation_history, plot_analysis, project,
+};
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::runtime::{
     snapshot_persistence_owner::{
@@ -10,7 +12,9 @@ use crate::services::chapters::generation::runtime::{
 };
 use crate::services::chapters::single_generation::result_lifecycle::CHAPTER_GENERATION_HISTORY_MODEL;
 use chrono::NaiveDateTime;
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QuerySelect,
+};
 use serde_json::{json, Value};
 
 pub(crate) const KEY: &str = "single_chapter_commit_v1";
@@ -42,12 +46,17 @@ impl SingleGenerationRun {
     pub(crate) async fn link_analysis(
         &self,
         txn: &DatabaseTransaction,
+        chapter: &chapter::Model,
         analysis: &plot_analysis::Model,
+        expected: Option<&Value>,
         now: NaiveDateTime,
-    ) -> Result<(), String> {
-        let snapshot = load_chapter_generation_snapshot(txn, &self.task_id).await?;
-        let Some(mut commit) = snapshot.as_ref().and_then(pending).cloned() else {
-            return Ok(());
+    ) -> Result<Option<generation_history::Model>, String> {
+        let snapshot = self.lock_snapshot(txn).await?;
+        if snapshot.as_ref().and_then(pending) != expected {
+            return Err(CHANGED.into());
+        }
+        let Some(mut commit) = expected.cloned() else {
+            return Ok(None);
         };
         if commit["task_id"] != self.task_id
             || commit.get("analysis_id").is_some()
@@ -55,10 +64,78 @@ impl SingleGenerationRun {
         {
             return Err(CHANGED.into());
         }
+        // 只允许给本次提交的历史评分。同文编辑也可能改变章节版本。
+        let history_id = commit["history_id"].as_str().ok_or(CHANGED)?;
+        let history = generation_history::Entity::find_by_id(history_id)
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or(CHANGED)?;
+        validated_history_payload(chapter, &history, &commit).ok_or(CHANGED)?;
         commit["analysis_id"] = json!(analysis.id);
         upsert_chapter_generation_runtime_snapshot(txn, &self.task_id, json!({(KEY):commit}), now)
             .await?;
-        Ok(())
+        Ok(Some(history))
+    }
+
+    async fn lock_snapshot(
+        &self,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<batch_generation_snapshot::Model>, String> {
+        batch_generation_snapshot::Entity::find()
+            .filter(batch_generation_snapshot::Column::BatchTaskId.eq(&self.task_id))
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    // 调用方已锁住当前轮次。数据库错误上抛，业务冲突由同一事务写失败终态。
+    pub(super) async fn can_finalize(
+        &self,
+        txn: &DatabaseTransaction,
+        result: &GeneratedChapterResult,
+    ) -> Result<bool, String> {
+        let snapshot = self.lock_snapshot(txn).await?;
+        let expected = result.single_commit.as_ref();
+        if result.chapter_id != self.chapter_id
+            || snapshot.as_ref().and_then(pending) != expected
+            || result.writes_chapter_content() != expected.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(commit) = expected else {
+            return Ok(true);
+        };
+        let restored = restore(
+            txn,
+            &self.task_id,
+            &self.project_id,
+            &self.chapter_id,
+            commit,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if !restored.is_some_and(|saved| {
+            saved.content == result.content
+                && saved.content_applied == result.content_applied
+                && saved.quality_gate_action == result.quality_gate_action
+                && saved.quality_gate_message == result.quality_gate_message
+        }) {
+            return Ok(false);
+        }
+        // 恢复入口的访问检查不能覆盖领取后发生的项目转移。
+        project::Entity::find_by_id(&self.project_id)
+            .select_only()
+            .column(project::Column::Id)
+            .filter(project::Column::UserId.eq(&self.user_id))
+            .lock_shared()
+            .into_tuple::<String>()
+            .one(txn)
+            .await
+            .map(|project| project.is_some())
+            .map_err(|error| error.to_string())
     }
 
     /// 锁定任务再查凭据，即使重新加载过章节也不能重复提交同一次生成。
@@ -81,32 +158,26 @@ impl SingleGenerationRun {
         history_id: &str,
         result: &GeneratedChapterResult,
         now: NaiveDateTime,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         if result.chapter_id != self.chapter_id {
             return Err(CHANGED.into());
         }
-        upsert_chapter_generation_runtime_snapshot(
-            txn,
-            &self.task_id,
-            json!({
-                (KEY): {
-                    "task_id": self.task_id,
-                    "chapter_id": self.chapter_id,
-                    "history_id": history_id,
-                    "digest": chapter_content_digest(&result.content),
-                    "applied": result.content_applied,
-                    "quality_gate_action": result.quality_gate_action,
-                    "quality_gate_message": result.quality_gate_message,
-                }
-            }),
-            now,
-        )
-        .await?;
-        Ok(())
+        let commit = json!({
+            "task_id": self.task_id,
+            "chapter_id": self.chapter_id,
+            "history_id": history_id,
+            "digest": chapter_content_digest(&result.content),
+            "applied": result.content_applied,
+            "quality_gate_action": result.quality_gate_action,
+            "quality_gate_message": result.quality_gate_message,
+        });
+        upsert_chapter_generation_runtime_snapshot(txn, &self.task_id, json!({(KEY):commit}), now)
+            .await?;
+        Ok(commit)
     }
 }
 
-// 预检和领取后共用校验。None 表示凭据无效，不能退回模型重写正文。
+// 预检、领取后和终态提交共用校验。终态事务持有共享锁直至提交。None 表示凭据无效，不能退回模型重写正文。
 pub(crate) async fn restore(
     db: &impl ConnectionTrait,
     task_id: &str,
@@ -120,13 +191,18 @@ pub(crate) async fn restore(
     if commit["task_id"] != task_id || commit["chapter_id"] != chapter_id {
         return Ok(None);
     }
-    let Some(chapter) = chapter::Entity::find_by_id(chapter_id).one(db).await? else {
+    let Some(chapter) = chapter::Entity::find_by_id(chapter_id)
+        .lock_shared()
+        .one(db)
+        .await?
+    else {
         return Ok(None);
     };
     if chapter.project_id != project_id {
         return Ok(None);
     }
     let Some(history) = generation_history::Entity::find_by_id(history_id)
+        .lock_shared()
         .one(db)
         .await?
     else {
@@ -137,21 +213,25 @@ pub(crate) async fn restore(
         let Some(id) = id.as_str().filter(|id| !id.is_empty()) else {
             return Ok(None);
         };
-        let Some(analysis) = plot_analysis::Entity::find_by_id(id).one(db).await? else {
+        let Some(analysis) = plot_analysis::Entity::find_by_id(id)
+            .lock_shared()
+            .one(db)
+            .await?
+        else {
             return Ok(None);
         };
         if !matches_analysis(commit, project_id, &analysis) {
             return Ok(None);
         }
     }
-    Ok(result_from_history(chapter, history, commit))
+    Ok(result_from_history(chapter, &history, commit))
 }
 
-fn result_from_history(
-    chapter: chapter::Model,
-    history: generation_history::Model,
+fn validated_history_payload(
+    chapter: &chapter::Model,
+    history: &generation_history::Model,
     commit: &Value,
-) -> Option<GeneratedChapterResult> {
+) -> Option<Value> {
     // 两行在同一事务使用同一时间写入。比较回读值，兼容两种数据库的时间精度。
     if history.project_id != chapter.project_id
         || history.chapter_id.as_deref() != Some(chapter.id.as_str())
@@ -162,31 +242,47 @@ fn result_from_history(
         return None;
     }
 
-    let content = chapter.content?;
+    let content = chapter.content.as_deref()?;
     let payload: Value = serde_json::from_str(history.generated_content.as_deref()?).ok()?;
     let applied = payload["content_applied"].as_bool()?;
-    if commit["digest"] != chapter_content_digest(&content)
+    if commit["digest"] != chapter_content_digest(content)
         || payload["content"] != content
         || commit["applied"] != applied
     {
         return None;
     }
     // 质量门字段可以显式为空，缺失或类型错误时不能默认为通过。
-    let quality_field =
-        |key: &str| serde_json::from_value::<Option<String>>(commit.get(key)?.clone()).ok();
+    for key in ["quality_gate_action", "quality_gate_message"] {
+        if !matches!(commit.get(key)?, Value::String(_) | Value::Null) {
+            return None;
+        }
+    }
+    payload["attempt_state"].as_str()?;
+    Some(payload)
+}
+
+fn result_from_history(
+    chapter: chapter::Model,
+    history: &generation_history::Model,
+    commit: &Value,
+) -> Option<GeneratedChapterResult> {
+    let payload = validated_history_payload(&chapter, history, commit)?;
+    let applied = payload["content_applied"].as_bool()?;
+    let quality_field = |key: &str| commit[key].as_str().map(str::to_owned);
     Some(GeneratedChapterResult {
+        single_commit: Some(commit.clone()),
         chapter_id: chapter.id,
         chapter_number: chapter.chapter_number,
         title: chapter.title,
-        content,
+        content: chapter.content?,
         word_count: chapter.word_count,
         saved_word_count: chapter.word_count,
         chapter_status: chapter.status,
         content_applied: applied,
         provisional_draft_saved: !applied,
         attempt_state: payload["attempt_state"].as_str()?.to_owned(),
-        quality_gate_action: quality_field("quality_gate_action")?,
-        quality_gate_message: quality_field("quality_gate_message")?,
+        quality_gate_action: quality_field("quality_gate_action"),
+        quality_gate_message: quality_field("quality_gate_message"),
         quality_metrics: payload
             .get("quality_metrics")
             .filter(|v| !v.is_null())

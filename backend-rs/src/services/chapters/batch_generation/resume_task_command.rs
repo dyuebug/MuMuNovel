@@ -1798,6 +1798,13 @@ mod tests {
         ));
     }
 
+    use crate::services::chapters::{
+        generation::runtime::GeneratedChapterResult,
+        single_generation::runtime_state::{
+            chapter_commit as single_commit, SingleGenerationRuntimeOutcome,
+        },
+    };
+
     const SINGLE_TASK: &str = "batch-resume-db-smoke";
     const SINGLE_USER: &str = "user-resume-db-smoke";
     const SINGLE_COMMIT: &str = "single_chapter_commit_v1";
@@ -1848,10 +1855,9 @@ mod tests {
         db: &DatabaseConnection,
         run: &SingleGenerationRun,
         provisional: bool,
-    ) -> Result<(), String> {
+    ) -> Result<GeneratedChapterResult, String> {
         use crate::services::chapters::generation::{
-            history_persistence::persistence_owner::persist_generation_attempt,
-            runtime::GeneratedChapterResult, GenerationAttempt,
+            history_persistence::persistence_owner::persist_generation_attempt, GenerationAttempt,
         };
         let chapter = chapter::Entity::find_by_id(&run.chapter_id)
             .one(db)
@@ -1878,10 +1884,9 @@ mod tests {
             result,
             None,
             None,
-            GenerationAttempt::Single(run),
+            GenerationAttempt::Single(run, None),
         )
         .await
-        .map(|_| ())
     }
 
     async fn single_state(db: &DatabaseConnection) -> Value {
@@ -1943,6 +1948,7 @@ mod tests {
     async fn commit_single_analysis(
         db: &DatabaseConnection,
         run: &SingleGenerationRun,
+        result: &GeneratedChapterResult,
     ) -> Result<String, String> {
         use crate::services::chapters::{
             analysis::runtime::persistence_owner::write_chapter_analysis_result,
@@ -1963,11 +1969,118 @@ mod tests {
             "",
             &digest,
             &json!({"scores":{"overall":8.5}}),
-            GenerationAttempt::Single(run),
+            GenerationAttempt::Single(run, result.single_commit.as_ref()),
         )
         .await?;
         txn.commit().await.unwrap();
         Ok(analysis.id)
+    }
+
+    async fn assert_single_analysis_history(db: &DatabaseConnection) {
+        use crate::models::generation_history;
+        let run = single_commit_db(db).await;
+        let result = save_single(db, &run, false).await.unwrap();
+        let original = generation_history::Entity::find()
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut duplicate = original.clone().into_active_model();
+        duplicate.id = Set("newer-same-body".into());
+        duplicate.created_at = Set(Some(
+            original.created_at.unwrap() + chrono::Duration::seconds(1),
+        ));
+        let later = duplicate.insert(db).await.unwrap();
+
+        let id = commit_single_analysis(db, &run, &result).await.unwrap();
+        assert_eq!(single_state(db).await[SINGLE_COMMIT]["analysis_id"], id);
+        let saved = generation_history::Entity::find_by_id(&original.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let payload: Value =
+            serde_json::from_str(saved.generated_content.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["quality_metrics"]["overall_score"], 8.5);
+        assert_eq!(payload["candidate_gateway"]["route"], "kept");
+        assert_eq!(
+            generation_history::Entity::find_by_id(&later.id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap(),
+            later
+        );
+    }
+
+    #[tokio::test]
+    async fn single_commit_analysis_updates_only_receipted_history() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        assert_single_analysis_history(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL database"]
+    async fn postgres_single_analysis_history() {
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        assert_single_analysis_history(&db).await;
+    }
+
+    async fn change_single_version(db: &DatabaseConnection) {
+        let row = chapter::Entity::find_by_id("chapter-1")
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = row.updated_at.unwrap() + chrono::Duration::seconds(1);
+        let mut edited = row.into_active_model();
+        edited.updated_at = Set(Some(next));
+        edited.update(db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_commit_analysis_rejects_same_body_new_version_and_wrong_history() {
+        use crate::models::{generation_history, plot_analysis};
+        for change in ["version", "wrong_history", "missing_commit", "replacement"] {
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            let run = single_commit_db(&db).await;
+            let result = save_single(&db, &run, false).await.unwrap();
+            if change == "version" {
+                change_single_version(&db).await;
+            } else {
+                let mut state = single_state(&db).await;
+                match change {
+                    "wrong_history" => {
+                        let history = generation_history::Entity::find()
+                            .one(&db)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let mut active = history.into_active_model();
+                        active.model = Set(Some("other".into()));
+                        active.update(&db).await.unwrap();
+                    }
+                    "missing_commit" => state[SINGLE_COMMIT] = Value::Null,
+                    _ => state[SINGLE_COMMIT]["history_id"] = json!("replacement"),
+                }
+                replace_resume_snapshot_runtime_state(&db, state).await;
+            }
+            let state = single_state(&db).await;
+            let history = generation_history::Entity::find().all(&db).await.unwrap();
+            assert!(commit_single_analysis(&db, &run, &result).await.is_err());
+            assert_eq!(single_state(&db).await, state);
+            assert_eq!(
+                generation_history::Entity::find().all(&db).await.unwrap(),
+                history
+            );
+            assert!(plot_analysis::Entity::find()
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]
@@ -1975,10 +2088,10 @@ mod tests {
         use crate::models::{generation_history, plot_analysis};
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         let run = single_commit_db(&db).await;
-        save_single(&db, &run, false).await.unwrap();
+        let result = save_single(&db, &run, false).await.unwrap();
         let original = generation_history::Entity::find().all(&db).await.unwrap();
         db.execute_unprepared("CREATE TRIGGER reject_link BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_link'); END").await.unwrap();
-        assert!(commit_single_analysis(&db, &run)
+        assert!(commit_single_analysis(&db, &run, &result)
             .await
             .unwrap_err()
             .contains("reject_link"));
@@ -1994,8 +2107,8 @@ mod tests {
         db.execute_unprepared("DROP TRIGGER reject_link")
             .await
             .unwrap();
-        let id = commit_single_analysis(&db, &run).await.unwrap();
-        assert!(commit_single_analysis(&db, &run).await.is_err());
+        let id = commit_single_analysis(&db, &run, &result).await.unwrap();
+        assert!(commit_single_analysis(&db, &run, &result).await.is_err());
         cancel_single(&db).await;
         let original = single_state(&db).await;
         assert_eq!(original[SINGLE_COMMIT]["analysis_id"], id);
@@ -2122,16 +2235,235 @@ mod tests {
         );
     }
 
+    fn single_outcome(run: &SingleGenerationRun) -> SingleGenerationRuntimeOutcome {
+        SingleGenerationRuntimeOutcome {
+            run: run.clone(),
+            enable_analysis: false,
+        }
+    }
+
+    async fn assert_single_terminal_edit(db: &DatabaseConnection, provisional: bool) {
+        use crate::models::generation_history;
+        let run = single_commit_db(db).await;
+        let mut result = save_single(db, &run, provisional).await.unwrap();
+        if provisional {
+            change_single_version(db).await;
+        } else {
+            let id = commit_single_analysis(db, &run, &result).await.unwrap();
+            result.single_commit.as_mut().unwrap()["analysis_id"] = json!(id);
+            assert_eq!(
+                result.single_commit.as_ref(),
+                Some(&single_state(db).await[SINGLE_COMMIT])
+            );
+            mark_resume_chapter_content(db, &run.chapter_id, Some("分析后手动编辑")).await;
+        }
+        let receipt = single_state(db).await[SINGLE_COMMIT].clone();
+        let history = generation_history::Entity::find().all(db).await.unwrap();
+        let edited = chapter::Entity::find_by_id(&run.chapter_id)
+            .one(db)
+            .await
+            .unwrap();
+        single_outcome(&run).finish(db, Ok(result)).await.unwrap();
+        let task = wait_single_terminal(db).await;
+        assert_eq!(task.status, "failed");
+        assert_eq!(task.error_message.as_deref(), Some(single_commit::CHANGED));
+        assert_eq!(task.completed_chapters, 0);
+        assert_eq!(single_state(db).await[SINGLE_COMMIT], receipt);
+        assert_eq!(
+            generation_history::Entity::find().all(db).await.unwrap(),
+            history
+        );
+        assert_eq!(
+            chapter::Entity::find_by_id(&run.chapter_id)
+                .one(db)
+                .await
+                .unwrap(),
+            edited
+        );
+        assert_invalid_single_commit(db).await;
+    }
+
+    #[tokio::test]
+    async fn single_commit_terminal_rechecks_body_and_provisional_version() {
+        for provisional in [false, true] {
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            assert_single_terminal_edit(&db, provisional).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL database"]
+    async fn postgres_single_terminal_edit() {
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        assert_single_terminal_edit(&db, false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL database"]
+    async fn postgres_single_terminal_waits_for_concurrent_edit() {
+        use sea_orm::TransactionTrait;
+        use tokio::time::{timeout, Duration};
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        let run = single_commit_db(&db).await;
+        let result = save_single(&db, &run, false).await.unwrap();
+        let receipt = result.single_commit.clone().unwrap();
+        let edit = db.begin().await.unwrap();
+        let mut chapter = chapter::Entity::find_by_id(&run.chapter_id)
+            .one(&edit)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        chapter.content = Set(Some("并发编辑".into()));
+        chapter.update(&edit).await.unwrap();
+
+        let outcome = single_outcome(&run);
+        let finish = outcome.finish(&db, Ok(result));
+        tokio::pin!(finish);
+        assert!(timeout(Duration::from_millis(250), &mut finish)
+            .await
+            .is_err());
+        edit.commit().await.unwrap();
+        timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap()
+            .unwrap();
+        let task = wait_single_terminal(&db).await;
+        assert_eq!(task.error_message.as_deref(), Some(single_commit::CHANGED));
+        assert_eq!(single_state(&db).await[SINGLE_COMMIT], receipt);
+    }
+
+    #[tokio::test]
+    async fn single_commit_terminal_rechecks_project_and_linked_analysis() {
+        use crate::models::plot_analysis;
+        for transfer in [true, false] {
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            let run = single_commit_db(&db).await;
+            let mut result = save_single(&db, &run, false).await.unwrap();
+            let id = commit_single_analysis(&db, &run, &result).await.unwrap();
+            result.single_commit.as_mut().unwrap()["analysis_id"] = json!(id);
+            let receipt = single_state(&db).await[SINGLE_COMMIT].clone();
+            assert_eq!(result.single_commit.as_ref(), Some(&receipt));
+            if transfer {
+                let mut row = project::Entity::find_by_id(&run.project_id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_active_model();
+                row.user_id = Set("new-user".into());
+                row.update(&db).await.unwrap();
+            } else {
+                let mut row = plot_analysis::Entity::find_by_id(id)
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_active_model();
+                row.source_content_digest = Set(Some("changed".into()));
+                row.update(&db).await.unwrap();
+            }
+            single_outcome(&run).finish(&db, Ok(result)).await.unwrap();
+            let task = wait_single_terminal(&db).await;
+            assert_eq!(task.error_message.as_deref(), Some(single_commit::CHANGED));
+            assert_eq!(single_state(&db).await[SINGLE_COMMIT], receipt);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_commit_terminal_rejects_lost_or_changed_receipt() {
+        for field in [
+            "analysis_id",
+            "history_id",
+            "quality_gate_action",
+            "missing",
+        ] {
+            let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+            let run = single_commit_db(&db).await;
+            let result = save_single(&db, &run, false).await.unwrap();
+            let mut state = single_state(&db).await;
+            if field == "missing" {
+                state[SINGLE_COMMIT] = Value::Null;
+            } else {
+                state[SINGLE_COMMIT][field] = json!("changed");
+            }
+            replace_resume_snapshot_runtime_state(&db, state.clone()).await;
+            single_outcome(&run).finish(&db, Ok(result)).await.unwrap();
+            let saved = wait_single_terminal(&db).await;
+            assert_eq!(
+                saved.error_message.as_deref(),
+                Some(single_commit::CHANGED),
+                "{field}"
+            );
+            assert_eq!(single_state(&db).await[SINGLE_COMMIT], state[SINGLE_COMMIT]);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_commit_terminal_rollback_and_takeover_preserve_receipt() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let run = single_commit_db(&db).await;
+        let result = save_single(&db, &run, false).await.unwrap();
+        let before = single_state(&db).await;
+        let outcome = single_outcome(&run);
+        db.execute_unprepared("CREATE TRIGGER reject_terminal BEFORE UPDATE ON batch_generation_snapshots WHEN json_extract(NEW.workflow_runtime_state, '$.phase')='completed' BEGIN SELECT RAISE(ABORT,'reject_terminal'); END").await.unwrap();
+        assert!(outcome
+            .finish(&db, Ok(result.clone()))
+            .await
+            .unwrap_err()
+            .contains("reject_terminal"));
+        assert_eq!(single_state(&db).await, before);
+        let task = batch_generation_task::Entity::find_by_id(SINGLE_TASK)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, "running");
+        let mut next = task.into_active_model();
+        next.started_at = Set(Some(run.started_at + chrono::Duration::seconds(1)));
+        let current = next.update(&db).await.unwrap();
+        assert_eq!(
+            outcome.finish(&db, Ok(result.clone())).await.unwrap_err(),
+            SingleGenerationRun::STALE
+        );
+        assert_eq!(
+            outcome
+                .finish(&db, Err("迟到失败".into()))
+                .await
+                .unwrap_err(),
+            SingleGenerationRun::STALE
+        );
+        assert_eq!(
+            commit_single_analysis(&db, &run, &result)
+                .await
+                .unwrap_err(),
+            SingleGenerationRun::STALE
+        );
+        assert_eq!(
+            batch_generation_task::Entity::find_by_id(SINGLE_TASK)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap(),
+            current
+        );
+        assert_eq!(single_state(&db).await, before);
+    }
+
     async fn assert_single_resume(db: DatabaseConnection, provisional: bool) {
         use crate::models::generation_history;
         let run = single_commit_db(&db).await;
-        save_single(&db, &run, provisional).await.unwrap();
+        let result = save_single(&db, &run, provisional).await.unwrap();
         let state = single_state(&db).await;
         assert!(state[SINGLE_COMMIT]["history_id"].is_string(), "{state}");
         assert!(!state[SINGLE_COMMIT].to_string().contains("原文不能被覆盖"));
         assert!(save_single(&db, &run, provisional).await.is_err());
         if !provisional {
-            let id = commit_single_analysis(&db, &run).await.unwrap();
+            let id = commit_single_analysis(&db, &run, &result).await.unwrap();
             assert_eq!(single_state(&db).await[SINGLE_COMMIT]["analysis_id"], id);
         }
         cancel_single(&db).await;

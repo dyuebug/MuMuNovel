@@ -215,7 +215,7 @@ mod tests {
                     result,
                     None,
                     None,
-                    GenerationAttempt::Single(&run),
+                    GenerationAttempt::Single(&run, None),
                 )
                 .await
                 .unwrap_err()

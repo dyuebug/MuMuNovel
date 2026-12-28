@@ -437,7 +437,7 @@ mod tests {
         let initial = snapshot().await.unwrap().unwrap();
         let mut row = task().await.unwrap().unwrap().into_active_model();
         row.status = Set("cancelled".into());
-        let wait = GenerationAttempt::Single(&run).wait_for_model(&db, async {
+        let wait = GenerationAttempt::Single(&run, None).wait_for_model(&db, async {
             row.update(&db).await.unwrap();
             std::future::pending::<Result<(), String>>().await
         });
@@ -446,15 +446,17 @@ mod tests {
             .unwrap();
         assert_eq!(result.unwrap_err(), super::SingleGenerationRun::STALE);
         let mut cancelled = task().await.unwrap().unwrap().into_active_model();
-        let finish = || {
-            Stage::Completed.persist_with_checkpoint_payload(
-                &db,
-                &run,
-                Some(1),
-                None,
-                [json!({"phase":"completed"})],
-            )
+        let candidate = || GeneratedChapterResult {
+            chapter_id: "chapter-1".into(),
+            chapter_number: 1,
+            content_applied: false,
+            ..Default::default()
         };
+        let old_outcome = SingleGenerationRuntimeOutcome {
+            run: run.clone(),
+            enable_analysis: false,
+        };
+        let finish = || old_outcome.finish(&db, Ok(candidate()));
         assert!(run
             .save_contract(&db, json!({"contract":"late"}))
             .await
@@ -474,27 +476,23 @@ mod tests {
             ..run.clone()
         };
         assert_eq!(
-            GenerationAttempt::Single(&run)
+            GenerationAttempt::Single(&run, None)
                 .wait_for_model::<()>(&db, async { panic!("旧轮次不应发起模型请求") })
                 .await
                 .unwrap_err(),
             super::SingleGenerationRun::STALE
         );
         assert_eq!(
-            GenerationAttempt::Single(&current)
+            GenerationAttempt::Single(&current, None)
                 .wait_for_model(&db, async { Ok(42) })
                 .await,
             Ok(42)
         );
-        let succeed = || {
-            Stage::Completed.persist_with_checkpoint_payload(
-                &db,
-                &current,
-                Some(1),
-                None,
-                [json!({"phase":"finalizing"}), json!({"phase":"completed"})],
-            )
+        let outcome = SingleGenerationRuntimeOutcome {
+            run: current,
+            enable_analysis: false,
         };
+        let succeed = || outcome.finish(&db, Ok(candidate()));
         if db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
             db.execute_unprepared("CREATE TRIGGER reject_snapshot BEFORE UPDATE ON batch_generation_snapshots BEGIN SELECT RAISE(ABORT,'reject_snapshot'); END").await.unwrap();
             assert!(succeed().await.unwrap_err().contains("reject_snapshot"));
@@ -504,15 +502,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let fail = || {
-            Stage::Failed.persist_with_checkpoint_payload(
-                &db,
-                &current,
-                None,
-                Some(("error".into(), json!({"chapter_id":"chapter-1"}))),
-                [json!({"phase":"failed"})],
-            )
-        };
+        let fail = || outcome.finish(&db, Err("error".into()));
         let (ok, err) = tokio::join!(succeed(), fail());
         assert_ne!(ok.is_ok(), err.is_ok(), "{ok:?} {err:?}");
         assert!(fail().await.is_err());
@@ -527,7 +517,7 @@ mod tests {
             if ok.is_ok() {
                 json!([])
             } else {
-                json!([{"chapter_id":"chapter-1"}])
+                json!([{"chapter_id":"chapter-1","chapter_number":null,"title":null,"error":"error","retry_count":0}])
             }
         );
         assert_eq!(
@@ -1273,7 +1263,7 @@ mod tests {
         let result = outcome
             .run_follow_up_analysis(
                 &sea_orm::DatabaseConnection::Disconnected,
-                &GeneratedChapterResult {
+                &mut GeneratedChapterResult {
                     chapter_id: "chapter-1".to_string(),
                     chapter_number: 1,
                     title: "第一章".to_string(),

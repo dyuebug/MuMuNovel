@@ -69,6 +69,8 @@ pub(crate) struct GeneratedChapterResult {
     pub(crate) candidate_draft: Option<Value>,
     pub(crate) candidate_gateway_metadata: Option<Value>,
     pub(crate) selected_candidate_event_source: Option<Value>,
+    // 仅后台单章正文提交或恢复后持有，供分析和终态事务核对。
+    pub(crate) single_commit: Option<Value>,
 }
 
 impl GeneratedChapterResult {
@@ -96,6 +98,7 @@ impl Default for GeneratedChapterResult {
             candidate_draft: None,
             candidate_gateway_metadata: None,
             selected_candidate_event_source: None,
+            single_commit: None,
         }
     }
 }

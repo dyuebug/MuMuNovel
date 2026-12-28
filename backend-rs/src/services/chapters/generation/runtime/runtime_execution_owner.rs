@@ -124,7 +124,9 @@ impl ChapterGenerationRuntimeContext {
                 .map_err(|error| error.to_string())?;
             run.save_contract(db, runtime_state).await?;
         }
-        let write = run.map_or(GenerationAttempt::Direct, GenerationAttempt::Single);
+        let write = run.map_or(GenerationAttempt::Direct, |run| {
+            GenerationAttempt::Single(run, None)
+        });
         self.generate_and_persist(db, request, Some(snapshot), write)
             .await
     }

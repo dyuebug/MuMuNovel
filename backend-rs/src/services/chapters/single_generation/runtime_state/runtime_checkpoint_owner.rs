@@ -314,16 +314,16 @@ impl SingleGenerationTaskStage {
         Ok((run, super::chapter_commit::pending(&snapshot).cloned()))
     }
 
-    pub(crate) async fn persist_with_checkpoint_payload(
+    pub(super) async fn persist_with_checkpoint_payload(
         self,
-        db: &DatabaseConnection,
-        run: &SingleGenerationRun,
+        txn: &DatabaseTransaction,
+        task: batch_generation_task::Model,
+        chapter_id: &str,
         chapter_number: Option<i32>,
         failure: Option<(String, Value)>,
         checkpoints: impl IntoIterator<Item = Value>,
     ) -> Result<(), String> {
-        let txn = db.begin().await.map_err(|e| e.to_string())?;
-        let task = run.lock(&txn).await?;
+        let task_id = task.id.clone();
         let now = Utc::now().naive_utc();
         let mut active: batch_generation_task::ActiveModel = task.into();
         let message = failure.map(|(message, entry)| {
@@ -334,12 +334,12 @@ impl SingleGenerationTaskStage {
             active.failed_chapters = Set(failed);
             message
         });
-        self.apply_to_active_model(&mut active, &run.chapter_id, chapter_number, message, now);
-        active.update(&txn).await.map_err(|e| e.to_string())?;
+        self.apply_to_active_model(&mut active, chapter_id, chapter_number, message, now);
+        active.update(txn).await.map_err(|e| e.to_string())?;
         for checkpoint in checkpoints {
-            upsert_chapter_generation_runtime_snapshot(&txn, &run.task_id, checkpoint, now).await?;
+            upsert_chapter_generation_runtime_snapshot(txn, &task_id, checkpoint, now).await?;
         }
-        txn.commit().await.map_err(|e| e.to_string())
+        Ok(())
     }
 }
 

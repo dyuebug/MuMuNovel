@@ -518,7 +518,7 @@ pub async fn analyze_chapter_now_with_overrides(
     let expected_persisted_content_digest =
         chapter_content_digest(chapter_model.content.as_deref().unwrap_or_default());
     // 生成提交后、分析读取前也可能发生编辑。先比较未裁剪的落库原文，候选稿允许独立输入。
-    if matches!(attempt, GenerationAttempt::Single(_))
+    if matches!(attempt, GenerationAttempt::Single(..))
         && generated.is_some_and(|result| {
             result.writes_chapter_content()
                 && chapter_model.content.as_deref() != Some(result.content.as_str())

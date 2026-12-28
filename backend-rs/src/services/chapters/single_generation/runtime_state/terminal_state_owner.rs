@@ -137,7 +137,9 @@ pub(crate) fn build_single_generation_error_terminal_state(
     }
 }
 
-fn generated_result_requires_retry_follow_up(generated_result: &GeneratedChapterResult) -> bool {
+pub(super) fn generated_result_requires_retry_follow_up(
+    generated_result: &GeneratedChapterResult,
+) -> bool {
     matches!(
         generated_result.quality_gate_action.as_deref(),
         Some("retry")

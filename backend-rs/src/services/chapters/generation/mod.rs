@@ -19,7 +19,8 @@ const OWNERSHIP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy)]
 pub(crate) enum GenerationAttempt<'a> {
     Direct,
-    Single(&'a SingleGenerationRun),
+    // 生成阶段和仅候选分析没有正文凭据，已落库正文的分析必须携带原凭据。
+    Single(&'a SingleGenerationRun, Option<&'a serde_json::Value>),
     Batch(&'a ChapterAttempt<'a>),
 }
 
@@ -64,7 +65,7 @@ impl GenerationAttempt<'_> {
     ) -> Result<T, String> {
         let (query, started_at, stale) = match self {
             Self::Direct => return operation.await,
-            Self::Single(run) => (
+            Self::Single(run, _) => (
                 run.current_task_query(),
                 Some(run.started_at),
                 SingleGenerationRun::STALE,

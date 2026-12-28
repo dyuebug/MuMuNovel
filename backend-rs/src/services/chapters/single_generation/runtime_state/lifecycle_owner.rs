@@ -4,7 +4,6 @@ use crate::services::chapters::generation::GenerationAttempt;
 use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde_json::Value;
 
-use crate::models::batch_generation_task;
 use crate::services::chapters::analysis::runtime::analyze_generated_chapter_follow_up;
 use crate::services::chapters::candidate::route_gateway::ChapterCandidateRouteGatewayConfig;
 use crate::services::chapters::generation::execution_contract::{
@@ -153,7 +152,7 @@ impl SingleGenerationRuntimeLifecyclePlan {
         };
         if pending.is_some() {
             return outcome
-                .persist_failed_generation(db, chapter_commit::CHANGED.into())
+                .finish(db, Err(chapter_commit::CHANGED.into()))
                 .await;
         }
         let result = self
@@ -184,7 +183,7 @@ impl SingleGenerationRuntimeLifecyclePlan {
         };
         if pending.as_ref() != Some(expected_commit) {
             return outcome
-                .persist_failed_generation(db, chapter_commit::CHANGED.into())
+                .finish(db, Err(chapter_commit::CHANGED.into()))
                 .await;
         }
         let run = &outcome.run;
@@ -204,220 +203,119 @@ impl SingleGenerationRuntimeLifecyclePlan {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SingleGenerationRuntimeOutcome {
-    pub(super) run: SingleGenerationRun,
-    pub(super) enable_analysis: bool,
+    pub(in crate::services::chapters) run: SingleGenerationRun,
+    pub(in crate::services::chapters) enable_analysis: bool,
 }
 
 impl SingleGenerationRuntimeOutcome {
-    async fn finish(
+    pub(in crate::services::chapters) async fn finish(
         &self,
         db: &DatabaseConnection,
-        result: Result<GeneratedChapterResult, String>,
+        mut result: Result<GeneratedChapterResult, String>,
     ) -> Result<(), String> {
-        match result {
-            Ok(result) => self.persist_generated_result(db, &result).await,
-            Err(error) => self.persist_failed_generation(db, error).await,
-        }
-    }
-
-    async fn persist_generated_result(
-        &self,
-        db: &DatabaseConnection,
-        generated_result: &GeneratedChapterResult,
-    ) -> Result<(), String> {
-        let persisted_task = Some(self.load_task(db).await?);
-        if let Some(terminal_state) = resolve_single_generation_quality_gate_terminal_state(
-            &persisted_task,
-            generated_result,
-            None,
-        ) {
-            return self
-                .persist_quality_gate_terminal_generation(db, generated_result, terminal_state)
-                .await;
-        }
-
-        if let Some(analysis_decision) = self.run_follow_up_analysis(db, generated_result).await {
-            if let Some(terminal_state) = resolve_single_generation_quality_gate_terminal_state(
-                &persisted_task,
-                generated_result,
-                Some(&analysis_decision),
-            ) {
-                return self
-                    .persist_quality_gate_terminal_generation(db, generated_result, terminal_state)
-                    .await;
+        // 模型等待不占用事务。重试稿跳过分析，人工复核仍只用于诊断。
+        let mut decision = None;
+        if let Ok(generated) = &mut result {
+            if !super::terminal_state_owner::generated_result_requires_retry_follow_up(generated) {
+                decision = self.run_follow_up_analysis(db, generated).await;
             }
         }
 
-        self.persist_completed_generation(db, generated_result)
-            .await
-    }
-
-    async fn persist_failed_generation(
-        &self,
-        db: &DatabaseConnection,
-        error: String,
-    ) -> Result<(), String> {
-        let persisted_task = Some(self.load_task(db).await?);
-        let terminal_state = build_single_generation_error_terminal_state(
-            &persisted_task,
-            &self.run.chapter_id,
-            None,
-            None,
-            &error,
-        );
-
-        self.persist_quality_gate_terminal_generation_without_result(db, terminal_state)
-            .await
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        let task = self.run.lock(&txn).await?;
+        if let Ok(generated) = &result {
+            if !self.run.can_finalize(&txn, generated).await? {
+                result = Err(chapter_commit::CHANGED.into());
+            }
+        }
+        let chapter_id = &self.run.chapter_id;
+        let persisted = Some(task.clone());
+        let terminal = match &result {
+            Ok(generated) => resolve_single_generation_quality_gate_terminal_state(
+                &persisted,
+                generated,
+                decision.as_ref(),
+            ),
+            Err(error) => Some(build_single_generation_error_terminal_state(
+                &persisted, chapter_id, None, None, error,
+            )),
+        };
+        let generated = result.as_ref().ok();
+        let chapter_number = generated.map(|r| r.chapter_number);
+        let checkpoint = |stage, extra| {
+            build_single_generation_runtime_terminal_checkpoint_projection(
+                stage,
+                chapter_id,
+                chapter_number,
+                generated.map(|r| r.word_count),
+                extra,
+                generated,
+            )
+        };
+        let (stage, failure, mut checkpoints) = match terminal {
+            Some(SingleGenerationQualityGateTerminalState {
+                checkpoint_payload,
+                error_message,
+                failed_entry,
+            }) => (
+                SingleGenerationTaskStage::Failed,
+                Some((error_message, failed_entry)),
+                vec![checkpoint(
+                    SingleGenerationSnapshotStage::Failed,
+                    Some(checkpoint_payload),
+                )],
+            ),
+            None => (
+                SingleGenerationTaskStage::Completed,
+                None,
+                vec![
+                    checkpoint(SingleGenerationSnapshotStage::Finalizing, None),
+                    checkpoint(SingleGenerationSnapshotStage::Completed, None),
+                ],
+            ),
+        };
+        // 只有校验通过的完成或质量重试可以消费凭据，冲突和异常保留现场。
+        if let (Some(_), Some(last)) = (generated, checkpoints.last_mut()) {
+            last[chapter_commit::KEY] = Value::Null;
+        }
+        stage
+            .persist_with_checkpoint_payload(
+                &txn,
+                task,
+                chapter_id,
+                chapter_number,
+                failure,
+                checkpoints,
+            )
+            .await?;
+        txn.commit().await.map_err(|e| e.to_string())
     }
 
     pub(crate) async fn run_follow_up_analysis(
         &self,
         db: &DatabaseConnection,
-        generated_result: &GeneratedChapterResult,
+        generated_result: &mut GeneratedChapterResult,
     ) -> Option<SingleGenerationFollowUpAnalysisDecision> {
         if !self.enable_analysis {
             return None;
         }
 
-        analyze_generated_chapter_follow_up(
+        let payload = analyze_generated_chapter_follow_up(
             db,
             &self.run.user_id,
             generated_result,
-            GenerationAttempt::Single(&self.run),
+            GenerationAttempt::Single(&self.run, generated_result.single_commit.as_ref()),
         )
         .await
-        .ok()
-        .and_then(|payload| {
-            resolve_single_generation_manual_review_label_from_analysis_payload(&payload).map(
-                |manual_review_label| SingleGenerationFollowUpAnalysisDecision {
-                    manual_review_label,
-                    quality_metrics: payload.get("quality_metrics").cloned(),
-                },
-            )
-        })
-    }
-
-    async fn persist_quality_gate_terminal_generation(
-        &self,
-        db: &DatabaseConnection,
-        generated_result: &GeneratedChapterResult,
-        terminal_state: SingleGenerationQualityGateTerminalState,
-    ) -> Result<(), String> {
-        let chapter_number = Some(generated_result.chapter_number);
-        let word_count = Some(generated_result.word_count);
-        self.persist_quality_gate_terminal_generation_inner(
-            db,
-            &generated_result.chapter_id,
-            chapter_number,
-            word_count,
-            Some(generated_result),
-            terminal_state,
-        )
-        .await
-    }
-
-    async fn persist_quality_gate_terminal_generation_without_result(
-        &self,
-        db: &DatabaseConnection,
-        terminal_state: SingleGenerationQualityGateTerminalState,
-    ) -> Result<(), String> {
-        self.persist_quality_gate_terminal_generation_inner(
-            db,
-            &self.run.chapter_id,
-            None,
-            None,
-            None,
-            terminal_state,
-        )
-        .await
-    }
-
-    async fn persist_quality_gate_terminal_generation_inner(
-        &self,
-        db: &DatabaseConnection,
-        chapter_id: &str,
-        chapter_number: Option<i32>,
-        word_count: Option<i32>,
-        generated_result: Option<&GeneratedChapterResult>,
-        terminal_state: SingleGenerationQualityGateTerminalState,
-    ) -> Result<(), String> {
-        let SingleGenerationQualityGateTerminalState {
-            checkpoint_payload,
-            error_message,
-            failed_entry,
-        } = terminal_state;
-        let mut merged_checkpoint_payload =
-            build_single_generation_runtime_terminal_checkpoint_projection(
-                SingleGenerationSnapshotStage::Failed,
-                chapter_id,
-                chapter_number,
-                word_count,
-                Some(checkpoint_payload),
-                generated_result,
-            );
-        // 质量门已给出明确终态，用户下次主动重试可以重新生成。恢复校验失败则保留凭据。
-        if generated_result.is_some() {
-            merged_checkpoint_payload[chapter_commit::KEY] = Value::Null;
+        .ok()?;
+        if let Some(commit) = generated_result.single_commit.as_mut() {
+            commit["analysis_id"] = payload["analysis"]["id"].clone();
         }
-        SingleGenerationTaskStage::Failed
-            .persist_with_checkpoint_payload(
-                db,
-                &self.run,
-                chapter_number,
-                Some((error_message, failed_entry)),
-                [merged_checkpoint_payload],
-            )
-            .await
-    }
-
-    async fn persist_completed_generation(
-        &self,
-        db: &DatabaseConnection,
-        generated_result: &GeneratedChapterResult,
-    ) -> Result<(), String> {
-        let GeneratedChapterResult {
-            chapter_id,
-            chapter_number,
-            word_count,
-            ..
-        } = generated_result;
-        let finalizing_checkpoint = build_single_generation_runtime_terminal_checkpoint_projection(
-            SingleGenerationSnapshotStage::Finalizing,
-            chapter_id,
-            Some(*chapter_number),
-            Some(*word_count),
-            None,
-            Some(generated_result),
-        );
-        let mut completed_checkpoint =
-            build_single_generation_runtime_terminal_checkpoint_projection(
-                SingleGenerationSnapshotStage::Completed,
-                chapter_id,
-                Some(*chapter_number),
-                Some(*word_count),
-                None,
-                Some(generated_result),
-            );
-
-        completed_checkpoint[chapter_commit::KEY] = Value::Null;
-        SingleGenerationTaskStage::Completed
-            .persist_with_checkpoint_payload(
-                db,
-                &self.run,
-                Some(*chapter_number),
-                None,
-                [finalizing_checkpoint, completed_checkpoint],
-            )
-            .await
-    }
-
-    async fn load_task(
-        &self,
-        db: &DatabaseConnection,
-    ) -> Result<batch_generation_task::Model, String> {
-        let txn = db.begin().await.map_err(|e| e.to_string())?;
-        let task = self.run.lock(&txn).await?;
-        txn.commit().await.map_err(|e| e.to_string())?;
-        Ok(task)
+        resolve_single_generation_manual_review_label_from_analysis_payload(&payload).map(
+            |manual_review_label| SingleGenerationFollowUpAnalysisDecision {
+                manual_review_label,
+                quality_metrics: payload.get("quality_metrics").cloned(),
+            },
+        )
     }
 }
