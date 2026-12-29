@@ -15,6 +15,7 @@ pub enum CreateChapterAnalysisTaskError {
     Internal(String),
 }
 
+#[derive(Debug)]
 pub enum ChapterAnalysisQueryContextError {
     Chapter(LoadAccessibleChapterError),
     Internal(String),

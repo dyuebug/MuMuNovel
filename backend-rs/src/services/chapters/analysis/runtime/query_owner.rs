@@ -1,7 +1,7 @@
 use chrono::{Duration, NaiveDateTime, Utc};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    sea_query::NullOrdering, ColumnTrait, DatabaseConnection, EntityTrait, Order, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -12,6 +12,7 @@ use crate::services::chapters::analysis::analyze::{
     apply_analysis_task_state_by_id, load_chapter_analysis_read_context, AnalysisTaskIdentity,
     AnalysisTaskStage, ChapterAnalysisQueryContextError, LoadAnalysisTaskStatusError,
 };
+use crate::services::chapters::batch_generation::read_context::owned_task_read_state_owner::has_recent_analysis_heartbeat;
 use crate::services::chapters::crud::ChapterService;
 use crate::services::chapters::draft::history::ChapterAnalysisCheckerFragments;
 use crate::services::chapters::draft::view_payload::{
@@ -107,55 +108,48 @@ fn build_batch_analysis_task_status_payload(
     })
 }
 
-fn resolve_analysis_task_auto_recovery_error(
-    task: &analysis_task::Model,
-    now: NaiveDateTime,
-) -> Option<String> {
-    let timeout_minutes = if task
+fn running_timeout_minutes(task: &analysis_task::Model) -> i64 {
+    if task
         .error_message
         .as_deref()
-        .map(|message| message.contains("重试"))
-        .unwrap_or(false)
+        .is_some_and(|message| message.contains("重试"))
     {
         15
     } else {
         10
-    };
-
-    if task.status == "running" {
-        if let Some(started_at) = task.started_at {
-            if now - started_at > Duration::minutes(timeout_minutes) {
-                return Some(format!(
-                    "任务超时（超过{}分钟未完成，已自动恢复）",
-                    timeout_minutes
-                ));
-            }
-        }
-    } else if task.status == "pending" {
-        if let Some(created_at) = task.created_at {
-            if now - created_at > Duration::minutes(3) {
-                return Some("任务启动超时（超过3分钟未启动，已自动恢复）".to_string());
-            }
-        }
     }
+}
 
-    None
+fn resolve_analysis_task_auto_recovery_error(
+    task: &analysis_task::Model,
+    now: NaiveDateTime,
+) -> Option<String> {
+    match task.status.as_str() {
+        "running" => {
+            let minutes = running_timeout_minutes(task);
+            (now - task.started_at? > Duration::minutes(minutes))
+                .then(|| format!("任务超时（超过{minutes}分钟未完成，已自动恢复）"))
+        }
+        "pending" => (now - task.created_at? > Duration::minutes(3))
+            .then(|| "任务启动超时（超过3分钟未启动，已自动恢复）".to_string()),
+        _ => None,
+    }
 }
 
 async fn recover_analysis_task_if_needed(
     db: &DatabaseConnection,
-    task: &analysis_task::Model,
+    task: analysis_task::Model,
     now: NaiveDateTime,
-) -> Result<(analysis_task::Model, bool), sea_orm::DbErr> {
-    if resolve_analysis_task_auto_recovery_error(task, now).is_none() {
-        return Ok((task.clone(), false));
+) -> Result<Option<(analysis_task::Model, bool)>, sea_orm::DbErr> {
+    if resolve_analysis_task_auto_recovery_error(&task, now).is_none() {
+        return Ok(Some((task, false)));
     }
     // 查询后任务可能已被领取或完成。只对疑似超时的记录加锁并复核最新期限。
     let txn = db.begin().await?;
-    let query = analysis_task::Entity::find().filter(AnalysisTaskIdentity::from(task).condition());
+    let query = analysis_task::Entity::find().filter(AnalysisTaskIdentity::from(&task).condition());
     let result = recover_analysis_in_transaction(&txn, query, now).await?;
     txn.commit().await?;
-    Ok(result.unwrap_or_else(|| (task.clone(), false)))
+    Ok(result)
 }
 
 /// 状态查询与批次超时对账均在行锁内按分析任务自身的期限判定。
@@ -170,6 +164,12 @@ pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
     let Some(error_message) = resolve_analysis_task_auto_recovery_error(&current, now) else {
         return Ok(Some((current, false)));
     };
+    if current.status == "running" {
+        let cutoff = now - Duration::minutes(running_timeout_minutes(&current));
+        if has_recent_analysis_heartbeat(txn, &current, cutoff).await? {
+            return Ok(Some((current, false)));
+        }
+    }
     let updated = apply_analysis_task_state_by_id(
         txn,
         (&current).into(),
@@ -184,13 +184,18 @@ pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
     }))
 }
 
-pub async fn latest_analysis_task(
+async fn latest_analysis_task(
     db: &DatabaseConnection,
-    chapter_id: &str,
+    user_id: &str,
+    chapter: &chapter::Model,
 ) -> Result<Option<analysis_task::Model>, sea_orm::DbErr> {
+    use analysis_task::Column;
     analysis_task::Entity::find()
-        .filter(analysis_task::Column::ChapterId.eq(chapter_id))
-        .order_by_desc(analysis_task::Column::CreatedAt)
+        .filter(Column::UserId.eq(user_id))
+        .filter(Column::ProjectId.eq(&chapter.project_id))
+        .filter(Column::ChapterId.eq(&chapter.id))
+        .order_by_with_nulls(Column::CreatedAt, Order::Desc, NullOrdering::Last)
+        .order_by_asc(Column::Id)
         .limit(1)
         .one(db)
         .await
@@ -198,11 +203,15 @@ pub async fn latest_analysis_task(
 
 async fn has_chapter_analysis_result(
     db: &DatabaseConnection,
-    chapter_id: &str,
+    task: &analysis_task::Model,
 ) -> Result<bool, sea_orm::DbErr> {
     let result = plot_analysis::Entity::find()
-        .filter(plot_analysis::Column::ChapterId.eq(chapter_id))
+        .filter(plot_analysis::Column::ProjectId.eq(&task.project_id))
+        .filter(plot_analysis::Column::ChapterId.eq(&task.chapter_id))
+        .select_only()
+        .column(plot_analysis::Column::Id)
         .limit(1)
+        .into_tuple::<String>()
         .one(db)
         .await?;
 
@@ -231,7 +240,11 @@ pub async fn analysis_task_status_payload(
     chapter_id: &str,
     task: Option<analysis_task::Model>,
 ) -> Result<Value, sea_orm::DbErr> {
-    let Some(task) = task else {
+    let current = match task {
+        Some(task) => recover_analysis_task_if_needed(db, task, Utc::now().naive_utc()).await?,
+        None => None,
+    };
+    let Some((task, auto_recovered)) = current else {
         return Ok(json!({
             "has_task": false,
             "chapter_id": chapter_id,
@@ -246,9 +259,7 @@ pub async fn analysis_task_status_payload(
         }));
     };
 
-    let now = Utc::now().naive_utc();
-    let (task, auto_recovered) = recover_analysis_task_if_needed(db, &task, now).await?;
-    if task.status == "completed" && !has_chapter_analysis_result(db, chapter_id).await? {
+    if task.status == "completed" && !has_chapter_analysis_result(db, &task).await? {
         return Ok(missing_analysis_result_status_payload(chapter_id));
     }
 
@@ -272,11 +283,11 @@ pub async fn load_analysis_task_status_payload(
     user_id: &str,
     chapter_id: &str,
 ) -> Result<Value, LoadAnalysisTaskStatusError> {
-    let _chapter = load_accessible_chapter(db, chapter_id, user_id)
+    let chapter = load_accessible_chapter(db, chapter_id, user_id)
         .await
         .map_err(LoadAnalysisTaskStatusError::Chapter)?;
 
-    let task = latest_analysis_task(db, chapter_id)
+    let task = latest_analysis_task(db, user_id, &chapter)
         .await
         .map_err(|error| LoadAnalysisTaskStatusError::Internal(error.to_string()))?;
     analysis_task_status_payload(db, chapter_id, task)
@@ -303,9 +314,9 @@ pub async fn load_batch_analysis_task_status_payload(
 
         if let Some(chapter) = chapter {
             if response_project_id.is_empty() {
-                response_project_id = chapter.project_id;
+                response_project_id = chapter.project_id.clone();
             }
-            let task = latest_analysis_task(db, chapter_id)
+            let task = latest_analysis_task(db, user_id, &chapter)
                 .await
                 .map_err(|error| error.to_string())?;
             let payload = analysis_task_status_payload(db, chapter_id, task)
@@ -435,6 +446,7 @@ pub async fn load_chapter_analysis_view_payload(
     let chapter_id = chapter.id.clone();
 
     let analysis = plot_analysis::Entity::find()
+        .filter(plot_analysis::Column::ProjectId.eq(&chapter.project_id))
         .filter(plot_analysis::Column::ChapterId.eq(&chapter_id))
         .order_by_desc(plot_analysis::Column::CreatedAt)
         .one(db)
@@ -447,6 +459,7 @@ pub async fn load_chapter_analysis_view_payload(
         .ok_or(LoadChapterAnalysisViewPayloadError::AnalysisNotFound)?;
 
     let memories = story_memory::Entity::find()
+        .filter(story_memory::Column::ProjectId.eq(&chapter.project_id))
         .filter(story_memory::Column::ChapterId.eq(Some(chapter_id.clone())))
         .order_by_desc(story_memory::Column::ImportanceScore)
         .all(db)
@@ -579,6 +592,12 @@ mod tests {
         let now = Utc::now().naive_utc();
         let mut stale = build_task("pending");
         stale.created_at = Some(now - Duration::minutes(4));
+        let missing =
+            super::analysis_task_status_payload(&db, &stale.chapter_id, Some(stale.clone()))
+                .await
+                .unwrap();
+        assert_eq!(missing["status"], "none");
+        assert_eq!(missing["auto_recovered"], false);
         for status in ["running", "completed", "failed", "pending"] {
             stale.id = format!("timeout-{status}");
             let mut current = stale.clone();
@@ -587,17 +606,18 @@ mod tests {
                 current.started_at = Some(now);
             }
             let saved = current.into_active_model().insert(&db).await.unwrap();
-            let (row, changed) = super::recover_analysis_task_if_needed(&db, &stale, now)
+            let (row, changed) = super::recover_analysis_task_if_needed(&db, stale.clone(), now)
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(changed, status == "pending", "{status}");
             if changed {
                 assert_eq!(row.status, "failed");
                 assert!(row.completed_at.is_some());
-                let repeated = super::recover_analysis_task_if_needed(&db, &stale, now)
+                let repeated = super::recover_analysis_task_if_needed(&db, stale.clone(), now)
                     .await
                     .unwrap();
-                assert_eq!(repeated, (row.clone(), false));
+                assert_eq!(repeated, Some((row.clone(), false)));
             } else {
                 assert_eq!(row, saved);
             }
@@ -613,8 +633,9 @@ mod tests {
         stale.id = "timeout-running".into();
         stale.status = "running".into();
         stale.started_at = Some(now - Duration::minutes(11));
-        let (row, changed) = super::recover_analysis_task_if_needed(&db, &stale, now)
+        let (row, changed) = super::recover_analysis_task_if_needed(&db, stale.clone(), now)
             .await
+            .unwrap()
             .unwrap();
         assert!(!changed);
         assert_eq!(row.status, "running");

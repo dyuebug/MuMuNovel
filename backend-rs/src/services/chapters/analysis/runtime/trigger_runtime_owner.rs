@@ -1,5 +1,5 @@
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde_json::{json, Value};
 
 use crate::ai::service::AIService;
@@ -113,9 +113,11 @@ impl PreparedChapterAnalysisTriggerExecution {
 
 async fn load_created_analysis_task_payload(
     db: &DatabaseConnection,
+    user_id: &str,
     create_state: &ChapterAnalysisTaskCreateState,
 ) -> Result<Value, String> {
-    let task = analysis_task::Entity::find_by_id(create_state.task_id())
+    let task = analysis_task::Entity::find()
+        .filter(create_state.identity(user_id).condition())
         .one(db)
         .await
         .map_err(|error| error.to_string())?;
@@ -365,7 +367,7 @@ async fn execute_and_persist_chapter_review(
 }
 
 async fn mark_analysis_task_running(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     task: AnalysisTaskIdentity<'_>,
 ) -> Result<(), sea_orm::DbErr> {
     let updated = apply_analysis_task_state_by_id(
@@ -382,7 +384,7 @@ async fn mark_analysis_task_running(
 }
 
 async fn mark_analysis_task_failed(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     task: AnalysisTaskIdentity<'_>,
     error_message: String,
 ) -> Result<(), sea_orm::DbErr> {
@@ -475,7 +477,7 @@ pub async fn trigger_chapter_analysis_write_workflow(
     user_id: &str,
 ) -> Result<Value, PrepareChapterAnalysisTriggerError> {
     let create_state = prepare_chapter_analysis_trigger(db, chapter_id, user_id).await?;
-    let payload = load_created_analysis_task_payload(db, &create_state)
+    let payload = load_created_analysis_task_payload(db, user_id, &create_state)
         .await
         .map_err(|error| {
             PrepareChapterAnalysisTriggerError::Create(CreateChapterAnalysisTaskError::Internal(
@@ -638,13 +640,29 @@ pub(crate) async fn execute_prepared_chapter_analysis_trigger(
 ) -> Result<Value, String> {
     // 未领取到任务的执行者不能把其他执行者的运行状态改成失败。
     let task = create_state.identity(user_id);
-    mark_analysis_task_running(db, task)
-        .await
-        .map_err(|error| error.to_string())?;
+    if let Some(attempt) = batch {
+        let txn = attempt.begin_child_transition(db, task, "pending").await?;
+        mark_analysis_task_running(&txn, task)
+            .await
+            .map_err(|e| e.to_string())?;
+        txn.commit().await.map_err(|e| e.to_string())?;
+    } else {
+        mark_analysis_task_running(db, task)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let run = perform_prepared_chapter_analysis_trigger(db, user_id, create_state, batch).await;
 
     if let Err(error_message) = &run {
-        let _ = mark_analysis_task_failed(db, task, error_message.clone()).await;
+        if let Some(attempt) = batch {
+            let txn = attempt.begin_child_transition(db, task, "running").await?;
+            mark_analysis_task_failed(&txn, task, error_message.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            txn.commit().await.map_err(|e| e.to_string())?;
+        } else {
+            let _ = mark_analysis_task_failed(db, task, error_message.clone()).await;
+        }
     }
 
     run

@@ -69,32 +69,51 @@ pub(crate) struct AnalysisAttemptKey {
 
 impl AnalysisAttemptKey {
     // 即时回调必须来自本章本轮启动。直接分析也必须有显式的 null 子任务 ID。
-    fn verify_started(
-        &self,
+    fn started(
         snapshot: Option<&batch_generation_snapshot::Model>,
         chapter_id: &str,
-    ) -> Result<(), String> {
-        let state = snapshot
-            .and_then(|s| s.workflow_runtime_state.as_ref())
-            .ok_or(STALE)?;
+    ) -> Option<Self> {
+        let state = snapshot?.workflow_runtime_state.as_ref()?;
         if state["last_event"] != "analysis_started"
             || state["analysis_started_chapter_id"] != chapter_id
-            || state.get("analysis_task_id") != Some(&json!(self.task_id))
-            || analysis_retry_count(&state["analysis_retry_count"]) != Some(self.retry_count)
         {
-            return Err(STALE.into());
+            return None;
         }
-        Ok(())
+        let task_id = match state.get("analysis_task_id")? {
+            Value::Null => None,
+            Value::String(id) => Some(id.clone()),
+            _ => return None,
+        };
+        Some(Self {
+            task_id,
+            retry_count: analysis_retry_count(&state["analysis_retry_count"])?,
+        })
     }
 
     // 结果关联后仅允许发布该结果，不能再落库、重试或写失败。
+    fn open(snapshot: Option<&batch_generation_snapshot::Model>, chapter_id: &str) -> Option<Self> {
+        if pending_commit(snapshot).is_some_and(|commit| commit.get("analysis").is_some()) {
+            return None;
+        }
+        Self::started(snapshot, chapter_id)
+    }
+
+    pub(in crate::services::chapters) fn is_open_child(
+        snapshot: &batch_generation_snapshot::Model,
+        child: &analysis_task::Model,
+    ) -> bool {
+        Self::open(Some(snapshot), &child.chapter_id)
+            .and_then(|key| key.task_id)
+            .as_ref()
+            == Some(&child.id)
+    }
+
     fn verify_open(
         &self,
         snapshot: Option<&batch_generation_snapshot::Model>,
         chapter_id: &str,
     ) -> Result<(), String> {
-        self.verify_started(snapshot, chapter_id)?;
-        if pending_commit(snapshot).is_some_and(|commit| commit.get("analysis").is_some()) {
+        if Self::open(snapshot, chapter_id).as_ref() != Some(self) {
             return Err(STALE.into());
         }
         Ok(())
@@ -173,6 +192,54 @@ impl<'a> ChapterAttempt<'a> {
         Ok(project_id)
     }
 
+    // 领取、失败回写和结果提交都必须属于锁内仍有效的同一次分析。
+    async fn lock_open_analysis(
+        &self,
+        txn: &DatabaseTransaction,
+        task: AnalysisTaskIdentity<'_>,
+    ) -> Result<(Option<batch_generation_snapshot::Model>, i32), String> {
+        let project_id = self.lock_current_task(txn).await?;
+        let key = self.analysis.ok_or(STALE)?;
+        if self.user_id != task.user_id
+            || self.chapter_id != task.chapter_id
+            || project_id != task.project_id
+            || key.task_id.as_deref().unwrap_or_default() != task.task_id
+        {
+            return Err(STALE.into());
+        }
+        let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
+        key.verify_open(snapshot.as_ref(), self.chapter_id)?;
+        Ok((snapshot, key.retry_count))
+    }
+
+    pub(in crate::services::chapters) async fn begin_child_transition(
+        &self,
+        db: &impl TransactionTrait,
+        task: AnalysisTaskIdentity<'_>,
+        expected_status: &str,
+    ) -> Result<DatabaseTransaction, String> {
+        let txn = db.begin().await.map_err(|e| e.to_string())?;
+        self.lock_open_analysis(&txn, task).await?;
+        let status = analysis_task::Entity::find()
+            .filter(task.condition())
+            .select_only()
+            .column(analysis_task::Column::Status)
+            .lock_exclusive()
+            .into_tuple::<String>()
+            .one(&txn)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(AnalysisTaskStage::STATE_CHANGED_ERROR)?;
+        // 已独立超时的任务仍走原错误路由。重复派发不能替运行中的执行者消耗重试。
+        if status == "failed" {
+            return Err(AnalysisTaskStage::STATE_CHANGED_ERROR.into());
+        }
+        if status != expected_status {
+            return Err(STALE.into());
+        }
+        Ok(txn)
+    }
+
     /// 和正文写入保持相同锁序。模型返回后，旧批次不能再替新一轮写入分析和衍生数据。
     pub(crate) async fn analysis_commit(
         &self,
@@ -181,26 +248,20 @@ impl<'a> ChapterAttempt<'a> {
         chapter: &chapter::Model,
         analysis_task_id: &str,
     ) -> Result<Option<Value>, String> {
-        let project_id = self.lock_current_task(txn).await?;
-        if self.user_id != user_id
-            || self.chapter_id != chapter.id
-            || project_id != chapter.project_id
-        {
-            return Err(STALE.into());
-        }
-        let key = self.analysis.ok_or(STALE)?;
-        if key.task_id.as_deref().unwrap_or_default() != analysis_task_id {
-            return Err(STALE.into());
-        }
-        let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
-        key.verify_open(snapshot.as_ref(), self.chapter_id)?;
+        let task = AnalysisTaskIdentity {
+            task_id: analysis_task_id,
+            user_id,
+            project_id: &chapter.project_id,
+            chapter_id: &chapter.id,
+        };
+        let (snapshot, retry) = self.lock_open_analysis(txn, task).await?;
         let Some(commit) = pending_commit(snapshot.as_ref()) else {
             return Ok(None);
         };
-        let retry = key.retry_count;
         verify(commit, chapter)?;
         let mut commit = commit.clone();
-        commit["analysis"] = json!({"project_id":project_id,"retry_count":retry,"published":false});
+        commit["analysis"] =
+            json!({"project_id":chapter.project_id,"retry_count":retry,"published":false});
         Ok(Some(commit))
     }
 
@@ -247,7 +308,10 @@ impl<'a> ChapterAttempt<'a> {
         let project_id = self.lock_current_task(&txn).await?;
         let snapshot = load_chapter_generation_snapshot(&txn, self.task_id).await?;
         if let Some(key) = self.analysis {
-            key.verify_started(snapshot.as_ref(), self.chapter_id)?;
+            if AnalysisAttemptKey::started(snapshot.as_ref(), self.chapter_id).as_ref() != Some(key)
+            {
+                return Err(STALE.into());
+            }
         }
         if let Some(commit) = pending_commit(snapshot.as_ref()) {
             self.verify_locked_chapter(&txn, &project_id, commit)
