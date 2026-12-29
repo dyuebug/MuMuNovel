@@ -2,8 +2,8 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use sea_orm::{
     sea_query::{LockBehavior, LockType},
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, IdenStatic, QueryFilter, QueryOrder, QueryResult,
-    QuerySelect, Select, SelectA, TransactionTrait,
+    DatabaseTransaction, EntityTrait, FromQueryResult, IdenStatic, QueryFilter, QueryOrder,
+    QueryResult, QuerySelect, QueryTrait, Select, SelectA, TransactionTrait,
 };
 use serde_json::{json, Value};
 
@@ -13,39 +13,36 @@ use super::owned_task_read_state_owner::{
 };
 use crate::models::{analysis_task, batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::analysis::analyze::AnalysisTaskIdentity;
-use crate::services::chapters::analysis::runtime::query_owner::recover_analysis_in_transaction;
+use crate::services::chapters::analysis::runtime::query_owner::{
+    pending_analysis_cutoff, recover_analysis_in_transaction, recover_locked_analysis,
+};
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
 use crate::services::chapters::task_status::ChapterTaskStatus;
 
 const RUNNING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES: i64 = 15;
 const PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES: i64 = 3;
+const PAGE_SIZE: u64 = 64;
 
 // 任务入库与进程内派发之间可能崩溃。只收敛未领取的超时任务，
 // 不自动重放模型请求，也不把正在等待模型的运行者当作孤儿。
 pub(crate) async fn monitor_chapter_tasks(db: DatabaseConnection) {
     let mut pending_cursor = None;
+    let mut analysis_cursor = None;
     let mut running_cursor = None;
     loop {
         match expire_pending_page(&db, pending_cursor.as_deref()).await {
             Ok(page) => {
+                page.report("generation");
                 pending_cursor = page.next;
-                if page.expired > 0 {
-                    tracing::warn!(
-                        expired = page.expired,
-                        "chapter tasks expired before execution"
-                    );
-                }
-                if page.undated + page.unreadable + page.failed + page.deferred > 0 {
-                    tracing::warn!(
-                        undated = page.undated,
-                        unreadable = page.unreadable,
-                        failed = page.failed,
-                        deferred = page.deferred,
-                        "pending chapter task scan skipped records"
-                    );
-                }
             }
             Err(_) => tracing::warn!("pending chapter task scan failed; will retry"),
+        }
+        match expire_pending_analysis_page(&db, analysis_cursor.as_deref()).await {
+            Ok(page) => {
+                page.report("analysis");
+                analysis_cursor = page.next;
+            }
+            Err(_) => tracing::warn!("pending chapter analysis scan failed; will retry"),
         }
         match observe_running_page(&db, running_cursor.as_deref()).await {
             Ok(page) => {
@@ -67,7 +64,7 @@ pub(crate) async fn monitor_chapter_tasks(db: DatabaseConnection) {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct PendingScanPage {
+pub(in crate::services::chapters) struct PendingScanPage {
     pub next: Option<String>,
     pub expired: usize,
     pub undated: usize,
@@ -76,13 +73,106 @@ pub(super) struct PendingScanPage {
     pub deferred: usize,
 }
 
+impl PendingScanPage {
+    fn record<E>(&mut self, id: &str, result: Result<bool, E>) {
+        match result {
+            Ok(true) => self.expired += 1,
+            Ok(false) => self.deferred += 1,
+            Err(_) => {
+                self.failed += 1;
+                tracing::warn!(task_id = id, "could not reconcile a pending chapter task");
+            }
+        }
+    }
+
+    fn report(&self, kind: &str) {
+        if self.expired > 0 {
+            tracing::warn!(
+                kind,
+                expired = self.expired,
+                "chapter tasks expired before execution"
+            );
+        }
+        if self.undated + self.unreadable + self.failed + self.deferred > 0 {
+            tracing::warn!(
+                kind,
+                undated = self.undated,
+                unreadable = self.unreadable,
+                failed = self.failed,
+                deferred = self.deferred,
+                "pending chapter task scan skipped records"
+            );
+        }
+    }
+}
+
+fn lock_for_scan<E: EntityTrait>(db: &DatabaseConnection, query: Select<E>) -> Select<E> {
+    if db.get_database_backend() == DatabaseBackend::Postgres {
+        query.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+    } else {
+        query.lock_exclusive()
+    }
+}
+
+pub(in crate::services::chapters) async fn expire_pending_analysis_page(
+    db: &DatabaseConnection,
+    after: Option<&str>,
+) -> Result<PendingScanPage, sea_orm::DbErr> {
+    use analysis_task::Column;
+    let cutoff = pending_analysis_cutoff(Utc::now().naive_utc());
+    let mut query = analysis_task::Entity::find()
+        .filter(Column::Status.eq("pending"))
+        .filter(
+            Condition::any()
+                .add(Column::CreatedAt.lt(cutoff))
+                .add(Column::CreatedAt.is_null()),
+        );
+    if let Some(id) = after {
+        query = query.filter(Column::Id.gt(id));
+    }
+    let query = query.order_by_asc(Column::Id).limit(PAGE_SIZE);
+    let rows = db.query_all(query.build(db.get_database_backend())).await?;
+    let mut page = PendingScanPage {
+        next: next_scan_cursor(&rows, "")?,
+        ..Default::default()
+    };
+    for row in rows {
+        let Ok(task) = analysis_task::Model::from_query_result(&row, "") else {
+            page.unreadable += 1;
+            continue;
+        };
+        if task.created_at.is_none() {
+            page.undated += 1;
+            continue;
+        }
+        page.record(&task.id, expire_unclaimed_analysis(db, &task).await);
+    }
+    Ok(page)
+}
+
+async fn expire_unclaimed_analysis(
+    db: &DatabaseConnection,
+    task: &analysis_task::Model,
+) -> Result<bool, sea_orm::DbErr> {
+    // 领取按批次 → 分析加锁。这里仅锁仍在排队的分析，不能反向锁批次或回收已领取的任务。
+    let tx = db.begin().await?;
+    let query = analysis_task::Entity::find()
+        .filter(AnalysisTaskIdentity::from(task).condition())
+        .filter(analysis_task::Column::Status.eq("pending"));
+    let Some(current) = lock_for_scan(db, query).one(&tx).await? else {
+        return Ok(false);
+    };
+    let (_, expired) = recover_locked_analysis(&tx, current, Utc::now().naive_utc()).await?;
+    tx.commit().await?;
+    Ok(expired)
+}
+
 async fn load_scan_page(
     db: &DatabaseConnection,
     mut query: Select<batch_generation_task::Entity>,
     after: Option<&str>,
 ) -> Result<(Vec<QueryResult>, Option<String>), String> {
     use batch_generation_task::Column;
-    const PAGE_SIZE: u64 = 64;
     if let Some(id) = after {
         query = query.filter(Column::Id.gt(id));
     }
@@ -91,14 +181,16 @@ async fn load_scan_page(
         .query_all(task_snapshot_query(db, query))
         .await
         .map_err(|e| e.to_string())?;
-    // 游标取自原始页尾。即使最后一条的 JSON 已损坏，也不能阻塞后续页。
-    let next = rows
-        .last()
-        .filter(|_| rows.len() == PAGE_SIZE as usize)
-        .map(|last| last.try_get(SelectA.as_str(), "id"))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let next = next_scan_cursor(&rows, SelectA.as_str()).map_err(|e| e.to_string())?;
     Ok((rows, next))
+}
+
+// 即使最后一条记录解码失败，也按原始页尾继续扫描。
+fn next_scan_cursor(rows: &[QueryResult], prefix: &str) -> Result<Option<String>, sea_orm::DbErr> {
+    rows.last()
+        .filter(|_| rows.len() == PAGE_SIZE as usize)
+        .map(|last| last.try_get(prefix, "id"))
+        .transpose()
 }
 
 #[derive(Debug, Default)]
@@ -185,14 +277,7 @@ pub(super) async fn expire_pending_page(
         if queued_at >= cutoff {
             continue;
         }
-        match expire_pending_candidate(db, &task).await {
-            Ok(true) => page.expired += 1,
-            Ok(false) => page.deferred += 1,
-            Err(_) => {
-                page.failed += 1;
-                tracing::warn!(task_id = %task.id, "could not reconcile a pending chapter task");
-            }
-        }
+        page.record(&task.id, expire_pending_candidate(db, &task).await);
     }
     Ok(page)
 }
@@ -207,12 +292,11 @@ async fn expire_pending_candidate(
     let query = super::owned_task_query(&task.id, &task.user_id)
         .filter(Column::ProjectId.eq(&task.project_id))
         .filter(Column::Status.eq(ChapterTaskStatus::PENDING));
-    let query = if db.get_database_backend() == DatabaseBackend::Postgres {
-        query.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
-    } else {
-        query.lock_exclusive()
-    };
-    let Some(current) = query.one(&tx).await.map_err(|e| e.to_string())? else {
+    let Some(current) = lock_for_scan(db, query)
+        .one(&tx)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(false);
     };
     let (_, expired) = recover_locked_task(tx, current, &task.status).await?;

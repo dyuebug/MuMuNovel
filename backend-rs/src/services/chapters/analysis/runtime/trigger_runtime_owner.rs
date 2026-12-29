@@ -348,7 +348,7 @@ pub(super) async fn refresh_analysis_heartbeat(
     let Some(started) = task.started_at else {
         return Ok(false);
     };
-    let current = AnalysisTaskIdentity::from(task).running_condition(started);
+    let current = AnalysisTaskIdentity::from(task).running_condition(db, started);
     let updated = analysis_task::Entity::update_many()
         .col_expr(Column::HeartbeatAt, Expr::value(now))
         .filter(current.clone())

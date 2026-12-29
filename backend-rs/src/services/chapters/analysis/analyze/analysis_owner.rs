@@ -1,6 +1,9 @@
 use crate::services::chapters::access::LoadAccessibleChapterError;
 use chrono::NaiveDateTime;
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    QueryFilter, Set,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -90,6 +93,25 @@ pub(crate) struct AnalysisTaskIdentity<'a> {
     pub chapter_id: &'a str,
 }
 
+fn exact_task_time(
+    db: &impl ConnectionTrait,
+    column: analysis_task::Column,
+    at: NaiveDateTime,
+) -> Condition {
+    let exact = Condition::any().add(column.eq(at));
+    // SQLite 旧记录固定六位小数，SQLx 对整秒和整毫秒省略末尾的零。
+    // 只为这两种情况补充等值文本，不能截断更精细的领取时间。
+    if db.get_database_backend() == DatabaseBackend::Sqlite
+        && at
+            .and_utc()
+            .timestamp_subsec_nanos()
+            .is_multiple_of(1_000_000)
+    {
+        return exact.add(column.eq(at.format("%F %T%.6f").to_string()));
+    }
+    exact
+}
+
 impl AnalysisTaskIdentity<'_> {
     pub(in crate::services::chapters) fn condition(self) -> sea_orm::Condition {
         use analysis_task::Column;
@@ -100,11 +122,15 @@ impl AnalysisTaskIdentity<'_> {
             .add(Column::ChapterId.eq(self.chapter_id))
     }
 
-    pub(crate) fn running_condition(self, started_at: NaiveDateTime) -> sea_orm::Condition {
+    pub(crate) fn running_condition(
+        self,
+        db: &impl ConnectionTrait,
+        started_at: NaiveDateTime,
+    ) -> Condition {
         use analysis_task::Column;
         self.condition()
             .add(Column::Status.eq("running"))
-            .add(Column::StartedAt.eq(started_at))
+            .add(exact_task_time(db, Column::StartedAt, started_at))
     }
 }
 
@@ -124,7 +150,7 @@ pub(crate) enum AnalysisTaskStage {
     Running,
     Completed(NaiveDateTime),
     Failed(NaiveDateTime),
-    AutoRecoveredAsFailed,
+    StartTimedOut(NaiveDateTime),
 }
 
 impl AnalysisTaskStage {
@@ -134,7 +160,7 @@ impl AnalysisTaskStage {
         match self {
             Self::Running => "running",
             Self::Completed(_) => "completed",
-            Self::Failed(_) | Self::AutoRecoveredAsFailed => "failed",
+            Self::Failed(_) | Self::StartTimedOut(_) => "failed",
         }
     }
 
@@ -155,7 +181,7 @@ impl AnalysisTaskStage {
                 row.progress = Set(100);
                 row.completed_at = Set(Some(now));
             }
-            Self::Failed(_) | Self::AutoRecoveredAsFailed => {
+            Self::Failed(_) | Self::StartTimedOut(_) => {
                 row.progress = Set(0);
                 row.error_message = Set(error);
                 row.completed_at = Set(Some(now));
@@ -200,11 +226,12 @@ where
     let condition = match stage {
         AnalysisTaskStage::Running => task.condition().add(Column::Status.eq("pending")),
         AnalysisTaskStage::Failed(start) | AnalysisTaskStage::Completed(start) => {
-            task.running_condition(start)
+            task.running_condition(db, start)
         }
-        AnalysisTaskStage::AutoRecoveredAsFailed => task
+        AnalysisTaskStage::StartTimedOut(created) => task
             .condition()
-            .add(Column::Status.is_in(["pending", "running"])),
+            .add(Column::Status.eq("pending"))
+            .add(exact_task_time(db, Column::CreatedAt, created)),
     };
     let update = analysis_task::Entity::update_many()
         .set(stage.changes(now, error_message))
@@ -331,7 +358,7 @@ mod tests {
         assert_eq!(running.completed_at, NotSet);
         for stage in [
             AnalysisTaskStage::Failed(now),
-            AnalysisTaskStage::AutoRecoveredAsFailed,
+            AnalysisTaskStage::StartTimedOut(now),
         ] {
             let failed = stage.changes(now, Some("timeout".into()));
             assert_eq!(failed.status, Set("failed".into()));
@@ -477,6 +504,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn analysis_timeout_write_rejects_a_superseded_sample() {
+        let db = setup_analysis_task_db().await;
+        let now = chrono::Utc::now().naive_utc();
+        let old = now - chrono::Duration::minutes(20);
+        let queued = AnalysisTaskStage::StartTimedOut(old);
+        for (id, status, created, started, stage) in [
+            ("requeued", "pending", now, None, queued),
+            ("claimed", "running", old, Some(now), queued),
+            (
+                "restarted",
+                "running",
+                old,
+                Some(now),
+                AnalysisTaskStage::Failed(old),
+            ),
+        ] {
+            let mut row = build_task(id, status);
+            row.created_at = Some(created);
+            row.started_at = started;
+            let saved = analysis_task::ActiveModel::from(row)
+                .insert(&db)
+                .await
+                .unwrap();
+            let stale = apply_analysis_task_state_by_id(
+                &db,
+                (&saved).into(),
+                stage,
+                Some("stale timeout".into()),
+                now,
+            )
+            .await
+            .unwrap();
+            assert!(stale.is_none(), "{id}");
+            assert_eq!(
+                analysis_task::Entity::find_by_id(id)
+                    .one(&db)
+                    .await
+                    .unwrap(),
+                Some(saved)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn should_keep_pending_and_running_failure_paths_compatible() {
         let db = setup_analysis_task_db().await;
         let now = NaiveDate::from_ymd_opt(2026, 8, 10)
@@ -494,17 +565,18 @@ mod tests {
             (
                 "task-start-timeout",
                 "pending",
-                AnalysisTaskStage::AutoRecoveredAsFailed,
+                AnalysisTaskStage::StartTimedOut(now),
                 "start timeout",
             ),
             (
                 "task-run-timeout",
                 "running",
-                AnalysisTaskStage::AutoRecoveredAsFailed,
+                AnalysisTaskStage::Failed(now),
                 "run timeout",
             ),
         ] {
             let mut active: analysis_task::ActiveModel = build_task(task_id, initial_status).into();
+            active.created_at = Set(Some(now));
             if initial_status == "running" {
                 active.started_at = Set(Some(now));
             }

@@ -4296,7 +4296,7 @@ async fn model_wait_stops_when_the_linked_analysis_expires() {
             apply_analysis_task_state_by_id(
                 &db,
                 (&child).into(),
-                AnalysisTaskStage::AutoRecoveredAsFailed,
+                AnalysisTaskStage::Failed(child.started_at.unwrap()),
                 Some("timeout".into()),
                 chrono::Utc::now().naive_utc(),
             )
@@ -5915,6 +5915,45 @@ async fn batch_child_claim_rejects_stale_and_duplicate_dispatch() {
         .await;
     assert_eq!(late.unwrap_err(), super::chapter_commit::STALE);
     assert_eq!(read().await.unwrap(), Some(running));
+}
+
+#[tokio::test]
+async fn batch_child_claim_cannot_revive_expired_pending_analysis() {
+    use crate::models::analysis_task;
+    use crate::services::chapters::analysis::analyze::AnalysisTaskStage;
+    use crate::services::chapters::batch_generation::read_context::task_recovery_owner::expire_pending_analysis_page;
+
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan) = seed_analysis_start(&db).await;
+    let attempt = attempt_for_task(&task);
+    let AnalysisStart::Run(Some(prepared)) = plan.persist_started(&db, &attempt).await.unwrap()
+    else {
+        panic!("expected prepared analysis");
+    };
+    let id = prepared.task_id().to_owned();
+    let read = || analysis_task::Entity::find_by_id(&id).one(&db);
+    let mut child: analysis_task::ActiveModel = read().await.unwrap().unwrap().into();
+    child.created_at = Set(Some(
+        chrono::Utc::now().naive_utc() - chrono::Duration::minutes(4),
+    ));
+    child.update(&db).await.unwrap();
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    assert_eq!(
+        expire_pending_analysis_page(&db, None)
+            .await
+            .unwrap()
+            .expired,
+        1
+    );
+    let failed = read().await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    let key = analysis_key(Some(&id), 0);
+    let current = attempt.for_analysis(&key);
+    let result = prepared.execute(&db, &task.user_id, Some(&current)).await;
+    assert_eq!(result, Err(AnalysisTaskStage::STATE_CHANGED_ERROR.into()));
+    assert_eq!(read().await.unwrap(), Some(failed));
+    assert_eq!(snapshot().await.unwrap(), before);
 }
 
 #[tokio::test]

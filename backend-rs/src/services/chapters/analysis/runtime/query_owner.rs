@@ -120,10 +120,14 @@ fn running_timeout_minutes(task: &analysis_task::Model) -> i64 {
     }
 }
 
+pub(in crate::services::chapters) fn pending_analysis_cutoff(now: NaiveDateTime) -> NaiveDateTime {
+    now - Duration::minutes(3)
+}
+
 fn resolve_analysis_task_auto_recovery_error(
     task: &analysis_task::Model,
     now: NaiveDateTime,
-) -> Option<String> {
+) -> Option<(AnalysisTaskStage, String)> {
     match task.status.as_str() {
         "running" => {
             let minutes = running_timeout_minutes(task);
@@ -132,11 +136,22 @@ fn resolve_analysis_task_auto_recovery_error(
                 .heartbeat_at
                 .filter(|at| *at > started && *at <= now)
                 .unwrap_or(started);
-            (now - activity > Duration::minutes(minutes))
-                .then(|| format!("任务超时（超过{minutes}分钟未完成，已自动恢复）"))
+            (now - activity > Duration::minutes(minutes)).then(|| {
+                (
+                    AnalysisTaskStage::Failed(started),
+                    format!("任务超时（超过{minutes}分钟未完成，已自动恢复）"),
+                )
+            })
         }
-        "pending" => (now - task.created_at? > Duration::minutes(3))
-            .then(|| "任务启动超时（超过3分钟未启动，已自动恢复）".to_string()),
+        "pending" => {
+            let created = task.created_at?;
+            (created < pending_analysis_cutoff(now)).then(|| {
+                (
+                    AnalysisTaskStage::StartTimedOut(created),
+                    "任务启动超时（超过3分钟未启动，已自动恢复）".to_string(),
+                )
+            })
+        }
         _ => None,
     }
 }
@@ -157,7 +172,7 @@ async fn recover_analysis_task_if_needed(
     Ok(result)
 }
 
-/// 状态查询与批次超时对账均在行锁内按分析任务自身的期限判定。
+/// 前台查询和批次对账等待行锁，后台扫描跳过忙行。
 pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
     txn: &sea_orm::DatabaseTransaction,
     query: sea_orm::Select<analysis_task::Entity>,
@@ -166,29 +181,34 @@ pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
     let Some(current) = query.lock_exclusive().one(txn).await? else {
         return Ok(None);
     };
+    recover_locked_analysis(txn, current, now).await.map(Some)
+}
+
+/// 调用方必须在当前事务中锁定并重读分析任务。
+pub(in crate::services::chapters) async fn recover_locked_analysis(
+    txn: &sea_orm::DatabaseTransaction,
+    current: analysis_task::Model,
+    now: NaiveDateTime,
+) -> Result<(analysis_task::Model, bool), sea_orm::DbErr> {
     // 等待行锁期间可能有心跳提交，不能用锁前时间把它当作未来活动。
     let now = now.max(Utc::now().naive_utc());
-    let Some(error_message) = resolve_analysis_task_auto_recovery_error(&current, now) else {
-        return Ok(Some((current, false)));
+    let Some((stage, error_message)) = resolve_analysis_task_auto_recovery_error(&current, now)
+    else {
+        return Ok((current, false));
     };
     if current.status == "running" {
         let cutoff = now - Duration::minutes(running_timeout_minutes(&current));
         if has_recent_analysis_heartbeat(txn, &current, cutoff).await? {
-            return Ok(Some((current, false)));
+            return Ok((current, false));
         }
     }
-    let updated = apply_analysis_task_state_by_id(
-        txn,
-        (&current).into(),
-        AnalysisTaskStage::AutoRecoveredAsFailed,
-        Some(error_message),
-        now,
-    )
-    .await?;
-    Ok(Some(match updated {
+    let updated =
+        apply_analysis_task_state_by_id(txn, (&current).into(), stage, Some(error_message), now)
+            .await?;
+    Ok(match updated {
         Some(row) => (row, true),
         None => (current, false),
-    }))
+    })
 }
 
 async fn latest_analysis_task(
@@ -553,6 +573,80 @@ mod tests {
         }
     }
 
+    async fn create_analysis_table(db: &sea_orm::DatabaseConnection) {
+        use sea_orm::{ConnectionTrait, Schema};
+        let backend = db.get_database_backend();
+        db.execute(
+            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_expires_only_unclaimed_analysis_without_client_reads() {
+        use crate::services::chapters::batch_generation::read_context::task_recovery_owner::monitor_chapter_tasks;
+        use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
+        use tokio::time::{sleep, timeout, Duration as Wait};
+
+        let db = crate::services::chapters::test_support::task_db().await;
+        create_analysis_table(&db).await;
+        let now = Utc::now().naive_utc();
+        let old = Some(now - Duration::minutes(20));
+        let mut preserved = Vec::new();
+        for (id, status, created) in [
+            ("lost", "pending", old),
+            ("fresh", "pending", Some(now)),
+            ("undated", "pending", None),
+            ("claimed", "running", old),
+            ("done", "completed", old),
+        ] {
+            let mut row = build_task(status);
+            row.id = id.into();
+            row.created_at = created;
+            if status == "running" {
+                row.started_at = old;
+            }
+            let saved = row.into_active_model().insert(&db).await.unwrap();
+            if id != "lost" {
+                preserved.push(saved);
+            }
+        }
+        let worker = tokio::spawn(monitor_chapter_tasks(db.clone()));
+        // 直接读表，避免状态接口自身的超时复核掩盖漏扫。
+        let expired = timeout(Wait::from_secs(3), async {
+            loop {
+                let row = analysis_task::Entity::find_by_id("lost")
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if row.status == "failed" {
+                    break row;
+                }
+                sleep(Wait::from_millis(10)).await;
+            }
+        })
+        .await;
+        worker.abort();
+        let expired = expired.expect("startup did not reconcile lost analysis");
+        assert_eq!(expired.progress, 0);
+        assert_eq!(
+            classify_analysis_error_code(expired.error_message.as_deref()),
+            Some("timeout")
+        );
+        assert!(expired.started_at.is_none() && expired.completed_at.is_some());
+        for row in preserved {
+            assert_eq!(
+                analysis_task::Entity::find_by_id(&row.id)
+                    .one(&db)
+                    .await
+                    .unwrap(),
+                Some(row)
+            );
+        }
+    }
+
     #[test]
     fn should_classify_known_analysis_error_codes() {
         let cases = [
@@ -576,6 +670,126 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn pending_analysis_scan_isolates_failed_writes_and_corrupt_page_tail() {
+        use crate::services::chapters::batch_generation::read_context::task_recovery_owner::expire_pending_analysis_page;
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
+
+        let db = crate::services::chapters::test_support::task_db().await;
+        create_analysis_table(&db).await;
+        let mut task = build_task("pending");
+        task.created_at = Some(Utc::now().naive_utc() - Duration::minutes(4));
+        for n in 0..65 {
+            task.id = format!("a-{n:02}");
+            task.clone().into_active_model().insert(&db).await.unwrap();
+        }
+        db.execute_unprepared("UPDATE analysis_tasks SET progress = 'bad' WHERE id = 'a-63'")
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_first AFTER UPDATE ON analysis_tasks
+             WHEN NEW.id = 'a-00' BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+        )
+        .await
+        .unwrap();
+        let first = expire_pending_analysis_page(&db, None).await.unwrap();
+        assert_eq!((first.expired, first.failed, first.unreadable), (62, 1, 1));
+        assert_eq!(first.next.as_deref(), Some("a-63"));
+        let last = expire_pending_analysis_page(&db, first.next.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(last.expired, 1);
+        assert!(last.next.is_none());
+        let retained = analysis_task::Entity::find_by_id("a-00")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.status, "pending");
+        assert!(retained.completed_at.is_none());
+        db.execute_unprepared("DROP TRIGGER reject_first")
+            .await
+            .unwrap();
+        let retry = expire_pending_analysis_page(&db, None).await.unwrap();
+        assert_eq!((retry.expired, retry.unreadable), (1, 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_pending_analysis_scan_respects_claim_and_revisits_busy_rows() {
+        use crate::services::chapters::batch_generation::read_context::task_recovery_owner::expire_pending_analysis_page;
+        use sea_orm::{
+            ActiveModelTrait, Database, EntityTrait, IntoActiveModel, QuerySelect, TransactionTrait,
+        };
+        use tokio::time::{timeout, Duration as Wait};
+        let db = Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        create_analysis_table(&db).await;
+        let mut task = build_task("pending");
+        task.created_at = Some(Utc::now().naive_utc() - Duration::minutes(20));
+        for id in ["busy", "claimed", "lost"] {
+            task.id = id.into();
+            task.clone().into_active_model().insert(&db).await.unwrap();
+        }
+        let txn = db.begin().await.unwrap();
+        analysis_task::Entity::find_by_id("busy")
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .unwrap()
+            .unwrap();
+        task.id = "claimed".into();
+        let claimed = super::apply_analysis_task_state_by_id(
+            &txn,
+            (&task).into(),
+            super::AnalysisTaskStage::Running,
+            None,
+            Utc::now().naive_utc(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let page = timeout(Wait::from_secs(3), expire_pending_analysis_page(&db, None))
+            .await
+            .expect("scanner blocked behind claim")
+            .unwrap();
+        assert_eq!((page.expired, page.deferred, page.failed), (1, 2, 0));
+        txn.commit().await.unwrap();
+        assert_eq!(
+            expire_pending_analysis_page(&db, None)
+                .await
+                .unwrap()
+                .expired,
+            1
+        );
+        assert_eq!(
+            analysis_task::Entity::find_by_id("claimed")
+                .one(&db)
+                .await
+                .unwrap(),
+            Some(claimed)
+        );
+        task.id = "lost".into();
+        assert!(super::apply_analysis_task_state_by_id(
+            &db,
+            (&task).into(),
+            super::AnalysisTaskStage::Running,
+            None,
+            Utc::now().naive_utc()
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            expire_pending_analysis_page(&db, None)
+                .await
+                .unwrap()
+                .expired,
+            0
+        );
+    }
+
     #[test]
     fn should_classify_unknown_and_missing_analysis_error_codes() {
         assert_eq!(
@@ -586,17 +800,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn analysis_timeout_rechecks_current_status_and_deadline() {
-        use sea_orm::{
-            ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel, Schema,
-        };
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        let backend = db.get_database_backend();
-        db.execute(
-            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
+    async fn analysis_timeout_accepts_legacy_sqlite_microsecond_timestamps() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
+        let db = crate::services::chapters::test_support::task_db().await;
+        create_analysis_table(&db).await;
+        for status in ["pending", "running"] {
+            let mut task = build_task(status);
+            task.id = status.into();
+            task.into_active_model().insert(&db).await.unwrap();
+        }
+        db.execute_unprepared(
+            "UPDATE analysis_tasks SET created_at = '2020-01-01 00:00:00.000000',
+             started_at = CASE WHEN status = 'running' THEN '2020-01-01 00:00:01.123000' END",
         )
         .await
         .unwrap();
+        let rows = analysis_task::Entity::find().all(&db).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            if let Some(started) = row.started_at {
+                let late = super::apply_analysis_task_state_by_id(
+                    &db,
+                    (&row).into(),
+                    super::AnalysisTaskStage::Failed(started + Duration::nanoseconds(1)),
+                    Some("wrong claim".into()),
+                    Utc::now().naive_utc(),
+                )
+                .await
+                .unwrap();
+                assert!(late.is_none());
+            }
+            let (result, changed) =
+                super::recover_analysis_task_if_needed(&db, row, Utc::now().naive_utc())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                changed,
+                "legacy timestamp prevented timeout for {}",
+                result.id
+            );
+            assert_eq!(result.status, "failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn analysis_timeout_rechecks_current_status_and_deadline() {
+        use sea_orm::{ActiveModelTrait, Database, EntityTrait, IntoActiveModel};
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        create_analysis_table(&db).await;
         let now = Utc::now().naive_utc();
         let mut stale = build_task("pending");
         stale.created_at = Some(now - Duration::minutes(4));
@@ -685,8 +937,7 @@ mod tests {
     async fn postgres_independent_analysis_heartbeat_serializes_timeout() {
         use super::super::trigger_runtime_owner::refresh_analysis_heartbeat;
         use sea_orm::{
-            ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel, QuerySelect,
-            Schema, TransactionTrait,
+            ActiveModelTrait, Database, EntityTrait, IntoActiveModel, QuerySelect, TransactionTrait,
         };
         use tokio::time::{timeout, Duration as Wait};
 
@@ -694,12 +945,7 @@ mod tests {
             .await
             .unwrap();
         crate::services::chapters::test_support::create_task_tables(&db).await;
-        let backend = db.get_database_backend();
-        db.execute(
-            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
-        )
-        .await
-        .unwrap();
+        create_analysis_table(&db).await;
         let mut task = build_task("running");
         task.started_at = Some(Utc::now().naive_utc() - Duration::minutes(12));
         let stale = task.into_active_model().insert(&db).await.unwrap();
@@ -776,12 +1022,12 @@ mod tests {
         let mut task = build_task("running");
         task.started_at = Some(now - Duration::minutes(11));
 
-        let error_message = resolve_analysis_task_auto_recovery_error(&task, now);
-
+        let (stage, message) = resolve_analysis_task_auto_recovery_error(&task, now).unwrap();
         assert_eq!(
-            error_message.as_deref(),
-            Some("任务超时（超过10分钟未完成，已自动恢复）")
+            stage,
+            super::AnalysisTaskStage::Failed(task.started_at.unwrap())
         );
+        assert_eq!(message, "任务超时（超过10分钟未完成，已自动恢复）");
     }
 
     #[test]
@@ -791,14 +1037,14 @@ mod tests {
             .and_hms_opt(1, 28, 0)
             .expect("valid time");
         let mut task = build_task("pending");
-        task.created_at = Some(now - Duration::minutes(4));
-
-        let error_message = resolve_analysis_task_auto_recovery_error(&task, now);
-
-        assert_eq!(
-            error_message.as_deref(),
-            Some("任务启动超时（超过3分钟未启动，已自动恢复）")
-        );
+        let cutoff = now - Duration::minutes(3);
+        task.created_at = Some(cutoff);
+        assert!(resolve_analysis_task_auto_recovery_error(&task, now).is_none());
+        let created = cutoff - Duration::microseconds(1);
+        task.created_at = Some(created);
+        let (stage, message) = resolve_analysis_task_auto_recovery_error(&task, now).unwrap();
+        assert_eq!(stage, super::AnalysisTaskStage::StartTimedOut(created));
+        assert_eq!(message, "任务启动超时（超过3分钟未启动，已自动恢复）");
     }
 
     #[test]
