@@ -1,6 +1,6 @@
-use chrono::{NaiveDateTime, Utc};
+use chrono::NaiveDateTime;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
     FromQueryResult, IdenStatic, JoinType, QueryFilter, QueryResult, QuerySelect, QueryTrait,
     Select, SelectA, SelectB, Statement,
 };
@@ -136,34 +136,94 @@ pub(super) fn task_snapshot_query(
         .build(db.get_database_backend())
 }
 
-/// 调用方已锁分析子任务，心跳也要取得该行共享锁。这里只做联合读取，禁止反向锁批次。
-pub(in crate::services::chapters) async fn has_recent_analysis_heartbeat(
+// 同章可能同时有多个分析任务。每份快照只解码一次，错误也只交给可能关联的子任务。
+pub(in crate::services::chapters) struct BatchAnalysisHeartbeat {
+    user_id: String,
+    project_id: String,
+    chapter_id: String,
+    started_at: Result<NaiveDateTime, sea_orm::DbErr>,
+    snapshot:
+        Result<Option<batch_generation_snapshot::Model>, LoadOwnedBatchGenerationTaskSourcesError>,
+}
+
+/// 前台已锁分析行，不能反向锁批次。后台按整页子任务一次读取批次及快照。
+pub(in crate::services::chapters) async fn load_analysis_heartbeats<'a>(
     txn: &DatabaseTransaction,
+    children: impl IntoIterator<Item = &'a analysis_task::Model>,
+) -> Result<Vec<BatchAnalysisHeartbeat>, sea_orm::DbErr> {
+    use batch_generation_task::Column;
+    let keys = children
+        .into_iter()
+        .map(|child| (&child.user_id, &child.project_id, &child.chapter_id))
+        .collect::<std::collections::BTreeSet<_>>();
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scopes = Condition::any();
+    for (user_id, project_id, chapter_id) in keys {
+        scopes = scopes.add(
+            Condition::all()
+                .add(Column::UserId.eq(user_id))
+                .add(Column::ProjectId.eq(project_id))
+                .add(Column::CurrentChapterId.eq(chapter_id)),
+        );
+    }
+    let query = batch_generation_task::Entity::find()
+        .filter(scopes)
+        .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
+        .filter(Column::StartedAt.is_not_null());
+    let rows = txn.query_all(task_snapshot_query(txn, query)).await?;
+    let prefix = SelectA.as_str();
+    rows.into_iter()
+        .map(|row| {
+            Ok(BatchAnalysisHeartbeat {
+                user_id: row.try_get(prefix, "user_id")?,
+                project_id: row.try_get(prefix, "project_id")?,
+                chapter_id: row.try_get(prefix, "current_chapter_id")?,
+                started_at: row.try_get(prefix, "started_at"),
+                snapshot: OwnedBatchGenerationTaskSources::from_row(&row)
+                    .map(|sources| sources.snapshot),
+            })
+        })
+        .collect()
+}
+
+pub(in crate::services::chapters) fn has_recent_analysis_heartbeat(
+    batches: &[BatchAnalysisHeartbeat],
     child: &analysis_task::Model,
     cutoff: NaiveDateTime,
+    now: NaiveDateTime,
 ) -> Result<bool, sea_orm::DbErr> {
-    use batch_generation_task::Column;
     let Some(started) = child.started_at else {
         return Ok(false);
     };
-    let query = batch_generation_task::Entity::find()
-        .filter(Column::UserId.eq(&child.user_id))
-        .filter(Column::ProjectId.eq(&child.project_id))
-        .filter(Column::CurrentChapterId.eq(&child.chapter_id))
-        .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
-        .filter(Column::StartedAt.lte(started));
-    let rows = txn.query_all(task_snapshot_query(txn, query)).await?;
-    let now = Utc::now().naive_utc();
-    for row in rows {
-        let (_, snapshot) = OwnedBatchGenerationTaskSources::from_row(&row)
-            .map_err(|e| sea_orm::DbErr::Custom(e.into_message()))?
-            .into_parts();
-        let Some(snapshot) = snapshot else { continue };
+    for batch in batches {
+        if batch.chapter_id != child.chapter_id
+            || batch.project_id != child.project_id
+            || batch.user_id != child.user_id
+        {
+            continue;
+        }
+        // SQLite 旧时间文本可能多出末尾零。按实际时间排除后续轮次及其快照错误。
+        let parent_start = batch
+            .started_at
+            .as_ref()
+            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+        if *parent_start > started {
+            continue;
+        }
+        let Some(snapshot) = batch
+            .snapshot
+            .as_ref()
+            .map_err(|e| sea_orm::DbErr::Custom(e.clone().into_message()))?
+        else {
+            continue;
+        };
         // 启动检查点先于子任务领取，单凭它不能续期。只认可领取之后的快照活动。
         if snapshot
             .updated_at
             .is_some_and(|at| at > started && at >= cutoff && at <= now)
-            && AnalysisAttemptKey::is_open_child(&snapshot, child)
+            && AnalysisAttemptKey::is_open_child(snapshot, child)
         {
             return Ok(true);
         }

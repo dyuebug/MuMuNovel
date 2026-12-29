@@ -8,13 +8,14 @@ use sea_orm::{
 use serde_json::{json, Value};
 
 use super::owned_task_read_state_owner::{
-    task_snapshot_query, OwnedBatchGenerationTaskReadState as ReadState,
-    OwnedBatchGenerationTaskSources,
+    has_recent_analysis_heartbeat, load_analysis_heartbeats, task_snapshot_query,
+    OwnedBatchGenerationTaskReadState as ReadState, OwnedBatchGenerationTaskSources,
 };
 use crate::models::{analysis_task, batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::analysis::analyze::AnalysisTaskIdentity;
 use crate::services::chapters::analysis::runtime::query_owner::{
-    pending_analysis_cutoff, recover_analysis_in_transaction, recover_locked_analysis,
+    overdue_analysis_cutoff, pending_analysis_cutoff, recover_analysis_in_transaction,
+    recover_locked_analysis, RUNNING_ANALYSIS_TIMEOUT_MINUTES,
 };
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
 use crate::services::chapters::task_status::ChapterTaskStatus;
@@ -29,6 +30,7 @@ pub(crate) async fn monitor_chapter_tasks(db: DatabaseConnection) {
     let mut pending_cursor = None;
     let mut analysis_cursor = None;
     let mut running_cursor = None;
+    let mut running_analysis_cursor = None;
     loop {
         match expire_pending_page(&db, pending_cursor.as_deref()).await {
             Ok(page) => {
@@ -46,18 +48,17 @@ pub(crate) async fn monitor_chapter_tasks(db: DatabaseConnection) {
         }
         match observe_running_page(&db, running_cursor.as_deref()).await {
             Ok(page) => {
+                page.report("generation");
                 running_cursor = page.next;
-                if page.inactive + page.undated + page.unreadable > 0 {
-                    tracing::warn!(
-                        inactive = page.inactive,
-                        sample_inactive_task_id = page.sample_inactive_task_id.as_deref(),
-                        undated = page.undated,
-                        unreadable = page.unreadable,
-                        "running chapter task scan found missing or stale activity"
-                    );
-                }
             }
             Err(_) => tracing::warn!("running chapter task scan failed; will retry"),
+        }
+        match observe_running_analysis_page(&db, running_analysis_cursor.as_deref()).await {
+            Ok(page) => {
+                page.report("analysis");
+                running_analysis_cursor = page.next;
+            }
+            Err(_) => tracing::warn!("running chapter analysis scan failed; will retry"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
@@ -114,26 +115,37 @@ fn lock_for_scan<E: EntityTrait>(db: &DatabaseConnection, query: Select<E>) -> S
     }
 }
 
+async fn load_analysis_page(
+    db: &impl ConnectionTrait,
+    mut query: Select<analysis_task::Entity>,
+    after: Option<&str>,
+) -> Result<(Vec<QueryResult>, Option<String>), sea_orm::DbErr> {
+    use analysis_task::Column;
+    if let Some(id) = after {
+        query = query.filter(Column::Id.gt(id));
+    }
+    let query = query.order_by_asc(Column::Id).limit(PAGE_SIZE);
+    let rows = db.query_all(query.build(db.get_database_backend())).await?;
+    let next = next_scan_cursor(&rows, "")?;
+    Ok((rows, next))
+}
+
 pub(in crate::services::chapters) async fn expire_pending_analysis_page(
     db: &DatabaseConnection,
     after: Option<&str>,
 ) -> Result<PendingScanPage, sea_orm::DbErr> {
     use analysis_task::Column;
     let cutoff = pending_analysis_cutoff(Utc::now().naive_utc());
-    let mut query = analysis_task::Entity::find()
+    let query = analysis_task::Entity::find()
         .filter(Column::Status.eq("pending"))
         .filter(
             Condition::any()
                 .add(Column::CreatedAt.lt(cutoff))
                 .add(Column::CreatedAt.is_null()),
         );
-    if let Some(id) = after {
-        query = query.filter(Column::Id.gt(id));
-    }
-    let query = query.order_by_asc(Column::Id).limit(PAGE_SIZE);
-    let rows = db.query_all(query.build(db.get_database_backend())).await?;
+    let (rows, next) = load_analysis_page(db, query, after).await?;
     let mut page = PendingScanPage {
-        next: next_scan_cursor(&rows, "")?,
+        next,
         ..Default::default()
     };
     for row in rows {
@@ -194,12 +206,91 @@ fn next_scan_cursor(rows: &[QueryResult], prefix: &str) -> Result<Option<String>
 }
 
 #[derive(Debug, Default)]
-pub(super) struct RunningScanPage {
+pub(in crate::services::chapters) struct RunningScanPage {
     pub next: Option<String>,
     pub inactive: usize,
     pub sample_inactive_task_id: Option<String>,
     pub undated: usize,
     pub unreadable: usize,
+}
+
+impl RunningScanPage {
+    fn record_inactive(&mut self, id: String) {
+        self.inactive += 1;
+        self.sample_inactive_task_id.get_or_insert(id);
+    }
+
+    fn report(&self, kind: &str) {
+        if self.inactive + self.undated + self.unreadable > 0 {
+            tracing::warn!(
+                kind,
+                inactive = self.inactive,
+                sample_inactive_task_id = self.sample_inactive_task_id.as_deref(),
+                undated = self.undated,
+                unreadable = self.unreadable,
+                "running chapter task scan found missing or stale activity"
+            );
+        }
+    }
+}
+
+pub(in crate::services::chapters) async fn observe_running_analysis_page(
+    db: &DatabaseConnection,
+    after: Option<&str>,
+) -> Result<RunningScanPage, sea_orm::DbErr> {
+    use analysis_task::Column;
+    let tx = db.begin().await?;
+    // 分页和关联快照要看到同一个提交版本。普通读不等待正在更新的分析行或批次行。
+    if db.get_database_backend() == DatabaseBackend::Postgres {
+        tx.execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await?;
+    }
+    let now = Utc::now().naive_utc();
+    let cutoff = now - ChronoDuration::minutes(RUNNING_ANALYSIS_TIMEOUT_MINUTES);
+    // 仅预筛最短期限。重试窗口和未来心跳按前台规则复核，缺少领取时间单列。
+    let no_recent_heartbeat = Condition::any()
+        .add(Column::HeartbeatAt.is_null())
+        .add(Column::HeartbeatAt.lt(cutoff))
+        .add(Column::HeartbeatAt.gt(now));
+    let possibly_inactive = Condition::all()
+        .add(Column::StartedAt.lt(cutoff))
+        .add(no_recent_heartbeat);
+    let query = analysis_task::Entity::find()
+        .filter(Column::Status.eq("running"))
+        .filter(
+            Condition::any()
+                .add(Column::StartedAt.is_null())
+                .add(possibly_inactive),
+        );
+    let (rows, next) = load_analysis_page(&tx, query, after).await?;
+    // 首次查询取得数据库快照前仍可能提交心跳，复核时不能将其误判为未来时间。
+    let now = now.max(Utc::now().naive_utc());
+    let mut page = RunningScanPage {
+        next,
+        ..Default::default()
+    };
+    let mut candidates = Vec::new();
+    for row in rows {
+        let Ok(task) = analysis_task::Model::from_query_result(&row, "") else {
+            page.unreadable += 1;
+            continue;
+        };
+        if task.started_at.is_none() {
+            page.undated += 1;
+        } else if let Some(cutoff) = overdue_analysis_cutoff(&task, now) {
+            candidates.push((task, cutoff));
+        }
+    }
+    let batches = load_analysis_heartbeats(&tx, candidates.iter().map(|(task, _)| task)).await?;
+    tx.commit().await?;
+    for (task, cutoff) in candidates {
+        match has_recent_analysis_heartbeat(&batches, &task, cutoff, now) {
+            Ok(true) => {}
+            Ok(false) => page.record_inactive(task.id),
+            Err(_) => page.unreadable += 1,
+        }
+    }
+    Ok(page)
 }
 
 // 执行权轮询只读数据库。无持久化进度可能是模型仍未返回，后台不能据此撤销执行权。
@@ -235,10 +326,7 @@ pub(super) async fn observe_running_page(
         let (task, snapshot) = sources.into_parts();
         match resolve_running_task_last_activity_at(&task, snapshot.as_ref()) {
             None => page.undated += 1,
-            Some(last) if last < cutoff => {
-                page.inactive += 1;
-                page.sample_inactive_task_id.get_or_insert(task.id);
-            }
+            Some(last) if last < cutoff => page.record_inactive(task.id),
             Some(_) => {}
         }
     }

@@ -33,6 +33,7 @@ use super::{
 };
 use crate::ai::AIConfig;
 use crate::models::{batch_generation_snapshot, batch_generation_task, chapter};
+use crate::services::chapters::batch_generation::read_context::task_recovery_owner::observe_running_analysis_page;
 use crate::services::chapters::batch_generation::runtime_state::terminal_runtime_patch_owner::{
     apply_terminal_quality_runtime_patch_contract,
     build_manual_review_terminal_runtime_patch_contract,
@@ -6057,6 +6058,179 @@ async fn postgres_analysis_status_scopes_latest_task_before_recovery() {
 }
 
 #[tokio::test]
+async fn running_analysis_scan_only_credits_the_linked_child_in_same_chapter() {
+    use crate::models::analysis_task;
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, _, _, child) = seed_analysis_result(&db, 1).await;
+    let (_, snapshot) = expire_batch_activity(&db, task).await;
+    let mut row: analysis_task::ActiveModel = child.into();
+    row.started_at = Set(Some(
+        chrono::Utc::now().naive_utc() - chrono::Duration::minutes(11),
+    ));
+    let mut other = row.update(&db).await.unwrap();
+    other.id = "unrelated".into();
+    analysis_task::ActiveModel::from(other)
+        .insert(&db)
+        .await
+        .unwrap();
+    let mut active: batch_generation_snapshot::ActiveModel = snapshot.into();
+    active.updated_at = Set(Some(chrono::Utc::now().naive_utc()));
+    active.update(&db).await.unwrap();
+
+    let page = observe_running_analysis_page(&db, None).await.unwrap();
+    assert_eq!((page.inactive, page.unreadable), (1, 0));
+    assert_eq!(page.sample_inactive_task_id.as_deref(), Some("unrelated"));
+}
+
+#[tokio::test]
+async fn running_analysis_scan_isolates_unreadable_batch_by_scope() {
+    use crate::models::analysis_task;
+    use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
+
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, _, _, child) = seed_analysis_result(&db, 0).await;
+    expire_batch_activity(&db, task).await;
+    let mut row: analysis_task::ActiveModel = child.into();
+    row.started_at = Set(Some(
+        chrono::Utc::now().naive_utc() - chrono::Duration::minutes(11),
+    ));
+    let child = row.update(&db).await.unwrap();
+    for key in ["chapter", "project", "user"] {
+        let mut other = child.clone();
+        other.id = key.into();
+        match key {
+            "chapter" => other.chapter_id.push_str("-other"),
+            "project" => other.project_id.push_str("-other"),
+            _ => other.user_id.push_str("-other"),
+        }
+        analysis_task::ActiveModel::from(other)
+            .insert(&db)
+            .await
+            .unwrap();
+    }
+    db.execute_unprepared(
+        "UPDATE batch_generation_snapshots SET workflow_runtime_state = '{broken'",
+    )
+    .await
+    .unwrap();
+    let page = observe_running_analysis_page(&db, None).await.unwrap();
+    assert_eq!((page.inactive, page.unreadable), (3, 1));
+    assert_eq!(page.sample_inactive_task_id.as_deref(), Some("chapter"));
+    assert!(
+        analysis_task_status_payload(&db, &child.chapter_id, Some(child.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        analysis_task::Entity::find_by_id(&child.id)
+            .one(&db)
+            .await
+            .unwrap(),
+        Some(child)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn postgres_running_analysis_scan_keeps_child_and_batch_on_one_snapshot() {
+    use crate::models::analysis_task;
+    use sea_orm::{DatabaseBackend, Statement};
+    use tokio::time::{timeout, Duration};
+
+    let db = Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    crate::services::chapters::test_support::create_task_tables(&db).await;
+    let (task, _, _, child) = seed_analysis_result(&db, 0).await;
+    let (task, snapshot) = expire_batch_activity(&db, task).await;
+    let mut row: analysis_task::ActiveModel = child.into();
+    row.started_at = Set(Some(
+        chrono::Utc::now().naive_utc() - chrono::Duration::minutes(11),
+    ));
+    let child = row.update(&db).await.unwrap();
+    let mut active: batch_generation_snapshot::ActiveModel = snapshot.into();
+    active.updated_at = Set(Some(chrono::Utc::now().naive_utc()));
+    active.update(&db).await.unwrap();
+    // 提交前有心跳，提交后子任务和父批次均已结束。混读才会看到无心跳的运行任务。
+    let tx = db.begin().await.unwrap();
+    tx.execute_unprepared("LOCK TABLE batch_generation_snapshots IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let finish = async {
+        loop {
+            let waiting = tx
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS readers FROM pg_locks
+                 WHERE NOT granted AND mode = 'AccessShareLock'
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                 AND relation = 'batch_generation_snapshots'::regclass",
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            if waiting.try_get::<i64>("", "readers").unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut parent: batch_generation_task::ActiveModel = task.into();
+        parent.status = Set("completed".into());
+        parent.update(&tx).await.unwrap();
+        let mut terminal: analysis_task::ActiveModel = child.into();
+        terminal.status = Set("completed".into());
+        terminal.update(&tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let ((), page) = timeout(Duration::from_secs(10), async {
+        tokio::join!(finish, observe_running_analysis_page(&db, None))
+    })
+    .await
+    .unwrap();
+    let page = page.unwrap();
+    assert_eq!((page.inactive, page.unreadable, page.undated), (0, 0, 0));
+    assert_eq!(
+        observe_running_analysis_page(&db, None)
+            .await
+            .unwrap()
+            .inactive,
+        0
+    );
+}
+
+#[tokio::test]
+async fn analysis_timeout_compares_legacy_batch_start_at_full_precision() {
+    use crate::models::analysis_task;
+    use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
+
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (_, _, _, child) = seed_analysis_result(&db, 0).await;
+    let mut row: analysis_task::ActiveModel = child.into();
+    let base = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    for (millis, parent, expected) in [
+        (0, "00:00:00.000000", "running"),
+        (123, "00:00:00.123000", "running"),
+        (123, "00:00:00.123001", "failed"),
+    ] {
+        row.started_at = Set(Some(base.and_hms_milli_opt(0, 0, 0, millis).unwrap()));
+        let child = row.update(&db).await.unwrap();
+        db.execute_unprepared(&format!(
+            "UPDATE batch_generation_tasks SET started_at = '2020-01-01 {parent}'"
+        ))
+        .await
+        .unwrap();
+        let scan = observe_running_analysis_page(&db, None).await.unwrap();
+        assert_eq!(scan.inactive, usize::from(expected == "failed"), "{parent}");
+        let status = analysis_task_status_payload(&db, &child.chapter_id, Some(child.clone()))
+            .await
+            .unwrap();
+        assert_eq!(status["status"], expected, "{parent}");
+        assert_eq!(status["auto_recovered"], expected == "failed");
+        row = child.into();
+    }
+}
+
+#[tokio::test]
 async fn analysis_timeout_rejects_unrelated_or_invalid_activity() {
     use crate::models::analysis_task;
     use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
@@ -6098,6 +6272,12 @@ async fn analysis_timeout_rejects_unrelated_or_invalid_activity() {
         saved.workflow_runtime_state = Set(Some(state));
         saved.updated_at = Set(Some(activity));
         saved.update(&db).await.unwrap();
+        let scan = observe_running_analysis_page(&db, None).await.unwrap();
+        assert_eq!(
+            scan.sample_inactive_task_id.as_ref(),
+            Some(&child.id),
+            "{case}"
+        );
         let result = analysis_task_status_payload(&db, &child.chapter_id, Some(child.clone()))
             .await
             .unwrap();
@@ -6131,6 +6311,14 @@ async fn assert_analysis_heartbeat(db: &DatabaseConnection) {
         let mut heartbeat: batch_generation_snapshot::ActiveModel = snapshot.into();
         heartbeat.updated_at = Set(Some(chrono::Utc::now().naive_utc()));
         heartbeat.update(&txn).await.unwrap();
+        let scan = timeout(
+            Duration::from_secs(3),
+            observe_running_analysis_page(db, None),
+        )
+        .await
+        .expect("diagnostic waited for the batch lock")
+        .unwrap();
+        assert_eq!(scan.inactive, 1);
         let read = status();
         tokio::pin!(read);
         assert!(timeout(Duration::from_millis(250), &mut read)
@@ -6158,6 +6346,22 @@ async fn assert_analysis_heartbeat(db: &DatabaseConnection) {
         .unwrap();
     assert_eq!(result["status"], "running");
     assert_eq!(result["auto_recovered"], false);
+    let before = super::load_chapter_generation_snapshot(db, &task.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        observe_running_analysis_page(db, None)
+            .await
+            .unwrap()
+            .inactive,
+        0
+    );
+    assert_eq!(
+        super::load_chapter_generation_snapshot(db, &task.id)
+            .await
+            .unwrap(),
+        before
+    );
     assert_eq!(
         analysis_task::Entity::find_by_id(&child.id)
             .one(db)
@@ -6166,6 +6370,13 @@ async fn assert_analysis_heartbeat(db: &DatabaseConnection) {
         Some(child.clone())
     );
     seed_direct_analysis_checkpoint(db, &task, 2).await;
+    assert_eq!(
+        observe_running_analysis_page(db, None)
+            .await
+            .unwrap()
+            .inactive,
+        1
+    );
     let result = status().await.unwrap();
     assert_eq!(result["status"], "failed");
     assert_eq!(result["auto_recovered"], true);

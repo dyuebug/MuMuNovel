@@ -12,7 +12,9 @@ use crate::services::chapters::analysis::analyze::{
     apply_analysis_task_state_by_id, load_chapter_analysis_read_context, AnalysisTaskIdentity,
     AnalysisTaskStage, ChapterAnalysisQueryContextError, LoadAnalysisTaskStatusError,
 };
-use crate::services::chapters::batch_generation::read_context::owned_task_read_state_owner::has_recent_analysis_heartbeat;
+use crate::services::chapters::batch_generation::read_context::owned_task_read_state_owner::{
+    has_recent_analysis_heartbeat, load_analysis_heartbeats,
+};
 use crate::services::chapters::crud::ChapterService;
 use crate::services::chapters::draft::history::ChapterAnalysisCheckerFragments;
 use crate::services::chapters::draft::view_payload::{
@@ -108,6 +110,8 @@ fn build_batch_analysis_task_status_payload(
     })
 }
 
+pub(in crate::services::chapters) const RUNNING_ANALYSIS_TIMEOUT_MINUTES: i64 = 10;
+
 fn running_timeout_minutes(task: &analysis_task::Model) -> i64 {
     if task
         .error_message
@@ -116,8 +120,22 @@ fn running_timeout_minutes(task: &analysis_task::Model) -> i64 {
     {
         15
     } else {
-        10
+        RUNNING_ANALYSIS_TIMEOUT_MINUTES
     }
+}
+
+/// 超过自身期限才需要检查批次心跳。缺少领取时间时不能推断超时。
+pub(in crate::services::chapters) fn overdue_analysis_cutoff(
+    task: &analysis_task::Model,
+    now: NaiveDateTime,
+) -> Option<NaiveDateTime> {
+    let started = task.started_at?;
+    let activity = task
+        .heartbeat_at
+        .filter(|at| *at > started && *at <= now)
+        .unwrap_or(started);
+    let cutoff = now - Duration::minutes(running_timeout_minutes(task));
+    (activity < cutoff).then_some(cutoff)
 }
 
 pub(in crate::services::chapters) fn pending_analysis_cutoff(now: NaiveDateTime) -> NaiveDateTime {
@@ -130,18 +148,12 @@ fn resolve_analysis_task_auto_recovery_error(
 ) -> Option<(AnalysisTaskStage, String)> {
     match task.status.as_str() {
         "running" => {
+            overdue_analysis_cutoff(task, now)?;
             let minutes = running_timeout_minutes(task);
-            let started = task.started_at?;
-            let activity = task
-                .heartbeat_at
-                .filter(|at| *at > started && *at <= now)
-                .unwrap_or(started);
-            (now - activity > Duration::minutes(minutes)).then(|| {
-                (
-                    AnalysisTaskStage::Failed(started),
-                    format!("任务超时（超过{minutes}分钟未完成，已自动恢复）"),
-                )
-            })
+            Some((
+                AnalysisTaskStage::Failed(task.started_at?),
+                format!("任务超时（超过{minutes}分钟未完成，已自动恢复）"),
+            ))
         }
         "pending" => {
             let created = task.created_at?;
@@ -198,7 +210,8 @@ pub(in crate::services::chapters) async fn recover_locked_analysis(
     };
     if current.status == "running" {
         let cutoff = now - Duration::minutes(running_timeout_minutes(&current));
-        if has_recent_analysis_heartbeat(txn, &current, cutoff).await? {
+        let batches = load_analysis_heartbeats(txn, [&current]).await?;
+        if has_recent_analysis_heartbeat(&batches, &current, cutoff, Utc::now().naive_utc())? {
             return Ok((current, false));
         }
     }
@@ -556,6 +569,7 @@ mod tests {
         resolve_analysis_task_auto_recovery_error, BatchAnalysisStatusRouteRequest,
     };
     use crate::models::analysis_task;
+    use crate::services::chapters::batch_generation::read_context::task_recovery_owner::observe_running_analysis_page;
 
     fn build_task(status: &str) -> analysis_task::Model {
         analysis_task::Model {
@@ -668,6 +682,67 @@ mod tests {
         for (message, expected) in cases {
             assert_eq!(classify_analysis_error_code(message), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn running_analysis_scan_respects_activity_and_retry_windows_without_writing() {
+        use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, QueryOrder};
+        let db = crate::services::chapters::test_support::task_db().await;
+        create_analysis_table(&db).await;
+        let now = Utc::now().naive_utc();
+        for (id, age, heartbeat_age, retry) in [
+            ("expired", Some(12), None, false),
+            ("future-heartbeat", Some(12), Some(-1), false),
+            ("independent", Some(30), Some(2), false),
+            ("old-retry", Some(30), Some(16), true),
+            ("recent", Some(2), None, false),
+            ("retry", Some(30), Some(12), true),
+            ("undated", None, Some(1), false),
+        ] {
+            let mut task = build_task("running");
+            task.id = id.into();
+            task.started_at = age.map(|minutes| now - Duration::minutes(minutes));
+            task.heartbeat_at = heartbeat_age.map(|minutes| now - Duration::minutes(minutes));
+            task.error_message = retry.then(|| "正在重试(1/3)".into());
+            task.into_active_model().insert(&db).await.unwrap();
+        }
+        let rows = || {
+            analysis_task::Entity::find()
+                .order_by_asc(analysis_task::Column::Id)
+                .all(&db)
+        };
+        let before = rows().await.unwrap();
+        let page = observe_running_analysis_page(&db, None).await.unwrap();
+        assert_eq!((page.inactive, page.undated, page.unreadable), (3, 1, 0));
+        assert_eq!(page.sample_inactive_task_id.as_deref(), Some("expired"));
+        assert!(page.next.is_none());
+        assert_eq!(rows().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn running_analysis_scan_skips_fresh_rows_and_advances_past_bad_page_tail() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
+        let db = crate::services::chapters::test_support::task_db().await;
+        create_analysis_table(&db).await;
+        let now = Utc::now().naive_utc();
+        let mut task = build_task("running");
+        task.started_at = Some(now - Duration::minutes(20));
+        for n in 0..66 {
+            task.id = format!("a-{n:02}");
+            task.heartbeat_at = (n == 0).then_some(now);
+            task.clone().into_active_model().insert(&db).await.unwrap();
+        }
+        db.execute_unprepared("UPDATE analysis_tasks SET progress = 'bad' WHERE id = 'a-64'")
+            .await
+            .unwrap();
+        let first = observe_running_analysis_page(&db, None).await.unwrap();
+        assert_eq!((first.inactive, first.unreadable), (63, 1));
+        assert_eq!(first.next.as_deref(), Some("a-64"));
+        let last = observe_running_analysis_page(&db, first.next.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(last.sample_inactive_task_id.as_deref(), Some("a-65"));
+        assert!(last.next.is_none());
     }
 
     #[tokio::test]
@@ -970,7 +1045,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let scan = timeout(Wait::from_secs(3), observe_running_analysis_page(&db, None))
+            .await
+            .expect("diagnostic waited for the writer")
+            .unwrap();
+        assert_eq!(scan.inactive, 1);
         txn.commit().await.unwrap();
+        assert_eq!(
+            observe_running_analysis_page(&db, None)
+                .await
+                .unwrap()
+                .inactive,
+            0
+        );
         let payload = timeout(Wait::from_secs(5), read).await.unwrap().unwrap();
         assert_eq!(payload["status"], "running");
         assert_eq!(payload["auto_recovered"], false);
