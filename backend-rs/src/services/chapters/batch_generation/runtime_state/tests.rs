@@ -6311,7 +6311,7 @@ async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! 
             &txn,
             &task.user_id,
             &chapter,
-            &child.id,
+            Some((&child).try_into().unwrap()),
             &digest,
             &payload,
             GenerationAttempt::Batch(&attempt),
@@ -6324,7 +6324,7 @@ async fn exit_during_analysis_result(db: &DatabaseConnection, phase: &str) -> ! 
         db,
         &task.user_id,
         &chapter,
-        &child.id,
+        Some((&child).try_into().unwrap()),
         &digest,
         &payload,
         GenerationAttempt::Batch(&attempt),
@@ -6994,7 +6994,7 @@ async fn postgres_batch_analysis_failure_waits_for_result_commit() {
         &result,
         &task.user_id,
         &chapter,
-        &child.id,
+        Some((&child).try_into().unwrap()),
         &chapter_content_digest(chapter.content.as_deref().unwrap()),
         &json!({"scores":{"overall":7.5}}),
         GenerationAttempt::Batch(&attempt),
@@ -7061,13 +7061,27 @@ async fn save_test_analysis(
     chapter: &chapter::Model,
     key: AnalysisAttemptKey,
 ) -> Result<Value, String> {
+    use crate::services::chapters::analysis::analyze::AnalysisTaskClaim;
     use crate::services::chapters::analysis::runtime::persistence_owner::persist_chapter_analysis_result;
     use crate::services::chapters::content_digest::chapter_content_digest;
+    let claim = if let Some(id) = key.task_id.as_deref() {
+        // 旧检查点可能引用已经消失的子任务，仍要走批次执行权校验。
+        let child = crate::models::analysis_task::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap();
+        Some(AnalysisTaskClaim {
+            id,
+            started_at: child.and_then(|row| row.started_at).unwrap_or_default(),
+        })
+    } else {
+        None
+    };
     persist_chapter_analysis_result(
         db,
         attempt.user_id,
         chapter,
-        key.task_id.as_deref().unwrap_or_default(),
+        claim,
         &chapter_content_digest(chapter.content.as_deref().unwrap()),
         &json!({"scores":{"overall":7.5}}),
         GenerationAttempt::Batch(&attempt.for_analysis(&key)),

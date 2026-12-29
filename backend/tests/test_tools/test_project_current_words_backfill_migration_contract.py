@@ -3,6 +3,7 @@ from pathlib import Path
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from migrator_app.models import AnalysisTask
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -54,11 +55,29 @@ def _rust_backfill_sql(source: str) -> str:
     return sql_match.group(1)
 
 
+def test_analysis_heartbeat_is_nullable_and_follows_runtime_indexes(monkeypatch):
+    scripts = _alembic_scripts()
+    head = "20261229_analysis_heartbeat"
+    assert scripts.get_current_head() == head
+    assert f'pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "{head}";' in _rust_source()
+    revision = scripts.get_revision(head)
+    assert revision.down_revision == "20261222_runtime_indexes"
+    statements = []
+    monkeypatch.setattr(revision.module.op, "execute", statements.append)
+    revision.module.upgrade()
+    revision.module.downgrade()
+    assert statements == [
+        "ALTER TABLE analysis_tasks ADD COLUMN heartbeat_at TIMESTAMP WITHOUT TIME ZONE",
+        "ALTER TABLE analysis_tasks DROP COLUMN heartbeat_at",
+    ]
+    heartbeat = AnalysisTask.__table__.c.heartbeat_at
+    assert heartbeat.nullable and heartbeat.default is None and heartbeat.server_default is None
+    assert str(heartbeat.type) == str(AnalysisTask.__table__.c.started_at.type)
+
+
 def test_shared_tasks_follow_project_current_words_backfill(monkeypatch):
     scripts = _alembic_scripts()
-    head = "20261222_runtime_indexes"
-    assert scripts.get_current_head() == head
-    indexes = scripts.get_revision(head)
+    indexes = scripts.get_revision("20261222_runtime_indexes")
     assert indexes.down_revision == "20261221_shared_tasks"
     sql = RUST_MIGRATION_METADATA.with_name("schema_migration_runtime_indexes.sql")
     assert indexes.module.UPGRADE_SQL.strip() == sql.read_text(encoding="utf-8").strip()
@@ -75,10 +94,6 @@ def test_shared_tasks_follow_project_current_words_backfill(monkeypatch):
     assert Path(revision.path).name == MIGRATION_FILENAME
 
     source = _rust_source()
-    assert (
-        f'pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "{head}";'
-        in source
-    )
     catalog_entry = re.search(
         r"MigrationRevisionCatalogEntry\s*\{\s*"
         rf'revision:\s*"{REVISION}",\s*'

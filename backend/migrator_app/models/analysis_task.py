@@ -38,6 +38,7 @@ class AnalysisTask(Base):
     # 时间戳
     created_at = Column(DateTime, server_default=func.now(), comment="创建时间")
     started_at = Column(DateTime, nullable=True, comment="开始执行时间")
+    heartbeat_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True, comment="完成时间")
     
     # 索引优化查询

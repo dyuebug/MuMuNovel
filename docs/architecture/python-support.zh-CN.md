@@ -119,7 +119,7 @@ Rust、Python 默认读模型和运维探针采用[同一组样本](../../backen
 | --- | --- | --- |
 | backend | `python -m pytest -p no:cacheprovider tests/test_tools` | 77 通过 |
 | backend | `python -m pytest -p no:cacheprovider tests/test_api tests/test_services` | 823 通过 |
-| backend | `python tools/check_alembic_revision_health.py` | 历史单头 `20260810_project_current_words_backfill`，后续追加 `20261221_shared_tasks` 和 [`20261222_runtime_indexes`](rust-database-optimization.zh-CN.md) |
+| backend | `python tools/check_alembic_revision_health.py` | 核对 Alembic 单头与 [Rust 修订目录](../../backend-rs/src/services/system/migrations.rs)一致，升级顺序见[数据库设计](../08-数据库设计.md) |
 | Rust | 使用本机已有测试可执行文件，按上表函数名从 `--list` 解析完整名称并用 `--exact` 运行 | 20 通过，0 忽略。随后重新编译并运行工作区测试，按表中函数名核对 20 项均通过。未验证线上服务 |
 
 复查时从仓库根目录运行 `git ls-files 'backend/*.py' 'backend-rs/*.py'`，核对文件名和类声明。解析 Python import、from import、延迟加载字符串并搜索 Rust、工作流与部署脚本中的路径。Rust 用例可用 `cargo test --locked --manifest-path backend-rs/Cargo.toml <函数名>` 逐项复测，确认实际命中数。动态拼接和仓库外调用无法靠静态引用完全排除。

@@ -1968,7 +1968,7 @@ mod tests {
             &txn,
             SINGLE_USER,
             &chapter,
-            "",
+            None,
             &digest,
             &json!({"scores":{"overall":8.5}}),
             GenerationAttempt::Single(run, result.single_commit.as_ref()),

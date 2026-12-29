@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
-pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "20261222_runtime_indexes";
+pub(crate) const POSTGRES_ALEMBIC_HEAD: &str = "20261229_analysis_heartbeat";
 const MIGRATION_RUNTIME_OWNER: &str = "rust_db_migrator_migration_executor";
 const RUST_METADATA_OWNER: &str = "schema_migration_metadata_service";
 const MIGRATION_LOCK_NAME: &str = "mumuainovel:alembic";
@@ -186,9 +186,14 @@ const POSTGRES_REVISION_CATALOG: &[MigrationRevisionCatalogEntry] = &[
         filename: "20261221_1200_shared_tasks.py",
     },
     MigrationRevisionCatalogEntry {
-        revision: POSTGRES_ALEMBIC_HEAD,
+        revision: "20261222_runtime_indexes",
         down_revision: Some("20261221_shared_tasks"),
         filename: "20261222_1200_runtime_indexes.py",
+    },
+    MigrationRevisionCatalogEntry {
+        revision: POSTGRES_ALEMBIC_HEAD,
+        down_revision: Some("20261222_runtime_indexes"),
+        filename: "20261229_1200_analysis_heartbeat.py",
     },
 ];
 
@@ -1889,7 +1894,7 @@ const RUST_EXECUTABLE_POSTGRES_REVISIONS: &[RustMigrationExecutableRevision] = &
         }],
     },
     RustMigrationExecutableRevision {
-        revision: POSTGRES_ALEMBIC_HEAD,
+        revision: "20261222_runtime_indexes",
         filename: "20261222_1200_runtime_indexes.py",
         execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
         upgrade_steps: &[RustMigrationSqlStep {
@@ -1899,6 +1904,19 @@ const RUST_EXECUTABLE_POSTGRES_REVISIONS: &[RustMigrationExecutableRevision] = &
         downgrade_steps: &[RustMigrationSqlStep {
             sql: "DROP INDEX ix_batch_generation_active;\nDROP INDEX ix_chapters_project_number",
             statement_kind: "drop_index",
+        }],
+    },
+    RustMigrationExecutableRevision {
+        revision: POSTGRES_ALEMBIC_HEAD,
+        filename: "20261229_1200_analysis_heartbeat.py",
+        execution_scope: RUST_EXECUTABLE_MIGRATION_COVERAGE,
+        upgrade_steps: &[RustMigrationSqlStep {
+            sql: "ALTER TABLE analysis_tasks ADD COLUMN heartbeat_at TIMESTAMP WITHOUT TIME ZONE",
+            statement_kind: "ddl_add_column",
+        }],
+        downgrade_steps: &[RustMigrationSqlStep {
+            sql: "ALTER TABLE analysis_tasks DROP COLUMN heartbeat_at",
+            statement_kind: "ddl_drop_column",
         }],
     },
 ];
@@ -3716,7 +3734,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.upgrade_steps.len())
                 .sum::<usize>(),
-            138
+            139
         );
         assert!(executable
             .iter()
@@ -3934,8 +3952,27 @@ mod tests {
     }
 
     #[test]
+    fn analysis_heartbeat_upgrade_preserves_existing_tasks_without_backfill() {
+        let check = LiveAlembicHeadCheck::from_live_head("20261222_runtime_indexes".into());
+        let plan = RustMigrationReplayPlan::from_live_head_check(&check);
+        assert!(plan.ddl_replay_ready);
+        assert_eq!(plan.pending_revisions, ["20261229_analysis_heartbeat"]);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 1);
+        let revision = rust_executable_revision("20261229_analysis_heartbeat").unwrap();
+        assert_eq!(
+            revision.upgrade_steps[0].sql,
+            "ALTER TABLE analysis_tasks ADD COLUMN heartbeat_at TIMESTAMP WITHOUT TIME ZONE"
+        );
+        assert_eq!(revision.downgrade_steps.len(), 1);
+        assert_eq!(
+            revision.downgrade_steps[0].sql,
+            "ALTER TABLE analysis_tasks DROP COLUMN heartbeat_at"
+        );
+    }
+
+    #[test]
     fn runtime_indexes_follow_shared_tasks_and_rollback_in_reverse_order() {
-        let revision = rust_executable_revision(POSTGRES_ALEMBIC_HEAD).unwrap();
+        let revision = rust_executable_revision("20261222_runtime_indexes").unwrap();
         let statements = split_sql_script_statements(revision.upgrade_steps[0].sql);
         assert_eq!(statements.len(), 2);
         assert!(statements[0].contains("chapters (project_id, chapter_number)"));
@@ -3970,7 +4007,6 @@ mod tests {
         let revision = rust_executable_revision("20260810_project_current_words_backfill")
             .expect("project current words backfill revision should be executable");
 
-        assert_eq!(POSTGRES_ALEMBIC_HEAD, "20261222_runtime_indexes");
         assert_eq!(
             revision.filename,
             "20260810_1200_project_current_words_backfill.py"
@@ -4296,47 +4332,17 @@ mod tests {
                 "20260807_autopilot_human_decisions",
                 "20260810_project_current_words_backfill",
                 "20261221_shared_tasks",
+                "20261222_runtime_indexes",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
         assert_eq!(plan.pending_files.len(), postgres_revision_catalog().len());
         assert_eq!(
             plan.rust_executable_pending_revisions,
-            vec![
-                "ee0a189f1532",
-                "e411428f00c0",
-                "a7e4408e1d5b",
-                "6a73f37e9adb",
-                "421237957b27",
-                "d4d253e3f4c6",
-                "20260222_api_compat",
-                "b3f6c1a9d2e4",
-                "c4e9d1b7a2f0",
-                "e8b4d6c1f2a7",
-                "20260322_proj_gen_defaults",
-                "20260323_proj_quality_prefs",
-                "20260325_batch_runtime_store",
-                "20260325_batch_workflow_state",
-                "20260517_analysis_task_hardening",
-                "20260517_batch_task_defaults",
-                "20260517_regeneration_task_defaults",
-                "20260517_settings_core_defaults",
-                "20260517_project_core_defaults",
-                "20260712_password_hash_phc_text",
-                "20260716_autopilot_invocation_audit",
-                "20260719_durable_novel_autopilot",
-                "20260719_analysis_content_digest",
-                "20260719_autopilot_user_id_capacity",
-                "20260720_audit_actor_id_capacity",
-                "20260807_autopilot_retry_backoff",
-                "20260807_autopilot_human_decisions",
-                "20260810_project_current_words_backfill",
-                "20261221_shared_tasks",
-                POSTGRES_ALEMBIC_HEAD,
-            ]
+            plan.pending_revisions
         );
         assert!(plan.pending_revisions_all_have_rust_steps);
-        assert_eq!(plan.rust_executable_pending_sql_step_count, 138);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 139);
         assert!(plan.ddl_replay_ready);
         assert!(plan.can_replace_python_migrator);
     }
@@ -4364,26 +4370,15 @@ mod tests {
                 "20260807_autopilot_human_decisions",
                 "20260810_project_current_words_backfill",
                 "20261221_shared_tasks",
+                "20261222_runtime_indexes",
                 POSTGRES_ALEMBIC_HEAD,
             ]
         );
         assert_eq!(
             plan.rust_executable_pending_revisions,
-            vec![
-                "20260712_password_hash_phc_text",
-                "20260716_autopilot_invocation_audit",
-                "20260719_durable_novel_autopilot",
-                "20260719_analysis_content_digest",
-                "20260719_autopilot_user_id_capacity",
-                "20260720_audit_actor_id_capacity",
-                "20260807_autopilot_retry_backoff",
-                "20260807_autopilot_human_decisions",
-                "20260810_project_current_words_backfill",
-                "20261221_shared_tasks",
-                POSTGRES_ALEMBIC_HEAD,
-            ]
+            plan.pending_revisions
         );
-        assert_eq!(plan.rust_executable_pending_sql_step_count, 20);
+        assert_eq!(plan.rust_executable_pending_sql_step_count, 21);
         assert!(plan.pending_revisions_all_have_rust_steps);
         assert!(plan.ddl_replay_ready);
     }

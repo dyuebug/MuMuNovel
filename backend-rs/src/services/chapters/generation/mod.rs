@@ -18,7 +18,7 @@ pub(crate) mod prompt;
 pub(crate) mod runtime;
 
 const OWNERSHIP_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const MODEL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const MODEL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 先锁章节再复核项目归属，保持锁序与正文写入、项目字数更新一致。
 pub(crate) async fn lock_owned_project(

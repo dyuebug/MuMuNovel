@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::models::{chapter, generation_history, plot_analysis};
 use crate::services::chapters::analysis::analyze::{
-    apply_analysis_task_state_by_id, AnalysisTaskIdentity, AnalysisTaskStage,
+    apply_analysis_task_state_by_id, AnalysisTaskClaim, AnalysisTaskIdentity, AnalysisTaskStage,
 };
 use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
     build_chapter_analysis_quality_metrics_payload, build_chapter_analysis_report, json_f64,
@@ -185,7 +185,7 @@ pub(crate) async fn persist_chapter_analysis_result(
     db: &DatabaseConnection,
     user_id: &str,
     chapter_model: &chapter::Model,
-    task_id: &str,
+    claim: Option<AnalysisTaskClaim<'_>>,
     expected_persisted_content_digest: &str,
     payload: &Value,
     attempt: GenerationAttempt<'_>,
@@ -195,7 +195,7 @@ pub(crate) async fn persist_chapter_analysis_result(
         &txn,
         user_id,
         chapter_model,
-        task_id,
+        claim,
         expected_persisted_content_digest,
         payload,
         attempt,
@@ -227,7 +227,7 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
     txn: &sea_orm::DatabaseTransaction,
     user_id: &str,
     chapter_model: &chapter::Model,
-    task_id: &str,
+    claim: Option<AnalysisTaskClaim<'_>>,
     expected_persisted_content_digest: &str,
     payload: &Value,
     attempt: GenerationAttempt<'_>,
@@ -243,7 +243,12 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
             None
         }
         GenerationAttempt::Batch(batch) => batch
-            .analysis_commit(txn, user_id, chapter_model, task_id)
+            .analysis_commit(
+                txn,
+                user_id,
+                chapter_model,
+                claim.map_or("", |task| task.id),
+            )
             .await?
             .map(|commit| (batch.task_id, commit)),
     };
@@ -317,17 +322,22 @@ pub(in crate::services::chapters) async fn write_chapter_analysis_result(
         synchronize_chapter_analysis_derivatives(txn, &current_chapter, payload, committed_history)
             .await?;
 
-    if !task_id.trim().is_empty() {
+    if let Some(claim) = claim {
         let task = AnalysisTaskIdentity {
-            task_id,
+            task_id: claim.id,
             user_id,
             project_id: &chapter_model.project_id,
             chapter_id: &chapter_model.id,
         };
-        let completed =
-            apply_analysis_task_state_by_id(txn, task, AnalysisTaskStage::Completed, None, now)
-                .await
-                .map_err(|error| error.to_string())?;
+        let completed = apply_analysis_task_state_by_id(
+            txn,
+            task,
+            AnalysisTaskStage::Completed(claim.started_at),
+            None,
+            now,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         if completed.is_none() {
             return Err(AnalysisTaskStage::STATE_CHANGED_ERROR.to_string());
         }
@@ -385,7 +395,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::persist_chapter_analysis_result;
+    use super::{persist_chapter_analysis_result, AnalysisTaskClaim};
     use crate::models::{analysis_task, chapter, plot_analysis, project, story_memory};
     use crate::services::chapters::analysis::analyze::AnalysisTaskStage;
     use crate::services::chapters::content_digest::chapter_content_digest;
@@ -404,6 +414,13 @@ mod tests {
             .expect("valid date")
             .and_hms_opt(11, 0, 0)
             .expect("valid time")
+    }
+
+    fn claim() -> AnalysisTaskClaim<'static> {
+        AnalysisTaskClaim {
+            id: TASK_ID,
+            started_at: test_now(),
+        }
     }
 
     async fn setup_persistence_db() -> DatabaseConnection {
@@ -481,6 +498,7 @@ mod tests {
             }),
             created_at: Set(Some(now)),
             started_at: Set(Some(now)),
+            heartbeat_at: Set(None),
             completed_at: Set(if task_status == "running" {
                 None
             } else {
@@ -565,7 +583,7 @@ mod tests {
             &db,
             USER_ID,
             &source_chapter,
-            TASK_ID,
+            Some(claim()),
             &expected_digest,
             &json!({}),
             GenerationAttempt::Direct,
@@ -666,7 +684,7 @@ mod tests {
                 &db,
                 USER_ID,
                 &chapter,
-                "",
+                None,
                 &digest,
                 &payload,
                 GenerationAttempt::Single(run, None),
@@ -701,7 +719,7 @@ mod tests {
             &db,
             USER_ID,
             &source_chapter,
-            TASK_ID,
+            Some(claim()),
             &expected_digest,
             &json!({}),
             GenerationAttempt::Direct,
@@ -715,7 +733,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_analysis_result_for_unrelated_task_preserves_derivatives() {
-        for field in ["user_id", "project_id", "chapter_id"] {
+        for field in ["user_id", "project_id", "chapter_id", "started_at"] {
             let db = setup_persistence_db().await;
             let source = seed_persistence_context(&db, "running").await;
             let mut task: analysis_task::ActiveModel = analysis_task::Entity::find_by_id(TASK_ID)
@@ -727,6 +745,9 @@ mod tests {
             match field {
                 "user_id" => task.user_id = Set("other".into()),
                 "project_id" => task.project_id = Set("other".into()),
+                "started_at" => {
+                    task.started_at = Set(Some(test_now() + chrono::Duration::seconds(1)))
+                }
                 _ => task.chapter_id = Set("other".into()),
             }
             let before = task.update(&db).await.unwrap();
@@ -734,7 +755,7 @@ mod tests {
                 &db,
                 USER_ID,
                 &source,
-                TASK_ID,
+                Some(claim()),
                 &chapter_content_digest(INITIAL_CONTENT),
                 &json!({}),
                 GenerationAttempt::Direct,
@@ -763,12 +784,12 @@ mod tests {
         let mut moved: chapter::ActiveModel = source.clone().into();
         moved.project_id = Set("other".into());
         moved.update(&db).await.unwrap();
-        for task_id in ["", TASK_ID] {
+        for task in [None, Some(claim())] {
             let result = persist_chapter_analysis_result(
                 &db,
                 USER_ID,
                 &source,
-                task_id,
+                task,
                 &chapter_content_digest(INITIAL_CONTENT),
                 &json!({}),
                 GenerationAttempt::Direct,
@@ -795,12 +816,12 @@ mod tests {
             .into();
         project.user_id = Set("new-owner".into());
         project.update(&db).await.unwrap();
-        for task_id in ["", TASK_ID] {
+        for task in [None, Some(claim())] {
             let error = persist_chapter_analysis_result(
                 &db,
                 USER_ID,
                 &source,
-                task_id,
+                task,
                 &digest,
                 &json!({}),
                 GenerationAttempt::Direct,
@@ -814,7 +835,7 @@ mod tests {
             &db,
             "new-owner",
             &source,
-            "",
+            None,
             &digest,
             &json!({}),
             GenerationAttempt::Direct,
@@ -844,7 +865,7 @@ mod tests {
                 &db,
                 USER_ID,
                 &source_chapter,
-                TASK_ID,
+                Some(claim()),
                 &expected_digest,
                 &json!({}),
                 GenerationAttempt::Direct,

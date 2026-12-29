@@ -64,6 +64,25 @@ pub async fn load_chapter_analysis_read_context(
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct AnalysisTaskClaim<'a> {
+    pub id: &'a str,
+    pub started_at: NaiveDateTime,
+}
+
+impl<'a> TryFrom<&'a analysis_task::Model> for AnalysisTaskClaim<'a> {
+    type Error = &'static str;
+
+    fn try_from(task: &'a analysis_task::Model) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: &task.id,
+            started_at: task
+                .started_at
+                .ok_or(AnalysisTaskStage::STATE_CHANGED_ERROR)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct AnalysisTaskIdentity<'a> {
     pub task_id: &'a str,
     pub user_id: &'a str,
@@ -80,6 +99,13 @@ impl AnalysisTaskIdentity<'_> {
             .add(Column::ProjectId.eq(self.project_id))
             .add(Column::ChapterId.eq(self.chapter_id))
     }
+
+    pub(crate) fn running_condition(self, started_at: NaiveDateTime) -> sea_orm::Condition {
+        use analysis_task::Column;
+        self.condition()
+            .add(Column::Status.eq("running"))
+            .add(Column::StartedAt.eq(started_at))
+    }
 }
 
 impl<'a> From<&'a analysis_task::Model> for AnalysisTaskIdentity<'a> {
@@ -94,133 +120,48 @@ impl<'a> From<&'a analysis_task::Model> for AnalysisTaskIdentity<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnalysisTaskTimestampUpdate {
-    Keep,
-    Clear,
-    Now,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnalysisTaskStage {
-    Created,
     Running,
-    Completed,
-    Failed,
+    Completed(NaiveDateTime),
+    Failed(NaiveDateTime),
     AutoRecoveredAsFailed,
 }
 
 impl AnalysisTaskStage {
     pub(crate) const STATE_CHANGED_ERROR: &'static str = "chapter_analysis_task_state_changed";
 
-    fn resolve_mutation_plan(self, error_message: Option<String>) -> AnalysisTaskMutationPlan {
+    fn status(self) -> &'static str {
         match self {
-            AnalysisTaskStage::Created => AnalysisTaskMutationPlan {
-                status: "pending",
-                progress: 0,
-                error_message: None,
-                allowed_predecessors: &[],
-                created_at: AnalysisTaskTimestampUpdate::Now,
-                started_at: AnalysisTaskTimestampUpdate::Clear,
-                completed_at: AnalysisTaskTimestampUpdate::Clear,
-            },
-            AnalysisTaskStage::Running => AnalysisTaskMutationPlan {
-                status: "running",
-                progress: 10,
-                error_message: None,
-                allowed_predecessors: &["pending"],
-                created_at: AnalysisTaskTimestampUpdate::Keep,
-                started_at: AnalysisTaskTimestampUpdate::Now,
-                completed_at: AnalysisTaskTimestampUpdate::Keep,
-            },
-            AnalysisTaskStage::Completed => AnalysisTaskMutationPlan {
-                status: "completed",
-                progress: 100,
-                error_message: None,
-                allowed_predecessors: &["running"],
-                created_at: AnalysisTaskTimestampUpdate::Keep,
-                started_at: AnalysisTaskTimestampUpdate::Keep,
-                completed_at: AnalysisTaskTimestampUpdate::Now,
-            },
-            AnalysisTaskStage::Failed | AnalysisTaskStage::AutoRecoveredAsFailed => {
-                AnalysisTaskMutationPlan {
-                    status: "failed",
-                    progress: 0,
-                    error_message,
-                    allowed_predecessors: &["pending", "running"],
-                    created_at: AnalysisTaskTimestampUpdate::Keep,
-                    started_at: AnalysisTaskTimestampUpdate::Keep,
-                    completed_at: AnalysisTaskTimestampUpdate::Now,
-                }
+            Self::Running => "running",
+            Self::Completed(_) => "completed",
+            Self::Failed(_) | Self::AutoRecoveredAsFailed => "failed",
+        }
+    }
+
+    // 只设置本次迁移负责的列，终态保留领取时间和最后一次模型心跳。
+    fn changes(self, now: NaiveDateTime, error: Option<String>) -> analysis_task::ActiveModel {
+        let mut row = analysis_task::ActiveModel {
+            status: Set(self.status().into()),
+            error_message: Set(None),
+            ..Default::default()
+        };
+        match self {
+            Self::Running => {
+                row.progress = Set(10);
+                row.started_at = Set(Some(now));
+                row.heartbeat_at = Set(None);
+            }
+            Self::Completed(_) => {
+                row.progress = Set(100);
+                row.completed_at = Set(Some(now));
+            }
+            Self::Failed(_) | Self::AutoRecoveredAsFailed => {
+                row.progress = Set(0);
+                row.error_message = Set(error);
+                row.completed_at = Set(Some(now));
             }
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AnalysisTaskMutationPlan {
-    status: &'static str,
-    progress: i32,
-    error_message: Option<String>,
-    allowed_predecessors: &'static [&'static str],
-    created_at: AnalysisTaskTimestampUpdate,
-    started_at: AnalysisTaskTimestampUpdate,
-    completed_at: AnalysisTaskTimestampUpdate,
-}
-
-impl AnalysisTaskMutationPlan {
-    fn apply_to_active_model(self, active: &mut analysis_task::ActiveModel, now: NaiveDateTime) {
-        active.status = Set(self.status.to_string());
-        active.progress = Set(self.progress);
-        active.error_message = Set(self.error_message);
-
-        match self.created_at {
-            AnalysisTaskTimestampUpdate::Keep => {}
-            AnalysisTaskTimestampUpdate::Clear => active.created_at = Set(None),
-            AnalysisTaskTimestampUpdate::Now => active.created_at = Set(Some(now)),
-        }
-
-        match self.started_at {
-            AnalysisTaskTimestampUpdate::Keep => {}
-            AnalysisTaskTimestampUpdate::Clear => active.started_at = Set(None),
-            AnalysisTaskTimestampUpdate::Now => active.started_at = Set(Some(now)),
-        }
-
-        match self.completed_at {
-            AnalysisTaskTimestampUpdate::Keep => {}
-            AnalysisTaskTimestampUpdate::Clear => active.completed_at = Set(None),
-            AnalysisTaskTimestampUpdate::Now => active.completed_at = Set(Some(now)),
-        }
-    }
-
-    async fn persist_for_task<C>(
-        self,
-        db: &C,
-        task: AnalysisTaskIdentity<'_>,
-        now: NaiveDateTime,
-    ) -> Result<Option<analysis_task::Model>, sea_orm::DbErr>
-    where
-        C: ConnectionTrait,
-    {
-        if self.allowed_predecessors.is_empty() {
-            return Ok(None);
-        }
-
-        let allowed_predecessors = self.allowed_predecessors;
-        let mut active = analysis_task::ActiveModel::default();
-        self.apply_to_active_model(&mut active, now);
-        let update = analysis_task::Entity::update_many()
-            .set(active)
-            .filter(task.condition())
-            .filter(analysis_task::Column::Status.is_in(allowed_predecessors.iter().copied()))
-            .exec(db)
-            .await?;
-        if update.rows_affected != 1 {
-            return Ok(None);
-        }
-
-        analysis_task::Entity::find_by_id(task.task_id)
-            .one(db)
-            .await
+        row
     }
 }
 
@@ -230,17 +171,17 @@ pub(crate) fn build_analysis_task_active_model(
     project_id: &str,
     now: NaiveDateTime,
 ) -> analysis_task::ActiveModel {
-    let plan = AnalysisTaskStage::Created.resolve_mutation_plan(None);
     analysis_task::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
         chapter_id: Set(chapter_id.to_string()),
         user_id: Set(user_id.to_string()),
         project_id: Set(project_id.to_string()),
-        status: Set(plan.status.to_string()),
-        progress: Set(plan.progress),
-        error_message: Set(plan.error_message),
+        status: Set("pending".into()),
+        progress: Set(0),
+        error_message: Set(None),
         created_at: Set(Some(now)),
         started_at: Set(None),
+        heartbeat_at: Set(None),
         completed_at: Set(None),
     }
 }
@@ -255,9 +196,28 @@ pub(crate) async fn apply_analysis_task_state_by_id<C>(
 where
     C: ConnectionTrait,
 {
-    stage
-        .resolve_mutation_plan(error_message)
-        .persist_for_task(db, task, now)
+    use analysis_task::Column;
+    let condition = match stage {
+        AnalysisTaskStage::Running => task.condition().add(Column::Status.eq("pending")),
+        AnalysisTaskStage::Failed(start) | AnalysisTaskStage::Completed(start) => {
+            task.running_condition(start)
+        }
+        AnalysisTaskStage::AutoRecoveredAsFailed => task
+            .condition()
+            .add(Column::Status.is_in(["pending", "running"])),
+    };
+    let update = analysis_task::Entity::update_many()
+        .set(stage.changes(now, error_message))
+        .filter(condition)
+        .exec(db)
+        .await?;
+    if update.rows_affected != 1 {
+        return Ok(None);
+    }
+    analysis_task::Entity::find()
+        .filter(task.condition())
+        .filter(Column::Status.eq(stage.status()))
+        .one(db)
         .await
 }
 
@@ -326,7 +286,6 @@ mod tests {
     use super::{
         apply_analysis_task_state_by_id, build_analysis_task_active_model,
         build_chapter_analysis_service_owner_contract, AnalysisTaskStage,
-        AnalysisTaskTimestampUpdate,
     };
     use crate::models::analysis_task;
 
@@ -341,6 +300,7 @@ mod tests {
             error_message: Some("old error".to_string()),
             created_at: None,
             started_at: None,
+            heartbeat_at: None,
             completed_at: None,
         }
     }
@@ -358,46 +318,29 @@ mod tests {
     }
 
     #[test]
-    fn should_resolve_analysis_task_mutation_plans() {
-        let created = AnalysisTaskStage::Created.resolve_mutation_plan(None);
-        assert_eq!(created.status, "pending");
-        assert_eq!(created.progress, 0);
-        assert!(matches!(
-            created.created_at,
-            AnalysisTaskTimestampUpdate::Now
-        ));
-        assert!(matches!(
-            created.started_at,
-            AnalysisTaskTimestampUpdate::Clear
-        ));
-        assert!(matches!(
-            created.completed_at,
-            AnalysisTaskTimestampUpdate::Clear
-        ));
-
-        let running = AnalysisTaskStage::Running.resolve_mutation_plan(None);
-        assert_eq!(running.status, "running");
-        assert_eq!(running.progress, 10);
-        assert!(matches!(
-            running.started_at,
-            AnalysisTaskTimestampUpdate::Now
-        ));
-        assert_eq!(running.error_message, None);
-
-        let failed = AnalysisTaskStage::Failed.resolve_mutation_plan(Some("boom".to_string()));
-        assert_eq!(failed.status, "failed");
-        assert_eq!(failed.progress, 0);
-        assert!(matches!(
-            failed.completed_at,
-            AnalysisTaskTimestampUpdate::Now
-        ));
-        assert_eq!(failed.error_message.as_deref(), Some("boom"));
-
-        let auto_recovered = AnalysisTaskStage::AutoRecoveredAsFailed
-            .resolve_mutation_plan(Some("timeout".to_string()));
-        assert_eq!(auto_recovered.status, "failed");
-        assert_eq!(auto_recovered.progress, 0);
-        assert_eq!(auto_recovered.error_message.as_deref(), Some("timeout"));
+    fn analysis_changes_only_write_stage_owned_fields() {
+        use sea_orm::ActiveValue::NotSet;
+        let now = chrono::NaiveDateTime::default();
+        let running = AnalysisTaskStage::Running.changes(now, None);
+        assert_eq!(running.status, Set("running".into()));
+        assert_eq!(running.progress, Set(10));
+        assert_eq!(running.error_message, Set(None));
+        assert_eq!(running.started_at, Set(Some(now)));
+        assert_eq!(running.heartbeat_at, Set(None));
+        assert_eq!(running.created_at, NotSet);
+        assert_eq!(running.completed_at, NotSet);
+        for stage in [
+            AnalysisTaskStage::Failed(now),
+            AnalysisTaskStage::AutoRecoveredAsFailed,
+        ] {
+            let failed = stage.changes(now, Some("timeout".into()));
+            assert_eq!(failed.status, Set("failed".into()));
+            assert_eq!(failed.progress, Set(0));
+            assert_eq!(failed.error_message, Set(Some("timeout".into())));
+            assert_eq!(failed.completed_at, Set(Some(now)));
+            assert_eq!(failed.started_at, NotSet);
+            assert_eq!(failed.heartbeat_at, NotSet);
+        }
     }
 
     #[test]
@@ -451,6 +394,7 @@ mod tests {
         assert_eq!(active.error_message, Set(None));
         assert_eq!(active.created_at, Set(Some(now)));
         assert_eq!(active.started_at, Set(None));
+        assert_eq!(active.heartbeat_at, Set(None));
         assert_eq!(active.completed_at, Set(None));
     }
 
@@ -460,12 +404,9 @@ mod tests {
             .expect("valid date")
             .and_hms_opt(1, 12, 0)
             .expect("valid time");
-        let mut active: analysis_task::ActiveModel = build_task("task-1", "pending").into();
-
-        AnalysisTaskStage::Completed
-            .resolve_mutation_plan(None)
-            .apply_to_active_model(&mut active, now);
-
+        let active = AnalysisTaskStage::Completed(now).changes(now, None);
+        assert_eq!(active.started_at, sea_orm::ActiveValue::NotSet);
+        assert_eq!(active.heartbeat_at, sea_orm::ActiveValue::NotSet);
         assert_eq!(active.status, Set("completed".to_string()));
         assert_eq!(active.progress, Set(100));
         assert_eq!(active.error_message, Set(None));
@@ -480,7 +421,8 @@ mod tests {
             .and_hms_opt(10, 0, 0)
             .expect("valid time");
 
-        let pending: analysis_task::ActiveModel = build_task("task-running", "pending").into();
+        let mut pending: analysis_task::ActiveModel = build_task("task-running", "pending").into();
+        pending.heartbeat_at = Set(Some(now));
         let pending = pending.insert(&db).await.expect("insert pending task");
         let running = apply_analysis_task_state_by_id(
             &db,
@@ -493,11 +435,12 @@ mod tests {
         .expect("mark task running")
         .expect("pending task should become running");
         assert_eq!(running.status, "running");
+        assert_eq!(running.heartbeat_at, None);
 
         let completed = apply_analysis_task_state_by_id(
             &db,
             (&running).into(),
-            AnalysisTaskStage::Completed,
+            AnalysisTaskStage::Completed(now),
             None,
             now,
         )
@@ -514,7 +457,7 @@ mod tests {
             let rejected = apply_analysis_task_state_by_id(
                 &db,
                 (&terminal).into(),
-                AnalysisTaskStage::Completed,
+                AnalysisTaskStage::Completed(now),
                 None,
                 now,
             )
@@ -545,7 +488,7 @@ mod tests {
             (
                 "task-provider-failed",
                 "running",
-                AnalysisTaskStage::Failed,
+                AnalysisTaskStage::Failed(now),
                 "provider failed",
             ),
             (
@@ -561,7 +504,10 @@ mod tests {
                 "run timeout",
             ),
         ] {
-            let active: analysis_task::ActiveModel = build_task(task_id, initial_status).into();
+            let mut active: analysis_task::ActiveModel = build_task(task_id, initial_status).into();
+            if initial_status == "running" {
+                active.started_at = Set(Some(now));
+            }
             let active = active.insert(&db).await.expect("insert active task");
             let failed = apply_analysis_task_state_by_id(
                 &db,

@@ -1508,6 +1508,7 @@ async fn import_plot_analysis_for_project(
             error_message: Set(None),
             created_at: Set(Some(now)),
             started_at: Set(Some(now)),
+            heartbeat_at: Set(None),
             completed_at: Set(Some(now)),
         }
         .insert(db)

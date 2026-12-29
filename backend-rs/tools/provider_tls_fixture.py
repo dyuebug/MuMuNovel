@@ -10,6 +10,15 @@ import ssl
 
 
 class Handler(BaseHTTPRequestHandler):
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            # Windows 客户端拒绝测试证书时可能在首行送达前断开。
+            if hasattr(self, "raw_requestline"):
+                raise
+            self.close_connection = True
+
     def do_GET(self):
         body = b'{"tls":true}'
         self.send_response(200)

@@ -127,7 +127,12 @@ fn resolve_analysis_task_auto_recovery_error(
     match task.status.as_str() {
         "running" => {
             let minutes = running_timeout_minutes(task);
-            (now - task.started_at? > Duration::minutes(minutes))
+            let started = task.started_at?;
+            let activity = task
+                .heartbeat_at
+                .filter(|at| *at > started && *at <= now)
+                .unwrap_or(started);
+            (now - activity > Duration::minutes(minutes))
                 .then(|| format!("任务超时（超过{minutes}分钟未完成，已自动恢复）"))
         }
         "pending" => (now - task.created_at? > Duration::minutes(3))
@@ -161,6 +166,8 @@ pub(in crate::services::chapters) async fn recover_analysis_in_transaction(
     let Some(current) = query.lock_exclusive().one(txn).await? else {
         return Ok(None);
     };
+    // 等待行锁期间可能有心跳提交，不能用锁前时间把它当作未来活动。
+    let now = now.max(Utc::now().naive_utc());
     let Some(error_message) = resolve_analysis_task_auto_recovery_error(&current, now) else {
         return Ok(Some((current, false)));
     };
@@ -541,6 +548,7 @@ mod tests {
             error_message: None,
             created_at: None,
             started_at: None,
+            heartbeat_at: None,
             completed_at: None,
         }
     }
@@ -640,6 +648,123 @@ mod tests {
         assert!(!changed);
         assert_eq!(row.status, "running");
         assert_ne!(row.started_at, stale.started_at);
+    }
+
+    #[test]
+    fn independent_analysis_heartbeat_only_extends_the_current_running_window() {
+        let now = Utc::now().naive_utc();
+        for minutes in [10, 15] {
+            let mut task = build_task("running");
+            task.error_message = (minutes == 15).then(|| "重试".into());
+            task.started_at = Some(now - Duration::minutes(20));
+            let cutoff = now - Duration::minutes(minutes);
+            for (activity, expired) in [
+                (None, true),
+                (task.started_at, true),
+                (Some(cutoff - Duration::microseconds(1)), true),
+                (Some(cutoff), false),
+                (Some(now), false),
+                (Some(now + Duration::microseconds(1)), true),
+            ] {
+                task.heartbeat_at = activity;
+                assert_eq!(
+                    resolve_analysis_task_auto_recovery_error(&task, now).is_some(),
+                    expired,
+                    "window={minutes}, heartbeat={activity:?}"
+                );
+            }
+        }
+        let mut pending = build_task("pending");
+        pending.created_at = Some(now - Duration::minutes(4));
+        pending.heartbeat_at = Some(now);
+        assert!(resolve_analysis_task_auto_recovery_error(&pending, now).is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_independent_analysis_heartbeat_serializes_timeout() {
+        use super::super::trigger_runtime_owner::refresh_analysis_heartbeat;
+        use sea_orm::{
+            ActiveModelTrait, ConnectionTrait, Database, EntityTrait, IntoActiveModel, QuerySelect,
+            Schema, TransactionTrait,
+        };
+        use tokio::time::{timeout, Duration as Wait};
+
+        let db = Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let backend = db.get_database_backend();
+        db.execute(
+            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
+        )
+        .await
+        .unwrap();
+        let mut task = build_task("running");
+        task.started_at = Some(Utc::now().naive_utc() - Duration::minutes(12));
+        let stale = task.into_active_model().insert(&db).await.unwrap();
+        let txn = db.begin().await.unwrap();
+        let locked = analysis_task::Entity::find_by_id(&stale.id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .unwrap()
+            .unwrap();
+        let read = super::analysis_task_status_payload(&db, &stale.chapter_id, Some(stale.clone()));
+        tokio::pin!(read);
+        assert!(timeout(Wait::from_millis(250), &mut read).await.is_err());
+        // 心跳提交时间晚于查询开始时间。等待行锁的查询必须按锁内时间重新判定。
+        assert!(
+            refresh_analysis_heartbeat(&txn, &locked, Utc::now().naive_utc())
+                .await
+                .unwrap()
+        );
+        let saved = analysis_task::Entity::find_by_id(&stale.id)
+            .one(&txn)
+            .await
+            .unwrap()
+            .unwrap();
+        txn.commit().await.unwrap();
+        let payload = timeout(Wait::from_secs(5), read).await.unwrap().unwrap();
+        assert_eq!(payload["status"], "running");
+        assert_eq!(payload["auto_recovered"], false);
+        assert!(payload.get("heartbeat_at").is_none());
+        assert_eq!(
+            analysis_task::Entity::find_by_id(&stale.id)
+                .one(&db)
+                .await
+                .unwrap(),
+            Some(saved)
+        );
+
+        // 反向顺序。超时事务先提交时，等锁的心跳不得恢复任务或修改终态。
+        let mut expired = build_task("running");
+        expired.id = "timeout-first".into();
+        expired.started_at = stale.started_at;
+        let expired = expired.into_active_model().insert(&db).await.unwrap();
+        let txn = db.begin().await.unwrap();
+        let (failed, changed) = super::recover_analysis_in_transaction(
+            &txn,
+            analysis_task::Entity::find_by_id(&expired.id),
+            Utc::now().naive_utc(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(changed);
+        assert_eq!(failed.status, "failed");
+        let late = refresh_analysis_heartbeat(&db, &expired, Utc::now().naive_utc());
+        tokio::pin!(late);
+        assert!(timeout(Wait::from_millis(250), &mut late).await.is_err());
+        txn.commit().await.unwrap();
+        assert!(!timeout(Wait::from_secs(5), late).await.unwrap().unwrap());
+        assert_eq!(
+            analysis_task::Entity::find_by_id(&expired.id)
+                .one(&db)
+                .await
+                .unwrap(),
+            Some(failed)
+        );
     }
 
     #[test]

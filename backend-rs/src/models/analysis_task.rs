@@ -16,6 +16,8 @@ pub struct Model {
     pub error_message: Option<String>,
     pub created_at: Option<NaiveDateTime>,
     pub started_at: Option<NaiveDateTime>,
+    #[serde(skip)]
+    pub heartbeat_at: Option<NaiveDateTime>,
     pub completed_at: Option<NaiveDateTime>,
 }
 

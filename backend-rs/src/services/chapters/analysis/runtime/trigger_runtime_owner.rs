@@ -1,20 +1,25 @@
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    TransactionTrait,
+};
 use serde_json::{json, Value};
 
 use crate::ai::service::AIService;
 use crate::models::{analysis_task, chapter, project};
 use crate::services::chapters::access::{load_accessible_chapter, LoadAccessibleChapterError};
 use crate::services::chapters::analysis::analyze::{
-    apply_analysis_task_state_by_id, build_analysis_task_active_model, AnalysisTaskIdentity,
-    AnalysisTaskStage, CreateChapterAnalysisTaskError,
+    apply_analysis_task_state_by_id, build_analysis_task_active_model, AnalysisTaskClaim,
+    AnalysisTaskIdentity, AnalysisTaskStage, CreateChapterAnalysisTaskError,
 };
 use crate::services::chapters::analysis::runtime::analysis_payload_owner::{
     build_analysis_runtime_chapter_model, build_generated_chapter_analysis_overrides,
 };
 use crate::services::chapters::analysis::runtime::persistence_owner::persist_chapter_analysis_result;
 use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
-use crate::services::chapters::batch_generation::runtime_state::chapter_commit::ChapterAttempt;
+use crate::services::chapters::batch_generation::runtime_state::chapter_commit::{
+    self, ChapterAttempt,
+};
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::crud::ChapterService;
 use crate::services::chapters::generation::contract_prepare::{
@@ -25,7 +30,7 @@ use crate::services::chapters::generation::execution_contract::prepare_role_awar
 use crate::services::chapters::generation::history_persistence::SINGLE_GENERATION_BUSINESS_DATA_CHANGED_ERROR;
 use crate::services::chapters::generation::prompt::build_placeholder_prompt_context_provider_payload;
 use crate::services::chapters::generation::runtime::GeneratedChapterResult;
-use crate::services::chapters::generation::GenerationAttempt;
+use crate::services::chapters::generation::{GenerationAttempt, MODEL_HEARTBEAT_INTERVAL};
 use crate::services::generation::contract::GenerationIntentKind;
 use crate::services::generation::controlled_generation_guidance::append_controlled_generation_guidance;
 use crate::services::generation::execution_audit::{
@@ -332,23 +337,92 @@ pub(crate) async fn generate_chapter_analysis_payload_for_autopilot_typed(
     Ok((chapter_model, parsed, executed.provider_hint))
 }
 
+// 独立分析只有一次 pending → running 领取。批次子任务使用批次快照，不能在这里续期。
+pub(super) async fn refresh_analysis_heartbeat(
+    db: &impl ConnectionTrait,
+    task: &analysis_task::Model,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, sea_orm::DbErr> {
+    use analysis_task::Column;
+    use sea_orm::{sea_query::Expr, Condition, QuerySelect};
+    let Some(started) = task.started_at else {
+        return Ok(false);
+    };
+    let current = AnalysisTaskIdentity::from(task).running_condition(started);
+    let updated = analysis_task::Entity::update_many()
+        .col_expr(Column::HeartbeatAt, Expr::value(now))
+        .filter(current.clone())
+        .filter(
+            Condition::any()
+                .add(Column::HeartbeatAt.is_null())
+                .add(Column::HeartbeatAt.lt(now)),
+        )
+        .exec(db)
+        .await?;
+    if updated.rows_affected == 1 {
+        return Ok(true);
+    }
+    // 时钟回拨或相同时间不倒写，也不据此判定任务已终止。
+    Ok(analysis_task::Entity::find()
+        .filter(current)
+        .select_only()
+        .column(Column::Id)
+        .into_tuple::<String>()
+        .one(db)
+        .await?
+        .is_some())
+}
+
+async fn wait_for_independent_analysis<T>(
+    db: &DatabaseConnection,
+    task: &analysis_task::Model,
+    model: impl std::future::Future<Output = Result<T, String>>,
+    interval: std::time::Duration,
+) -> Result<T, String> {
+    if !refresh_analysis_heartbeat(db, task, Utc::now().naive_utc())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err(AnalysisTaskStage::STATE_CHANGED_ERROR.into());
+    }
+    let watch = async {
+        loop {
+            tokio::time::sleep(interval).await;
+            match refresh_analysis_heartbeat(db, task, Utc::now().naive_utc()).await {
+                Ok(true) => {}
+                Ok(false) => return Err(AnalysisTaskStage::STATE_CHANGED_ERROR.into()),
+                Err(_) => tracing::warn!(task_id = %task.id, "独立分析心跳失败，将稍后重试"),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = watch => result,
+        result = model => result,
+    }
+}
+
 async fn execute_and_persist_chapter_review(
     db: &DatabaseConnection,
     user_id: &str,
     chapter_model: &chapter::Model,
     project_model: &project::Model,
-    task_id: &str,
+    task: Option<&analysis_task::Model>,
     expected_persisted_content_digest: &str,
     attempt: GenerationAttempt<'_>,
 ) -> Result<Value, String> {
     let prompt = build_chapter_analysis_prompt(db, chapter_model, project_model).await?;
-    let executed = attempt
-        .wait_for_model(db, async {
-            execute_chapter_review_prompt(db, user_id, prompt, None)
-                .await
-                .map_err(ChapterAnalysisAutopilotRuntimeError::into_legacy_message)
-        })
-        .await?;
+    let model = async {
+        execute_chapter_review_prompt(db, user_id, prompt, None)
+            .await
+            .map_err(ChapterAnalysisAutopilotRuntimeError::into_legacy_message)
+    };
+    let executed = match (attempt, task) {
+        (GenerationAttempt::Direct, Some(task)) => {
+            wait_for_independent_analysis(db, task, model, MODEL_HEARTBEAT_INTERVAL).await?
+        }
+        _ => attempt.wait_for_model(db, model).await?,
+    };
     let cleaned = clean_json_response(&executed.content);
     let parsed: Value =
         serde_json::from_str(&cleaned).map_err(|error| format!("JSON解析失败: {}", error))?;
@@ -356,7 +430,7 @@ async fn execute_and_persist_chapter_review(
         db,
         user_id,
         chapter_model,
-        task_id,
+        task.map(AnalysisTaskClaim::try_from).transpose()?,
         expected_persisted_content_digest,
         &parsed,
         attempt,
@@ -369,7 +443,7 @@ async fn execute_and_persist_chapter_review(
 async fn mark_analysis_task_running(
     db: &impl ConnectionTrait,
     task: AnalysisTaskIdentity<'_>,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<analysis_task::Model, sea_orm::DbErr> {
     let updated = apply_analysis_task_state_by_id(
         db,
         task,
@@ -379,24 +453,27 @@ async fn mark_analysis_task_running(
     )
     .await?;
     updated
-        .map(|_| ())
+        .filter(|row| row.started_at.is_some())
         .ok_or_else(|| sea_orm::DbErr::Custom(AnalysisTaskStage::STATE_CHANGED_ERROR.to_string()))
 }
 
 async fn mark_analysis_task_failed(
     db: &impl ConnectionTrait,
-    task: AnalysisTaskIdentity<'_>,
+    task: &analysis_task::Model,
     error_message: String,
-) -> Result<(), sea_orm::DbErr> {
-    let _ = apply_analysis_task_state_by_id(
+) -> Result<bool, sea_orm::DbErr> {
+    let started = task
+        .started_at
+        .ok_or_else(|| sea_orm::DbErr::Custom(AnalysisTaskStage::STATE_CHANGED_ERROR.into()))?;
+    let failed = apply_analysis_task_state_by_id(
         db,
-        task,
-        AnalysisTaskStage::Failed,
+        task.into(),
+        AnalysisTaskStage::Failed(started),
         Some(error_message),
         Utc::now().naive_utc(),
     )
     .await?;
-    Ok(())
+    Ok(failed.is_some())
 }
 
 async fn create_chapter_analysis_task(
@@ -557,7 +634,7 @@ pub async fn analyze_chapter_now_with_overrides(
         user_id,
         &effective_chapter_model,
         &project_model,
-        "",
+        None,
         &expected_persisted_content_digest,
         attempt,
     )
@@ -589,19 +666,18 @@ pub(crate) async fn analyze_generated_chapter_follow_up(
 
 async fn perform_prepared_chapter_analysis_trigger(
     db: &DatabaseConnection,
-    user_id: &str,
-    create_state: &ChapterAnalysisTaskCreateState,
+    task: &analysis_task::Model,
     batch: Option<&ChapterAttempt<'_>>,
 ) -> Result<Value, String> {
-    let task_id = &create_state.task_id;
-    let chapter_id = &create_state.chapter_id;
+    let user_id = task.user_id.as_str();
+    let chapter_id = &task.chapter_id;
 
     let chapter_model = ChapterService::get(db, chapter_id, user_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "章节不存在或内容为空".to_string())?;
 
-    if chapter_model.project_id != create_state.project_id {
+    if chapter_model.project_id != task.project_id {
         return Err("项目不存在".to_string());
     }
     let chapter_content = chapter_model.content.as_deref().unwrap_or_default();
@@ -625,7 +701,7 @@ async fn perform_prepared_chapter_analysis_trigger(
         user_id,
         &chapter_model,
         &project_model,
-        task_id,
+        Some(task),
         &expected_persisted_content_digest,
         batch.map_or(GenerationAttempt::Direct, GenerationAttempt::Batch),
     )
@@ -640,28 +716,31 @@ pub(crate) async fn execute_prepared_chapter_analysis_trigger(
 ) -> Result<Value, String> {
     // 未领取到任务的执行者不能把其他执行者的运行状态改成失败。
     let task = create_state.identity(user_id);
-    if let Some(attempt) = batch {
-        let txn = attempt.begin_child_transition(db, task, "pending").await?;
-        mark_analysis_task_running(&txn, task)
-            .await
-            .map_err(|e| e.to_string())?;
-        txn.commit().await.map_err(|e| e.to_string())?;
-    } else {
-        mark_analysis_task_running(db, task)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    let run = perform_prepared_chapter_analysis_trigger(db, user_id, create_state, batch).await;
+    let txn = match batch {
+        Some(attempt) => attempt.begin_child_transition(db, task, "pending").await?,
+        None => db.begin().await.map_err(|e| e.to_string())?,
+    };
+    let claimed = mark_analysis_task_running(&txn, task)
+        .await
+        .map_err(|e| e.to_string())?;
+    txn.commit().await.map_err(|e| e.to_string())?;
+    let run = perform_prepared_chapter_analysis_trigger(db, &claimed, batch).await;
 
     if let Err(error_message) = &run {
         if let Some(attempt) = batch {
             let txn = attempt.begin_child_transition(db, task, "running").await?;
-            mark_analysis_task_failed(&txn, task, error_message.clone())
+            let failed = mark_analysis_task_failed(&txn, &claimed, error_message.clone())
                 .await
                 .map_err(|e| e.to_string())?;
+            if !failed {
+                return Err(chapter_commit::STALE.into());
+            }
             txn.commit().await.map_err(|e| e.to_string())?;
-        } else {
-            let _ = mark_analysis_task_failed(db, task, error_message.clone()).await;
+        } else if mark_analysis_task_failed(db, &claimed, error_message.clone())
+            .await
+            .is_err()
+        {
+            tracing::warn!(task_id = %claimed.id, "独立分析失败状态写入异常");
         }
     }
 
@@ -871,6 +950,159 @@ mod tests {
                 assert!(after.completed_at.is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn independent_analysis_heartbeat_handles_write_failure_before_and_during_wait() {
+        use super::{
+            analysis_task, build_analysis_task_active_model, mark_analysis_task_running,
+            wait_for_independent_analysis,
+        };
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, Schema, Statement};
+        use tokio::time::{sleep, timeout, Duration};
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let backend = db.get_database_backend();
+        db.execute(
+            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
+        )
+        .await
+        .unwrap();
+        let pending = build_analysis_task_active_model(
+            "chapter",
+            "user",
+            "project",
+            chrono::Utc::now().naive_utc(),
+        )
+        .insert(&db)
+        .await
+        .unwrap();
+        let task = mark_analysis_task_running(&db, (&pending).into())
+            .await
+            .unwrap();
+        let interval = Duration::from_millis(20);
+        let model = async {
+            // SQLite FAIL 保留此前写入的探针，确保确实经历过一次失败的心跳。
+            db.execute_unprepared("CREATE TABLE attempts(n INTEGER);
+                CREATE TRIGGER reject_heartbeat BEFORE UPDATE OF heartbeat_at ON analysis_tasks
+                BEGIN INSERT INTO attempts VALUES (1); SELECT RAISE(FAIL, 'heartbeat rejected'); END;")
+                .await.unwrap();
+            loop {
+                sleep(interval).await;
+                if db
+                    .query_one(Statement::from_string(
+                        backend,
+                        "SELECT n FROM attempts LIMIT 1",
+                    ))
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    return Ok(42);
+                }
+            }
+        };
+        let wait = wait_for_independent_analysis(&db, &task, model, interval);
+        assert_eq!(timeout(Duration::from_secs(5), wait).await.unwrap(), Ok(42));
+        let error = wait_for_independent_analysis::<()>(
+            &db,
+            &task,
+            async {
+                panic!("启动前无法确认执行权时不能调用模型");
+            },
+            interval,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("heartbeat rejected"));
+    }
+
+    #[tokio::test]
+    async fn independent_analysis_heartbeat_stops_after_timeout_and_rejects_stale_launch() {
+        use super::{
+            analysis_task, build_analysis_task_active_model, mark_analysis_task_running,
+            refresh_analysis_heartbeat, wait_for_independent_analysis, AnalysisTaskStage,
+        };
+        use crate::services::chapters::analysis::runtime::query_owner::analysis_task_status_payload;
+        use chrono::{Duration, Utc};
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Schema, Set};
+        use tokio::time::{timeout, Duration as Wait};
+        let db = crate::services::chapters::test_support::task_db().await;
+        let backend = db.get_database_backend();
+        db.execute(
+            backend.build(&Schema::new(backend).create_table_from_entity(analysis_task::Entity)),
+        )
+        .await
+        .unwrap();
+        let now = Utc::now().naive_utc();
+        let pending = build_analysis_task_active_model("chapter", "user", "project", now)
+            .insert(&db)
+            .await
+            .unwrap();
+        let claimed = mark_analysis_task_running(&db, (&pending).into())
+            .await
+            .unwrap();
+        let mut old: analysis_task::ActiveModel = claimed.clone().into();
+        old.started_at = Set(Some(now - Duration::minutes(12)));
+        let task = old.update(&db).await.unwrap();
+        let read = || analysis_task::Entity::find_by_id(&task.id).one(&db);
+        let stale = wait_for_independent_analysis(
+            &db,
+            &claimed,
+            async {
+                panic!("过期执行者不能发起模型调用");
+            },
+            Wait::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            stale,
+            Err::<(), _>(AnalysisTaskStage::STATE_CHANGED_ERROR.into())
+        );
+        assert!(
+            !super::mark_analysis_task_failed(&db, &claimed, "迟到失败".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(read().await.unwrap(), Some(task.clone()));
+
+        let model = async {
+            let first = read().await.unwrap().unwrap();
+            assert!(first.heartbeat_at.is_some());
+            let mut expected = task.clone();
+            expected.heartbeat_at = first.heartbeat_at;
+            assert_eq!(first, expected);
+            assert!(
+                refresh_analysis_heartbeat(&db, &task, now - Duration::seconds(1))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(read().await.unwrap(), Some(first.clone()));
+            let status = || analysis_task_status_payload(&db, &task.chapter_id, Some(task.clone()));
+            assert_eq!(status().await.unwrap()["status"], "running");
+            // 等待实际定时心跳，确认等待期间没有长事务占用连接。
+            loop {
+                if read().await.unwrap().unwrap().heartbeat_at > first.heartbeat_at {
+                    break;
+                }
+                tokio::time::sleep(Wait::from_millis(5)).await;
+            }
+            let mut expired: analysis_task::ActiveModel = task.clone().into();
+            expired.heartbeat_at = Set(Some(now - Duration::minutes(11)));
+            expired.update(&db).await.unwrap();
+            assert_eq!(status().await.unwrap()["auto_recovered"], true);
+            std::future::pending::<Result<(), String>>().await
+        };
+        let wait = wait_for_independent_analysis(&db, &task, model, Wait::from_millis(100));
+        let result = timeout(Wait::from_secs(5), wait).await.unwrap();
+        assert_eq!(result.unwrap_err(), AnalysisTaskStage::STATE_CHANGED_ERROR);
+        let failed = read().await.unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(
+            !refresh_analysis_heartbeat(&db, &task, Utc::now().naive_utc())
+                .await
+                .unwrap()
+        );
+        assert_eq!(read().await.unwrap(), Some(failed));
     }
 
     #[test]
