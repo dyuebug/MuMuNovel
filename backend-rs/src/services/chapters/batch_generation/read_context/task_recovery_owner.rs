@@ -1,7 +1,9 @@
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    IdenStatic, QueryFilter, QueryOrder, QuerySelect, SelectA, TransactionTrait,
+    sea_query::{LockBehavior, LockType},
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, IdenStatic, QueryFilter, QueryOrder, QueryResult,
+    QuerySelect, Select, SelectA, TransactionTrait,
 };
 use serde_json::{json, Value};
 
@@ -19,27 +21,45 @@ const PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES: i64 = 3;
 
 // 任务入库与进程内派发之间可能崩溃。只收敛未领取的超时任务，
 // 不自动重放模型请求，也不把正在等待模型的运行者当作孤儿。
-pub(crate) async fn monitor_pending_chapters(db: DatabaseConnection) {
-    let mut cursor = None;
+pub(crate) async fn monitor_chapter_tasks(db: DatabaseConnection) {
+    let mut pending_cursor = None;
+    let mut running_cursor = None;
     loop {
-        match expire_pending_page(&db, cursor.as_deref()).await {
+        match expire_pending_page(&db, pending_cursor.as_deref()).await {
             Ok(page) => {
-                cursor = page.next;
+                pending_cursor = page.next;
                 if page.expired > 0 {
                     tracing::warn!(
                         expired = page.expired,
                         "chapter tasks expired before execution"
                     );
                 }
-                if page.undated > 0 || page.unreadable > 0 {
+                if page.undated + page.unreadable + page.failed + page.deferred > 0 {
                     tracing::warn!(
                         undated = page.undated,
                         unreadable = page.unreadable,
+                        failed = page.failed,
+                        deferred = page.deferred,
                         "pending chapter task scan skipped records"
                     );
                 }
             }
             Err(_) => tracing::warn!("pending chapter task scan failed; will retry"),
+        }
+        match observe_running_page(&db, running_cursor.as_deref()).await {
+            Ok(page) => {
+                running_cursor = page.next;
+                if page.inactive + page.undated + page.unreadable > 0 {
+                    tracing::warn!(
+                        inactive = page.inactive,
+                        sample_inactive_task_id = page.sample_inactive_task_id.as_deref(),
+                        undated = page.undated,
+                        unreadable = page.unreadable,
+                        "running chapter task scan found missing or stale activity"
+                    );
+                }
+            }
+            Err(_) => tracing::warn!("running chapter task scan failed; will retry"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
@@ -51,24 +71,17 @@ pub(super) struct PendingScanPage {
     pub expired: usize,
     pub undated: usize,
     pub unreadable: usize,
+    pub failed: usize,
+    pub deferred: usize,
 }
 
-pub(super) async fn expire_pending_page(
+async fn load_scan_page(
     db: &DatabaseConnection,
+    mut query: Select<batch_generation_task::Entity>,
     after: Option<&str>,
-) -> Result<PendingScanPage, String> {
+) -> Result<(Vec<QueryResult>, Option<String>), String> {
     use batch_generation_task::Column;
     const PAGE_SIZE: u64 = 64;
-    let cutoff = Utc::now().naive_utc()
-        - ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES);
-    let mut query = batch_generation_task::Entity::find()
-        .filter(Column::Status.eq(ChapterTaskStatus::PENDING))
-        // 历史任务可能只在快照中有排队时间。无任何时间依据时由共用的超时判断跳过。
-        .filter(
-            Condition::any()
-                .add(Column::CreatedAt.lt(cutoff))
-                .add(Column::CreatedAt.is_null()),
-        );
     if let Some(id) = after {
         query = query.filter(Column::Id.gt(id));
     }
@@ -78,31 +91,131 @@ pub(super) async fn expire_pending_page(
         .await
         .map_err(|e| e.to_string())?;
     // 游标取自原始页尾。即使最后一条的 JSON 已损坏，也不能阻塞后续页。
-    let mut page = PendingScanPage::default();
-    if let Some(last) = rows.last().filter(|_| rows.len() == PAGE_SIZE as usize) {
-        page.next = Some(
-            last.try_get(SelectA.as_str(), "id")
-                .map_err(|e| e.to_string())?,
+    let next = rows
+        .last()
+        .filter(|_| rows.len() == PAGE_SIZE as usize)
+        .map(|last| last.try_get(SelectA.as_str(), "id"))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    Ok((rows, next))
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RunningScanPage {
+    pub next: Option<String>,
+    pub inactive: usize,
+    pub sample_inactive_task_id: Option<String>,
+    pub undated: usize,
+    pub unreadable: usize,
+}
+
+// 执行权轮询只读数据库。无持久化进度可能是模型仍未返回，后台不能据此撤销执行权。
+pub(super) async fn observe_running_page(
+    db: &DatabaseConnection,
+    after: Option<&str>,
+) -> Result<RunningScanPage, String> {
+    use batch_generation_snapshot::Column::UpdatedAt;
+    use batch_generation_task::Column;
+    let cutoff = running_cutoff(Utc::now().naive_utc());
+    let query = batch_generation_task::Entity::find()
+        .filter(Column::Status.eq(ChapterTaskStatus::RUNNING))
+        .filter(
+            Condition::any()
+                .add(Column::StartedAt.lt(cutoff))
+                .add(Column::StartedAt.is_null()),
+        )
+        .filter(
+            Condition::any()
+                .add(UpdatedAt.lt(cutoff))
+                .add(UpdatedAt.is_null()),
         );
-    }
+    let (rows, next) = load_scan_page(db, query, after).await?;
+    let mut page = RunningScanPage {
+        next,
+        ..Default::default()
+    };
     for row in rows {
         let Ok(sources) = OwnedBatchGenerationTaskSources::from_row(&row) else {
             page.unreadable += 1;
             continue;
         };
         let (task, snapshot) = sources.into_parts();
-        if pending_queued_at(&task, snapshot.as_ref()).is_none() {
-            page.undated += 1;
-            continue;
-        }
-        let task_id = task.id.clone();
-        match recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await {
-            Ok((_, true)) => page.expired += 1,
-            Ok((_, false)) => {}
-            Err(_) => tracing::warn!(task_id, "could not reconcile a pending chapter task"),
+        match resolve_running_task_last_activity_at(&task, snapshot.as_ref()) {
+            None => page.undated += 1,
+            Some(last) if last < cutoff => {
+                page.inactive += 1;
+                page.sample_inactive_task_id.get_or_insert(task.id);
+            }
+            Some(_) => {}
         }
     }
     Ok(page)
+}
+
+pub(super) async fn expire_pending_page(
+    db: &DatabaseConnection,
+    after: Option<&str>,
+) -> Result<PendingScanPage, String> {
+    use batch_generation_task::Column;
+    let cutoff = pending_cutoff(Utc::now().naive_utc());
+    let query = batch_generation_task::Entity::find()
+        .filter(Column::Status.eq(ChapterTaskStatus::PENDING))
+        // 历史任务可能只在快照中有排队时间。
+        .filter(
+            Condition::any()
+                .add(Column::CreatedAt.lt(cutoff))
+                .add(Column::CreatedAt.is_null()),
+        );
+    let (rows, next) = load_scan_page(db, query, after).await?;
+    let mut page = PendingScanPage {
+        next,
+        ..Default::default()
+    };
+    for row in rows {
+        let Ok(sources) = OwnedBatchGenerationTaskSources::from_row(&row) else {
+            page.unreadable += 1;
+            continue;
+        };
+        let (task, snapshot) = sources.into_parts();
+        let Some(queued_at) = pending_queued_at(&task, snapshot.as_ref()) else {
+            page.undated += 1;
+            continue;
+        };
+        if queued_at >= cutoff {
+            continue;
+        }
+        match expire_pending_candidate(db, &task).await {
+            Ok(true) => page.expired += 1,
+            Ok(false) => page.deferred += 1,
+            Err(_) => {
+                page.failed += 1;
+                tracing::warn!(task_id = %task.id, "could not reconcile a pending chapter task");
+            }
+        }
+    }
+    Ok(page)
+}
+
+// 后台逐条处理，跳过被其他事务占用或已不属于本轮候选的任务，游标回绕后再检查。
+async fn expire_pending_candidate(
+    db: &DatabaseConnection,
+    task: &batch_generation_task::Model,
+) -> Result<bool, String> {
+    use batch_generation_task::Column;
+    let tx = db.begin().await.map_err(|e| e.to_string())?;
+    let query = super::owned_task_query(&task.id, &task.user_id)
+        .filter(Column::ProjectId.eq(&task.project_id))
+        .filter(Column::Status.eq(ChapterTaskStatus::PENDING));
+    let query = if db.get_database_backend() == DatabaseBackend::Postgres {
+        query.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+    } else {
+        query.lock_exclusive()
+    };
+    let Some(current) = query.one(&tx).await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let (_, expired) = recover_locked_task(tx, current, &task.status).await?;
+    Ok(expired)
 }
 
 pub(crate) fn build_batch_generation_task_recovery_owner_contract() -> Value {
@@ -190,17 +303,24 @@ pub(crate) fn resolve_generation_task_auto_recovery_error_with_snapshot(
     match task.status.as_str() {
         ChapterTaskStatus::RUNNING => {
             let last_activity = resolve_running_task_last_activity_at(task, snapshot)?;
-            (now - last_activity
-                > ChronoDuration::minutes(RUNNING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES))
-            .then(|| "任务超时（超过15分钟未完成，已自动恢复）".to_string())
+            (last_activity < running_cutoff(now))
+                .then(|| "任务超时（超过15分钟未完成，已自动恢复）".to_string())
         }
         ChapterTaskStatus::PENDING => {
             let queued_at = pending_queued_at(task, snapshot)?;
-            (now - queued_at > ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES))
+            (queued_at < pending_cutoff(now))
                 .then(|| "任务启动超时（超过3分钟未启动，已自动恢复）".to_string())
         }
         _ => None,
     }
+}
+
+fn running_cutoff(now: NaiveDateTime) -> NaiveDateTime {
+    now - ChronoDuration::minutes(RUNNING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES)
+}
+
+fn pending_cutoff(now: NaiveDateTime) -> NaiveDateTime {
+    now - ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES)
 }
 
 fn pending_queued_at(
@@ -289,9 +409,17 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
         .map_err(|e| e.to_string())?
         .filter(|row| row.user_id == task.user_id && row.project_id == task.project_id)
         .ok_or_else(|| "Generation task no longer available".to_string())?;
+    recover_locked_task(tx, current, &task.status).await
+}
+
+async fn recover_locked_task(
+    tx: DatabaseTransaction,
+    current: batch_generation_task::Model,
+    previous_status: &str,
+) -> Result<(ReadState, bool), String> {
     // 等锁期间可能已领取或重新排队。即使不执行超时迁移，也不能拼接锁前的旧快照。
-    let latest = load_chapter_generation_snapshot(&tx, &task.id).await?;
-    if current.status != task.status {
+    let latest = load_chapter_generation_snapshot(&tx, &current.id).await?;
+    if current.status != previous_status {
         return Ok((ReadState::from_parts(current, latest), false));
     }
     let now = Utc::now().naive_utc();
@@ -318,7 +446,7 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
         .await
         .map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
-    tracing::warn!(task_id = %updated.id, previous_status = %task.status, "章节生成任务已超时，保留检查点等待恢复");
+    tracing::warn!(task_id = %updated.id, previous_status, "章节生成任务已超时，保留检查点等待恢复");
     Ok((ReadState::from_parts(updated, latest), true))
 }
 

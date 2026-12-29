@@ -1,6 +1,6 @@
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    sea_query::NullOrdering, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Order,
+    QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -163,7 +163,13 @@ pub(crate) async fn load_active_generation_task_states(
     let mut query = batch_generation_task::Entity::find()
         .filter(batch_generation_task::Column::UserId.eq(user_id))
         .filter(batch_generation_task::Column::Status.is_in(active_batch_generation_statuses()))
-        .order_by_desc(batch_generation_task::Column::CreatedAt);
+        // 首项和限量列表共用稳定顺序，缺少创建时间的旧任务不抢占新任务。
+        .order_by_with_nulls(
+            batch_generation_task::Column::CreatedAt,
+            Order::Desc,
+            NullOrdering::Last,
+        )
+        .order_by_asc(batch_generation_task::Column::Id);
 
     if let Some(project_id) = project_id {
         query = query.filter(batch_generation_task::Column::ProjectId.eq(project_id));

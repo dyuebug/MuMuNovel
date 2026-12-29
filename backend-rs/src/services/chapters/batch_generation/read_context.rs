@@ -199,7 +199,7 @@ fn is_active_batch_generation_task_status(status: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::task_recovery_owner::{expire_pending_page, PendingScanPage};
+    use super::task_recovery_owner::{expire_pending_page, observe_running_page, PendingScanPage};
 
     use chrono::{Duration as ChronoDuration, Utc};
     use serde_json::json;
@@ -595,7 +595,7 @@ mod tests {
             .insert(&db)
             .await
             .unwrap();
-        let worker = tokio::spawn(super::task_recovery_owner::monitor_pending_chapters(
+        let worker = tokio::spawn(super::task_recovery_owner::monitor_chapter_tasks(
             db.clone(),
         ));
         // 直接查表，不能经由自身会触发恢复的业务读取入口。
@@ -717,6 +717,15 @@ mod tests {
     }
 
     #[cfg(feature = "postgres")]
+    async fn postgres_task_db() -> sea_orm::DatabaseConnection {
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        db
+    }
+
+    #[cfg(feature = "postgres")]
     #[tokio::test]
     #[ignore = "requires a fresh isolated PostgreSQL database"]
     async fn postgres_normal_reads_keep_task_and_checkpoint_together() {
@@ -725,10 +734,7 @@ mod tests {
         };
         use tokio::time::{timeout, Duration};
 
-        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
-            .await
-            .unwrap();
-        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let db = postgres_task_db().await;
         let mut pending = build_task("pending");
         pending.created_at = Some(Utc::now().naive_utc());
         let mut task: batch_generation_task::ActiveModel =
@@ -824,10 +830,7 @@ mod tests {
         use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
         use tokio::time::{timeout, Duration};
 
-        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
-            .await
-            .unwrap();
-        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let db = postgres_task_db().await;
         let now = Utc::now().naive_utc();
         let mut pending = build_task("pending");
         pending.created_at = Some(now - ChronoDuration::minutes(5));
@@ -881,10 +884,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a fresh isolated PostgreSQL database"]
     async fn postgres_pending_scan_respects_requeue_and_terminal_states() {
-        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
-            .await
-            .unwrap();
-        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let db = postgres_task_db().await;
         assert_pending_scan(db).await;
     }
 
@@ -960,6 +960,258 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_scan_observes_inactivity_without_changing_execution_rights() {
+        assert_running_observation(crate::services::chapters::test_support::task_db().await).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_running_scan_is_read_only() {
+        let db = postgres_task_db().await;
+        assert_running_observation(db).await;
+    }
+
+    async fn assert_running_observation(db: sea_orm::DatabaseConnection) {
+        use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder};
+        let now = Utc::now();
+        let old = now.naive_utc() - ChronoDuration::minutes(20);
+        let recent = now.with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).unwrap());
+        for id in [
+            "silent",
+            "fresh",
+            "runtime",
+            "snapshot",
+            "undated",
+            "cancelled",
+            "pending",
+        ] {
+            let mut task = build_task(match id {
+                "cancelled" | "pending" => id,
+                _ => "running",
+            });
+            task.id = id.into();
+            task.started_at = match id {
+                "undated" | "snapshot" => None,
+                "fresh" => Some(now.naive_utc()),
+                _ => Some(old),
+            };
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+            if id == "undated" {
+                continue;
+            }
+            let mut snapshot = build_snapshot();
+            snapshot.id = format!("snapshot-{id}");
+            snapshot.batch_task_id = id.into();
+            snapshot.updated_at = Some(if id == "snapshot" {
+                now.naive_utc()
+            } else {
+                old
+            });
+            if id == "runtime" {
+                snapshot.workflow_runtime_state = Some(json!({"updated_at": recent.to_rfc3339()}));
+            }
+            batch_generation_snapshot::ActiveModel::from(snapshot)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        // 直接查表比对，详情查询本身会触发超时迁移。
+        let tasks = || {
+            batch_generation_task::Entity::find()
+                .order_by_asc(batch_generation_task::Column::Id)
+                .all(&db)
+        };
+        let snapshots = || {
+            batch_generation_snapshot::Entity::find()
+                .order_by_asc(batch_generation_snapshot::Column::Id)
+                .all(&db)
+        };
+        let before = (tasks().await.unwrap(), snapshots().await.unwrap());
+        let page = observe_running_page(&db, None).await.unwrap();
+        assert_eq!((page.inactive, page.undated, page.unreadable), (1, 1, 0));
+        assert_eq!(page.sample_inactive_task_id.as_deref(), Some("silent"));
+        assert!(page.next.is_none());
+        assert_eq!((tasks().await.unwrap(), snapshots().await.unwrap()), before);
+    }
+
+    #[tokio::test]
+    async fn running_scan_advances_past_corrupt_row_without_losing_the_next_page() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait};
+        let db = crate::services::chapters::test_support::task_db().await;
+        // 近期已有快照的任务不应占用 64 条候选额度。
+        let mut active = build_task("running");
+        active.id = "active".into();
+        active.started_at = Some(Utc::now().naive_utc() - ChronoDuration::hours(1));
+        batch_generation_task::ActiveModel::from(active)
+            .insert(&db)
+            .await
+            .unwrap();
+        let mut snapshot = build_snapshot();
+        snapshot.batch_task_id = "active".into();
+        snapshot.updated_at = Some(Utc::now().naive_utc());
+        batch_generation_snapshot::ActiveModel::from(snapshot)
+            .insert(&db)
+            .await
+            .unwrap();
+        for n in 0..=64 {
+            let mut task = build_task("running");
+            task.id = format!("running-{n:02}");
+            if n == 64 {
+                task.started_at = Some(Utc::now().naive_utc() - ChronoDuration::minutes(16));
+            }
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        db.execute_unprepared(
+            "UPDATE batch_generation_tasks SET chapter_ids = '{broken' WHERE id = 'running-63'",
+        )
+        .await
+        .unwrap();
+        let page = observe_running_page(&db, None).await.unwrap();
+        assert_eq!(page.next.as_deref(), Some("running-63"));
+        assert_eq!((page.inactive, page.undated, page.unreadable), (0, 63, 1));
+        let next = observe_running_page(&db, page.next.as_deref())
+            .await
+            .unwrap();
+        assert_eq!((next.inactive, next.undated, next.unreadable), (1, 0, 0));
+        assert!(next.next.is_none());
+    }
+
+    #[tokio::test]
+    async fn active_order_is_stable_before_limit() {
+        assert_active_order(crate::services::chapters::test_support::task_db().await).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_active_order_is_stable_before_limit() {
+        let db = postgres_task_db().await;
+        assert_active_order(db).await;
+    }
+
+    async fn assert_active_order(db: sea_orm::DatabaseConnection) {
+        use sea_orm::ActiveModelTrait;
+        let now = Utc::now().naive_utc();
+        for (id, date) in [
+            ("unknown", None),
+            ("b", Some(now)),
+            ("a", Some(now)),
+            ("older", Some(now - ChronoDuration::minutes(1))),
+        ] {
+            let mut task = build_task("running");
+            task.id = id.into();
+            task.created_at = date;
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        let states =
+            super::load_active_generation_task_states(&db, "user-1", Some("project-1"), None)
+                .await
+                .unwrap();
+        assert_eq!(
+            states
+                .iter()
+                .map(|s| s.task().id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "older", "unknown"]
+        );
+        let limited = super::load_active_generation_task_states(&db, "user-1", None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].task().id, "a");
+    }
+
+    async fn insert_stale_pair(db: &sea_orm::DatabaseConnection) {
+        use sea_orm::ActiveModelTrait;
+        for id in ["first", "second"] {
+            let mut task = build_task("pending");
+            task.id = id.into();
+            task.created_at = Some(Utc::now().naive_utc() - ChronoDuration::minutes(5));
+            batch_generation_task::ActiveModel::from(task)
+                .insert(db)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_pending_scan_skips_busy_row_and_revisits_it() {
+        use sea_orm::{EntityTrait, QuerySelect, TransactionTrait};
+        use tokio::time::{timeout, Duration};
+        let db = postgres_task_db().await;
+        insert_stale_pair(&db).await;
+        let tx = db.begin().await.unwrap();
+        let first = batch_generation_task::Entity::find_by_id("first")
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .unwrap()
+            .unwrap();
+        let page = timeout(Duration::from_secs(3), expire_pending_page(&db, None))
+            .await
+            .expect("scan waited for the first row")
+            .unwrap();
+        assert_eq!(page.deferred, 1);
+        assert_eq!(page.failed, 0);
+        assert_eq!(page.expired, 1);
+        let second = batch_generation_task::Entity::find_by_id("second")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status, "failed");
+        assert_eq!(
+            batch_generation_task::Entity::find_by_id("first")
+                .one(&tx)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(expire_pending_page(&db, None).await.unwrap().expired, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_scan_rolls_back_one_failed_write_and_retries() {
+        use sea_orm::{ConnectionTrait, EntityTrait};
+        let db = crate::services::chapters::test_support::task_db().await;
+        insert_stale_pair(&db).await;
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_first AFTER UPDATE ON batch_generation_tasks
+             WHEN NEW.id = 'first' BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+        )
+        .await
+        .unwrap();
+        let page = expire_pending_page(&db, None).await.unwrap();
+        assert_eq!(page.failed, 1);
+        assert_eq!(page.deferred, 0);
+        assert_eq!(page.expired, 1);
+        let first = batch_generation_task::Entity::find_by_id("first")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.status, "pending");
+        assert!(first.completed_at.is_none() && first.error_message.is_none());
+        db.execute_unprepared("DROP TRIGGER fail_first")
+            .await
+            .unwrap();
+        assert_eq!(expire_pending_page(&db, None).await.unwrap().expired, 1);
+    }
+
+    #[tokio::test]
     async fn pending_scan_isolates_corrupt_snapshot_at_page_boundary() {
         use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait};
 
@@ -993,7 +1245,7 @@ mod tests {
                 next: Some("queued-63".into()),
                 expired: 63,
                 unreadable: 1,
-                undated: 0
+                ..Default::default()
             }
         );
         assert_eq!(

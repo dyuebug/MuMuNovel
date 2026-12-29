@@ -127,7 +127,7 @@ async fn main() {
         });
     info!("MuMuNovel Rust backend starting on http://{}", addr);
     if let Some(db) = sampler.0.clone() {
-        tokio::spawn(services::chapters::batch_generation::read_context::task_recovery_owner::monitor_pending_chapters(db));
+        tokio::spawn(services::chapters::batch_generation::read_context::task_recovery_owner::monitor_chapter_tasks(db));
     }
     api::system::runtime_metrics::start(sampler.0, sampler.1, addr.port());
     if let Err(error) = axum::serve(listener, app.into_make_service()).await {
