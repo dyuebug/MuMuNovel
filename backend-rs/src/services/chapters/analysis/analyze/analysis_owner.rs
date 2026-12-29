@@ -70,6 +70,17 @@ pub(crate) struct AnalysisTaskIdentity<'a> {
     pub chapter_id: &'a str,
 }
 
+impl AnalysisTaskIdentity<'_> {
+    pub(in crate::services::chapters) fn condition(self) -> sea_orm::Condition {
+        use analysis_task::Column;
+        sea_orm::Condition::all()
+            .add(Column::Id.eq(self.task_id))
+            .add(Column::UserId.eq(self.user_id))
+            .add(Column::ProjectId.eq(self.project_id))
+            .add(Column::ChapterId.eq(self.chapter_id))
+    }
+}
+
 impl<'a> From<&'a analysis_task::Model> for AnalysisTaskIdentity<'a> {
     fn from(task: &'a analysis_task::Model) -> Self {
         Self {
@@ -198,10 +209,7 @@ impl AnalysisTaskMutationPlan {
         self.apply_to_active_model(&mut active, now);
         let update = analysis_task::Entity::update_many()
             .set(active)
-            .filter(analysis_task::Column::Id.eq(task.task_id))
-            .filter(analysis_task::Column::UserId.eq(task.user_id))
-            .filter(analysis_task::Column::ProjectId.eq(task.project_id))
-            .filter(analysis_task::Column::ChapterId.eq(task.chapter_id))
+            .filter(task.condition())
             .filter(analysis_task::Column::Status.is_in(allowed_predecessors.iter().copied()))
             .exec(db)
             .await?;

@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 use crate::models::{analysis_task, chapter, plot_analysis, story_memory};
 use crate::services::chapters::access::load_accessible_chapter;
 use crate::services::chapters::analysis::analyze::{
-    apply_analysis_task_state_by_id, load_chapter_analysis_read_context, AnalysisTaskStage,
-    ChapterAnalysisQueryContextError, LoadAnalysisTaskStatusError,
+    apply_analysis_task_state_by_id, load_chapter_analysis_read_context, AnalysisTaskIdentity,
+    AnalysisTaskStage, ChapterAnalysisQueryContextError, LoadAnalysisTaskStatusError,
 };
 use crate::services::chapters::crud::ChapterService;
 use crate::services::chapters::draft::history::ChapterAnalysisCheckerFragments;
@@ -152,10 +152,7 @@ async fn recover_analysis_task_if_needed(
     }
     // 查询后任务可能已被领取或完成。只对疑似超时的记录加锁并复核最新期限。
     let txn = db.begin().await?;
-    let query = analysis_task::Entity::find_by_id(&task.id)
-        .filter(analysis_task::Column::UserId.eq(&task.user_id))
-        .filter(analysis_task::Column::ProjectId.eq(&task.project_id))
-        .filter(analysis_task::Column::ChapterId.eq(&task.chapter_id));
+    let query = analysis_task::Entity::find().filter(AnalysisTaskIdentity::from(task).condition());
     let result = recover_analysis_in_transaction(&txn, query, now).await?;
     txn.commit().await?;
     Ok(result.unwrap_or_else(|| (task.clone(), false)))

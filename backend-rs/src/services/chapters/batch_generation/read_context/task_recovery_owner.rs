@@ -12,6 +12,7 @@ use super::owned_task_read_state_owner::{
     OwnedBatchGenerationTaskSources,
 };
 use crate::models::{analysis_task, batch_generation_snapshot, batch_generation_task};
+use crate::services::chapters::analysis::analyze::AnalysisTaskIdentity;
 use crate::services::chapters::analysis::runtime::query_owner::recover_analysis_in_transaction;
 use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
 use crate::services::chapters::task_status::ChapterTaskStatus;
@@ -373,12 +374,15 @@ async fn recover_pending_analysis(
     {
         return Ok(());
     }
-    use analysis_task::Column;
-    let pending = analysis_task::Entity::find_by_id(analysis_id)
-        .filter(Column::Status.eq("pending"))
-        .filter(Column::ChapterId.eq(chapter_id))
-        .filter(Column::UserId.eq(&batch.user_id))
-        .filter(Column::ProjectId.eq(&batch.project_id));
+    let identity = AnalysisTaskIdentity {
+        task_id: analysis_id,
+        user_id: &batch.user_id,
+        project_id: &batch.project_id,
+        chapter_id,
+    };
+    let pending = analysis_task::Entity::find()
+        .filter(identity.condition())
+        .filter(analysis_task::Column::Status.eq("pending"));
     recover_analysis_in_transaction(tx, pending, now)
         .await
         .map_err(|e| e.to_string())?;

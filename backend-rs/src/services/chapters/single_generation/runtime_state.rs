@@ -434,6 +434,33 @@ mod tests {
         run.save_contract(&db, json!({"contract":"original"}))
             .await
             .unwrap();
+        let commit = json!({"task_id":"task-1","chapter_id":"chapter-1","applied":true});
+        let linked = json!({"task_id":"task-1","chapter_id":"chapter-1","applied":true,"analysis_id":"saved"});
+        for saved in [&commit, &linked] {
+            run.save_contract(&db, json!({(super::chapter_commit::KEY):saved}))
+                .await
+                .unwrap();
+            for expected in [None, Some(&commit), Some(&linked)] {
+                let allowed = saved == &commit && expected == Some(&commit);
+                let result = GenerationAttempt::Single(&run, expected)
+                    .wait_for_model(&db, async {
+                        assert!(allowed, "旧正文凭据不应发起模型请求");
+                        Ok(())
+                    })
+                    .await;
+                assert_eq!(
+                    result,
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(super::SingleGenerationRun::STALE.into())
+                    }
+                );
+            }
+        }
+        run.save_contract(&db, json!({(super::chapter_commit::KEY):null}))
+            .await
+            .unwrap();
         let initial = snapshot().await.unwrap().unwrap();
         let mut row = task().await.unwrap().unwrap().into_active_model();
         row.status = Set("cancelled".into());

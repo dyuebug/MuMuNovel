@@ -92,6 +92,24 @@ pub(crate) async fn load_chapter_generation_snapshot(
         .map_err(|error| error.to_string())
 }
 
+/// 调用方持有当前执行轮次的任务锁。心跳不创建快照，也不修改业务检查点。
+pub(in crate::services::chapters::generation) async fn refresh_model_activity(
+    txn: &sea_orm::DatabaseTransaction,
+    snapshot: &batch_generation_snapshot::Model,
+) -> Result<(), String> {
+    use batch_generation_snapshot::Column;
+    let now = chrono::Utc::now().naive_utc();
+    batch_generation_snapshot::Entity::update_many()
+        .col_expr(Column::UpdatedAt, sea_orm::sea_query::Expr::value(now))
+        .filter(Column::Id.eq(&snapshot.id))
+        .filter(Column::BatchTaskId.eq(&snapshot.batch_task_id))
+        .filter(Column::UpdatedAt.is_null().or(Column::UpdatedAt.lt(now)))
+        .exec(txn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn merge_chapter_generation_runtime_state(
     current_workflow_runtime_state: Option<Value>,
     incoming_workflow_runtime_state: Value,

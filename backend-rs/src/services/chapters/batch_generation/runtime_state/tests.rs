@@ -4135,6 +4135,249 @@ async fn assert_late_steps_rejected(db: &DatabaseConnection) {
 }
 
 #[tokio::test]
+async fn model_wait_refreshes_activity_until_analysis_retry_takes_over() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    assert_model_activity(&db).await;
+}
+
+async fn assert_model_activity(db: &DatabaseConnection) {
+    use crate::services::chapters::batch_generation::read_context::task_recovery_owner::{
+        recover_generation_task_if_needed_with_snapshot,
+        resolve_generation_task_auto_recovery_error_with_snapshot,
+    };
+    use tokio::time::{sleep, timeout, Duration};
+    let id = "model-activity";
+    let task = seed_cancel_runtime_owner_fixture(db, id, "user-1").await;
+    let (task, old) = expire_batch_activity(db, task).await;
+    let snapshot = || super::load_chapter_generation_snapshot(db, id);
+    let now = chrono::Utc::now().naive_utc();
+    assert!(
+        resolve_generation_task_auto_recovery_error_with_snapshot(&task, Some(&old), now).is_some()
+    );
+
+    let attempt = attempt_for_task(&task);
+    let model = async {
+        let fresh = loop {
+            let saved = snapshot().await.unwrap().unwrap();
+            if saved.updated_at > old.updated_at {
+                break saved;
+            }
+            sleep(Duration::from_millis(50)).await;
+        };
+        let mut expected = old.clone();
+        expected.updated_at = fresh.updated_at;
+        assert_eq!(fresh, expected, "心跳只能刷新快照时间");
+        // 读者拿到的是心跳前的超时样本，加锁后必须重新判断。
+        let (state, recovered) =
+            recover_generation_task_if_needed_with_snapshot(db, task.clone(), Some(old.clone()))
+                .await
+                .unwrap();
+        assert!(!recovered);
+        assert_eq!(state.task(), &task);
+        assert_eq!(state.snapshot(), Some(&fresh));
+        seed_direct_analysis_checkpoint(db, &task, 0).await;
+        std::future::pending::<Result<(), String>>().await
+    };
+    let wait =
+        GenerationAttempt::Batch(&attempt).wait_while_current(db, model, Some(Duration::ZERO));
+    assert_eq!(
+        timeout(Duration::from_secs(12), wait).await.unwrap(),
+        Err(super::chapter_commit::STALE.into())
+    );
+
+    // 父任务行不变，旧分析也必须停止续期。
+    let key = analysis_key(None, 0);
+    let analysis = attempt.for_analysis(&key);
+    let mut next = None;
+    let wait = GenerationAttempt::Batch(&analysis).wait_while_current(
+        db,
+        async {
+            seed_direct_analysis_checkpoint(db, &task, 1).await;
+            next = snapshot().await.unwrap();
+            std::future::pending::<Result<(), String>>().await
+        },
+        Some(Duration::ZERO),
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(8), wait).await.unwrap(),
+        Err(super::chapter_commit::STALE.into())
+    );
+    assert_eq!(snapshot().await.unwrap(), next);
+}
+
+#[tokio::test]
+async fn model_wait_preserves_missing_evidence_and_newer_timestamps() {
+    use tokio::time::{sleep, Duration};
+    let now = chrono::Utc::now().naive_utc();
+    let check = |started_at, snapshot: Option<batch_generation_snapshot::Model>| async move {
+        let db = crate::services::chapters::test_support::task_db().await;
+        let mut task = build_task("running");
+        task.started_at = started_at;
+        let task = batch_generation_task::ActiveModel::from(task)
+            .insert(&db)
+            .await
+            .unwrap();
+        if let Some(row) = snapshot {
+            batch_generation_snapshot::ActiveModel::from(row)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        let read = || super::load_chapter_generation_snapshot(&db, &task.id);
+        let before = read().await.unwrap();
+        let attempt = attempt_for_task(&task);
+        GenerationAttempt::Batch(&attempt)
+            .wait_while_current(
+                &db,
+                async {
+                    sleep(Duration::from_secs(3)).await;
+                    Ok(())
+                },
+                Some(Duration::ZERO),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read().await.unwrap(), before);
+    };
+    let legacy = build_snapshot(None, None, None);
+    let mut future = legacy.clone();
+    future.updated_at = Some(now + chrono::Duration::hours(1));
+    tokio::join!(
+        check(None, Some(legacy)),
+        check(Some(now), None),
+        check(Some(now), Some(future)),
+    );
+}
+
+#[tokio::test]
+async fn model_wait_heartbeat_failure_does_not_restart_or_cancel_the_request() {
+    use tokio::time::{sleep, Duration};
+    let db = crate::services::chapters::test_support::task_db().await;
+    let task = seed_cancel_runtime_owner_fixture(&db, "heartbeat-error", "user-1").await;
+    let attempt = attempt_for_task(&task);
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    db.execute_unprepared(
+        "CREATE TRIGGER reject_activity BEFORE UPDATE ON batch_generation_snapshots
+         BEGIN SELECT RAISE(ABORT, 'heartbeat rejected'); END",
+    )
+    .await
+    .unwrap();
+    let result = GenerationAttempt::Batch(&attempt)
+        .wait_while_current(
+            &db,
+            async {
+                sleep(Duration::from_secs(3)).await;
+                Ok(42)
+            },
+            Some(Duration::ZERO),
+        )
+        .await;
+    assert_eq!(result, Ok(42));
+    assert_eq!(snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn model_wait_stops_when_the_linked_analysis_expires() {
+    use crate::services::chapters::analysis::analyze::{
+        apply_analysis_task_state_by_id, AnalysisTaskStage,
+    };
+    use tokio::time::{timeout, Duration};
+    let db = crate::services::chapters::test_support::task_db().await;
+    let (task, plan, _, child) = seed_analysis_result(&db, 1).await;
+    let key = analysis_key(Some(&child.id), plan.analysis_retry_count);
+    let attempt = attempt_for_task(&task).for_analysis(&key);
+    let snapshot = || super::load_chapter_generation_snapshot(&db, &task.id);
+    let before = snapshot().await.unwrap();
+    let generation = GenerationAttempt::Batch(&attempt);
+    let wait = generation.wait_while_current(
+        &db,
+        async {
+            apply_analysis_task_state_by_id(
+                &db,
+                (&child).into(),
+                AnalysisTaskStage::AutoRecoveredAsFailed,
+                Some("timeout".into()),
+                chrono::Utc::now().naive_utc(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            std::future::pending::<Result<(), String>>().await
+        },
+        Some(Duration::ZERO),
+    );
+    let changed = Err(AnalysisTaskStage::STATE_CHANGED_ERROR.to_owned());
+    assert_eq!(
+        timeout(Duration::from_secs(8), wait).await.unwrap(),
+        changed
+    );
+    assert_eq!(
+        generation
+            .wait_for_model::<()>(&db, async {
+                panic!("已超时的子任务不能启动模型")
+            })
+            .await,
+        changed
+    );
+    assert_eq!(snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn model_wait_checks_the_snapshot_before_starting() {
+    let db = crate::services::chapters::test_support::task_db().await;
+    assert_model_wait_checks_snapshot(&db).await;
+}
+
+async fn assert_model_wait_checks_snapshot(db: &DatabaseConnection) {
+    use super::chapter_commit::{KEY, STALE};
+    let task = seed_cancel_runtime_owner_fixture(db, "model-phase", "user-1").await;
+    let attempt = attempt_for_task(&task);
+    let key = analysis_key(None, 1);
+    let current = attempt.for_analysis(&key);
+    seed_direct_analysis_checkpoint(db, &task, 1).await;
+    let snapshot = || super::load_chapter_generation_snapshot(db, &task.id);
+    let before = snapshot().await.unwrap();
+    let old = analysis_key(None, 0);
+    let other = analysis_key(Some("other"), 1);
+    for stale in [
+        &attempt,
+        &attempt.for_analysis(&old),
+        &attempt.for_analysis(&other),
+    ] {
+        assert_eq!(
+            GenerationAttempt::Batch(stale)
+                .wait_for_model::<()>(db, async { panic!("过期阶段不应调用模型") })
+                .await,
+            Err(STALE.into())
+        );
+    }
+    assert_eq!(
+        GenerationAttempt::Batch(&current)
+            .wait_for_model(db, async { Ok(42) })
+            .await,
+        Ok(42)
+    );
+    assert_eq!(snapshot().await.unwrap(), before);
+
+    super::upsert_batch_generation_runtime_snapshot(
+        db,
+        &task.id,
+        json!({(KEY): {"analysis":{"id":"saved","published":false}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        GenerationAttempt::Batch(&current)
+            .wait_for_model::<()>(db, async {
+                panic!("已有分析结果不应再调用模型")
+            })
+            .await,
+        Err(STALE.into())
+    );
+}
+
+#[tokio::test]
 async fn model_wait_distinguishes_read_failure_from_supersession() {
     use sea_orm::ConnectionTrait;
     use tokio::time::{sleep, Duration};
@@ -4700,6 +4943,8 @@ async fn postgres_batch_generation_races_and_late_progress() {
     assert_late_steps_rejected(&db).await;
     assert_superseded_analysis_rejected(&db).await;
     assert_cancel_preserves_progress(&db).await;
+    assert_model_wait_checks_snapshot(&db).await;
+    assert_model_activity(&db).await;
     assert_retry_backoff_stops(&db).await;
     for i in 0..8 {
         assert_single_terminal_owner(db.clone(), &format!("pg-terminal-{i}")).await;
@@ -5763,7 +6008,7 @@ async fn assert_analysis_after_exit(db: &DatabaseConnection, phase: &str, state:
 
     // 重启后只模拟时间流逝，原请求、章节范围和分析关联均来自退出前的数据库。
     let task_row = task().await.unwrap().unwrap();
-    let (expired, _) = expire_analysis_batch(db, task_row).await;
+    let (expired, _) = expire_batch_activity(db, task_row).await;
     let (state, changed) = recover_generation_task_if_needed(db, expired)
         .await
         .unwrap();
@@ -5841,7 +6086,7 @@ async fn assert_analysis_after_exit(db: &DatabaseConnection, phase: &str, state:
     );
 }
 
-async fn expire_analysis_batch(
+async fn expire_batch_activity(
     db: &DatabaseConnection,
     task: batch_generation_task::Model,
 ) -> (
@@ -5901,7 +6146,7 @@ async fn assert_analysis_recovery(db: &DatabaseConnection, case: &str) {
         _ => panic!("unknown test case"),
     }
     let before = analysis.update(db).await.unwrap();
-    let (batch, snapshot) = expire_analysis_batch(db, task).await;
+    let (batch, snapshot) = expire_batch_activity(db, task).await;
     if case == "rollback" {
         db.execute_unprepared(
             "CREATE TRIGGER reject_batch_timeout BEFORE UPDATE ON batch_generation_tasks
@@ -6400,7 +6645,13 @@ async fn postgres_batch_analysis_failure_waits_for_result_commit() {
         RetryCause::Quality(json!({"phase":"repair_pending"})),
     );
     let generic = retry_plan.persist(&db, &task.id, RetryCause::Generation(Some(&chapter.id)));
-    tokio::pin!(failure, retry, generic);
+    let model = GenerationAttempt::Batch(&attempt).wait_for_model::<()>(&db, async {
+        panic!("结果已关联，不允许重复分析")
+    });
+    tokio::pin!(failure, retry, generic, model);
+    assert!(timeout(Duration::from_millis(250), &mut model)
+        .await
+        .is_err());
     assert!(timeout(Duration::from_millis(250), &mut failure)
         .await
         .is_err());
@@ -6412,13 +6663,15 @@ async fn postgres_batch_analysis_failure_waits_for_result_commit() {
         .is_err());
     result.commit().await.unwrap();
     // 锁释放后同时推进所有等待者，避免先等队尾时，队首 future 无法释放任务锁。
-    let (_, quality_result, generic_result) = timeout(Duration::from_secs(5), async {
-        tokio::join!(failure, retry, generic)
-    })
-    .await
-    .unwrap();
+    let (_, quality_result, generic_result, model_result) =
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(failure, retry, generic, model)
+        })
+        .await
+        .unwrap();
     assert_eq!(quality_result, Err(super::chapter_commit::STALE.into()));
     assert_eq!(generic_result, Err(super::chapter_commit::STALE.into()));
+    assert_eq!(model_result, Err(super::chapter_commit::STALE.into()));
     assert_eq!(
         batch_generation_task::Entity::find_by_id(&task.id)
             .one(&db)

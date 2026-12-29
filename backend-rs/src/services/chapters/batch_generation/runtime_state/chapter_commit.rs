@@ -8,8 +8,10 @@ use serde_json::{json, Value};
 
 use super::{load_chapter_generation_snapshot, upsert_batch_generation_runtime_snapshot};
 use crate::models::{
-    batch_generation_snapshot, batch_generation_task, chapter, generation_history, plot_analysis,
+    analysis_task, batch_generation_snapshot, batch_generation_task, chapter, generation_history,
+    plot_analysis,
 };
+use crate::services::chapters::analysis::analyze::{AnalysisTaskIdentity, AnalysisTaskStage};
 use crate::services::chapters::content_digest::chapter_content_digest;
 use crate::services::chapters::generation::history_persistence::validated_generation_payload;
 use crate::services::chapters::generation::lock_owned_project;
@@ -280,6 +282,40 @@ impl<'a> ChapterAttempt<'a> {
         Ok(())
     }
 
+    pub(crate) async fn lock_model_snapshot(
+        &self,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<batch_generation_snapshot::Model>, String> {
+        let project_id = self.lock_current_task(txn).await?;
+        let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
+        let Some(key) = self.analysis else {
+            verify_open_generation(snapshot.as_ref())?;
+            return Ok(snapshot);
+        };
+        key.verify_open(snapshot.as_ref(), self.chapter_id)?;
+        // 子任务可以独立超时。沿用分析提交的状态冲突错误，让当前批次按原规则处理重试。
+        if let Some(task_id) = key.task_id.as_deref() {
+            let identity = AnalysisTaskIdentity {
+                task_id,
+                user_id: self.user_id,
+                project_id: &project_id,
+                chapter_id: self.chapter_id,
+            };
+            analysis_task::Entity::find()
+                .filter(identity.condition())
+                .filter(analysis_task::Column::Status.eq("running"))
+                .select_only()
+                .column(analysis_task::Column::Id)
+                .lock_shared()
+                .into_tuple::<String>()
+                .one(txn)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or(AnalysisTaskStage::STATE_CHANGED_ERROR)?;
+        }
+        Ok(snapshot)
+    }
+
     pub async fn guard(
         &self,
         txn: &impl ConnectionTrait,
@@ -290,10 +326,7 @@ impl<'a> ChapterAttempt<'a> {
             return Err(STALE.into());
         }
         let snapshot = load_chapter_generation_snapshot(txn, self.task_id).await?;
-        if pending_commit(snapshot.as_ref()).is_some() {
-            return Err(STALE.into());
-        }
-        verify_generation_stage(snapshot.as_ref())
+        verify_open_generation(snapshot.as_ref())
     }
 
     pub async fn record(
@@ -331,6 +364,15 @@ impl<'a> ChapterAttempt<'a> {
         .await?;
         Ok(())
     }
+}
+
+fn verify_open_generation(
+    snapshot: Option<&batch_generation_snapshot::Model>,
+) -> Result<(), String> {
+    if pending_commit(snapshot).is_some() {
+        return Err(STALE.into());
+    }
+    verify_generation_stage(snapshot)
 }
 
 pub(crate) fn pending_commit(

@@ -41,6 +41,32 @@ fn matches_analysis(commit: &Value, project_id: &str, analysis: &plot_analysis::
 }
 
 impl SingleGenerationRun {
+    fn owns_open_commit(
+        &self,
+        snapshot: Option<&batch_generation_snapshot::Model>,
+        expected: Option<&Value>,
+    ) -> bool {
+        snapshot.and_then(pending) == expected
+            && expected.is_none_or(|commit| {
+                commit["task_id"] == self.task_id
+                    && commit["chapter_id"] == self.chapter_id
+                    && commit.get("analysis_id").is_none()
+            })
+    }
+
+    pub(crate) async fn lock_model_snapshot(
+        &self,
+        txn: &DatabaseTransaction,
+        expected: Option<&Value>,
+    ) -> Result<Option<batch_generation_snapshot::Model>, String> {
+        self.lock(txn).await?;
+        let snapshot = self.lock_snapshot(txn).await?;
+        if !self.owns_open_commit(snapshot.as_ref(), expected) {
+            return Err(Self::STALE.into());
+        }
+        Ok(snapshot)
+    }
+
     // 调用方已在分析事务中锁住任务和章节。仅候选和旧快照没有正文凭据。
     pub(crate) async fn link_analysis(
         &self,
@@ -51,16 +77,13 @@ impl SingleGenerationRun {
         now: NaiveDateTime,
     ) -> Result<Option<generation_history::Model>, String> {
         let snapshot = self.lock_snapshot(txn).await?;
-        if snapshot.as_ref().and_then(pending) != expected {
+        if !self.owns_open_commit(snapshot.as_ref(), expected) {
             return Err(CHANGED.into());
         }
         let Some(mut commit) = expected.cloned() else {
             return Ok(None);
         };
-        if commit["task_id"] != self.task_id
-            || commit.get("analysis_id").is_some()
-            || !matches_analysis(&commit, &self.project_id, analysis)
-        {
+        if !matches_analysis(&commit, &self.project_id, analysis) {
             return Err(CHANGED.into());
         }
         // 只允许给本次提交的历史评分。同文编辑也可能改变章节版本。
@@ -136,7 +159,7 @@ impl SingleGenerationRun {
     ) -> Result<(), String> {
         self.lock_chapter(txn, chapter).await?;
         let snapshot = load_chapter_generation_snapshot(txn, &self.task_id).await?;
-        if snapshot.as_ref().and_then(pending).is_some() {
+        if !self.owns_open_commit(snapshot.as_ref(), None) {
             return Err(Self::STALE.into());
         }
         Ok(())
