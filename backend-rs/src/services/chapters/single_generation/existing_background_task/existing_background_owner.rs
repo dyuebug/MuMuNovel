@@ -1,4 +1,4 @@
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::DatabaseConnection;
 use serde_json::{json, Map, Value};
 
 use crate::models::{batch_generation_snapshot, batch_generation_task};
@@ -13,7 +13,7 @@ use crate::services::chapters::generation::runtime::snapshot_persistence_owner::
 use crate::services::chapters::single_generation::prepare::{
     build_single_generation_prepare_owner_contract,
     build_single_generation_task_view_payload_from_task_state,
-    estimated_single_generation_task_minutes, single_generation_active_task_statuses,
+    estimated_single_generation_task_minutes,
 };
 use crate::services::chapters::single_generation::runtime_state::build_single_generation_runtime_state_owner_contract;
 
@@ -211,36 +211,20 @@ pub(crate) async fn load_owned_single_generation_existing_background_task_payloa
     project_id: &str,
     user_id: &str,
 ) -> Result<Option<Value>, String> {
-    let tasks = load_active_single_generation_background_tasks(db, user_id, project_id).await?;
-    let read_states =
-        load_active_single_generation_existing_background_task_read_states(db, tasks).await?;
-
-    Ok(read_states
-        .into_iter()
-        .find(|read_state| {
-            single_generation_existing_background_task_contains_chapter(
-                read_state.task(),
-                chapter_id,
-            )
-        })
-        .map(build_single_generation_existing_background_task_payload))
-}
-
-pub(crate) async fn load_active_single_generation_background_tasks(
-    db: &DatabaseConnection,
-    user_id: &str,
-    project_id: &str,
-) -> Result<Vec<batch_generation_task::Model>, String> {
-    batch_generation_task::Entity::find()
-        .filter(batch_generation_task::Column::UserId.eq(user_id))
-        .filter(batch_generation_task::Column::ProjectId.eq(project_id))
-        .filter(
-            batch_generation_task::Column::Status.is_in(single_generation_active_task_statuses()),
-        )
-        .order_by_desc(batch_generation_task::Column::CreatedAt)
-        .all(db)
-        .await
-        .map_err(|error| error.to_string())
+    let active = load_active_generation_task_states(db, user_id, Some(project_id), None).await?;
+    let Some(state) = active.into_iter().find(|state| {
+        single_generation_existing_background_task_contains_chapter(state.task(), chapter_id)
+    }) else {
+        return Ok(None);
+    };
+    let (task, snapshot) = state.into_parts();
+    let read_state = SingleGenerationExistingBackgroundTaskReadState::from_task_and_snapshot(
+        task,
+        snapshot.as_ref(),
+    );
+    Ok(Some(
+        build_single_generation_existing_background_task_payload(read_state),
+    ))
 }
 
 pub(crate) fn single_generation_existing_background_task_contains_chapter(
@@ -255,23 +239,6 @@ pub(crate) fn single_generation_existing_background_task_contains_chapter(
             item.as_str() == Some(chapter_id)
                 || item.get("id").and_then(Value::as_str) == Some(chapter_id)
         })
-}
-
-pub(crate) async fn load_active_single_generation_existing_background_task_read_states(
-    db: &DatabaseConnection,
-    tasks: Vec<batch_generation_task::Model>,
-) -> Result<Vec<SingleGenerationExistingBackgroundTaskReadState>, String> {
-    let active = load_active_generation_task_states(db, tasks).await?;
-    Ok(active
-        .into_iter()
-        .map(|state| {
-            let (task, snapshot) = state.into_parts();
-            SingleGenerationExistingBackgroundTaskReadState::from_task_and_snapshot(
-                task,
-                snapshot.as_ref(),
-            )
-        })
-        .collect())
 }
 
 pub(crate) fn build_single_generation_existing_background_task_payload(

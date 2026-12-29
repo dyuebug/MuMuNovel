@@ -18,7 +18,7 @@ pub(crate) use self::task_view_payload_owner::{
     build_single_generation_runtime_payload_base,
     build_single_generation_task_view_payload_from_task_state,
     build_single_generation_task_view_payload_owner_contract,
-    estimated_single_generation_task_minutes, single_generation_active_task_statuses,
+    estimated_single_generation_task_minutes,
 };
 use crate::models::chapter;
 use crate::services::chapters::access::build_chapter_generation_access_owner_contract;
@@ -327,11 +327,11 @@ mod tests {
         build_single_generation_runtime_payload_base,
         build_single_generation_task_view_payload_from_task_state,
         build_single_generation_task_view_payload_owner_contract,
-        estimated_single_generation_task_minutes, single_generation_active_task_statuses,
-        single_generation_pending_stage_code, ChapterGenerationPrerequisiteCheck,
-        PrepareSingleChapterGenerationRequestError, SingleChapterGenerationCompatOptions,
-        SingleChapterGenerationRequest, SingleChapterGenerationRouteRequest,
-        SingleChapterGenerationTarget, MIN_SINGLE_GENERATION_TARGET_WORD_COUNT,
+        estimated_single_generation_task_minutes, single_generation_pending_stage_code,
+        ChapterGenerationPrerequisiteCheck, PrepareSingleChapterGenerationRequestError,
+        SingleChapterGenerationCompatOptions, SingleChapterGenerationRequest,
+        SingleChapterGenerationRouteRequest, SingleChapterGenerationTarget,
+        MIN_SINGLE_GENERATION_TARGET_WORD_COUNT,
     };
     use crate::models::{batch_generation_task, chapter};
     use crate::services::chapters::generation::execution_contract::{
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn should_keep_single_generation_active_statuses_contract() {
         assert_eq!(
-            single_generation_active_task_statuses(),
+            crate::services::chapters::batch_generation::read_context::active_batch_generation_statuses(),
             ["pending", "running"]
         );
         assert_eq!(single_generation_pending_stage_code(), "6.writing.pending");

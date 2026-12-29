@@ -1,10 +1,12 @@
-use sea_orm::DatabaseConnection;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, IdenStatic, JoinType,
+    QueryResult, QuerySelect, QueryTrait, Select, SelectA, SelectB, Statement,
+};
 use serde_json::{json, Value};
 
-use super::{load_owned_task, LoadOwnedBatchGenerationTaskError};
+use super::{load_owned_task, owned_task_query, LoadOwnedBatchGenerationTaskError};
 use crate::models::{batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::batch_generation::task_payload_base::build_batch_generation_status_task_payload_from_task_and_snapshot_projection;
-use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
 
 pub(crate) fn build_batch_generation_owned_task_read_state_owner_contract() -> Value {
     json!({
@@ -82,6 +84,27 @@ pub(crate) enum LoadOwnedBatchGenerationTaskSourcesError {
     Snapshot(String),
 }
 
+impl LoadOwnedBatchGenerationTaskSourcesError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::Task(LoadOwnedBatchGenerationTaskError::TaskNotFound) => {
+                "Generation task no longer available".into()
+            }
+            Self::Task(LoadOwnedBatchGenerationTaskError::Internal(error))
+            | Self::Snapshot(error) => error,
+        }
+    }
+}
+
+impl From<LoadOwnedBatchGenerationTaskSourcesError> for LoadOwnedBatchGenerationTaskError {
+    fn from(error: LoadOwnedBatchGenerationTaskSourcesError) -> Self {
+        match error {
+            LoadOwnedBatchGenerationTaskSourcesError::Task(error) => error,
+            LoadOwnedBatchGenerationTaskSourcesError::Snapshot(error) => Self::Internal(error),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OwnedBatchGenerationTaskSources {
     task: batch_generation_task::Model,
@@ -94,7 +117,39 @@ pub(crate) struct OwnedBatchGenerationTaskReadState {
     snapshot: Option<batch_generation_snapshot::Model>,
 }
 
+// 每个任务至多一个快照（迁移中的 UNIQUE(batch_task_id)）。同一条语句保留无快照的旧任务。
+pub(super) fn task_snapshot_query(
+    db: &DatabaseConnection,
+    query: Select<batch_generation_task::Entity>,
+) -> Statement {
+    let relation = batch_generation_snapshot::Entity::belongs_to(batch_generation_task::Entity)
+        .from(batch_generation_snapshot::Column::BatchTaskId)
+        .to(batch_generation_task::Column::Id)
+        .into();
+    query
+        .join_rev(JoinType::LeftJoin, relation)
+        .select_also(batch_generation_snapshot::Entity)
+        .build(db.get_database_backend())
+}
+
 impl OwnedBatchGenerationTaskSources {
+    pub(super) fn from_row(
+        row: &QueryResult,
+    ) -> Result<Self, LoadOwnedBatchGenerationTaskSourcesError> {
+        use LoadOwnedBatchGenerationTaskSourcesError::{Snapshot, Task};
+        let task = batch_generation_task::Model::from_query_result(row, SelectA.as_str())
+            .map_err(|e| Task(LoadOwnedBatchGenerationTaskError::Internal(e.to_string())))?;
+        // SeaORM 1.x 的可选实体解码会吞掉格式错误。只允许左连接的空主键表示快照不存在。
+        let snapshot_id: Option<String> = row
+            .try_get(SelectB.as_str(), "id")
+            .map_err(|e| Snapshot(e.to_string()))?;
+        let snapshot = snapshot_id
+            .map(|_| batch_generation_snapshot::Model::from_query_result(row, SelectB.as_str()))
+            .transpose()
+            .map_err(|e| Snapshot(e.to_string()))?;
+        Ok(Self { task, snapshot })
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -155,14 +210,17 @@ pub(crate) async fn load_owned_batch_generation_task_sources(
     batch_id: &str,
     user_id: &str,
 ) -> Result<OwnedBatchGenerationTaskSources, LoadOwnedBatchGenerationTaskSourcesError> {
-    let task = load_owned_task(db, batch_id, user_id)
-        .await
-        .map_err(LoadOwnedBatchGenerationTaskSourcesError::Task)?;
-    let snapshot = load_chapter_generation_snapshot(db, &task.id)
-        .await
-        .map_err(LoadOwnedBatchGenerationTaskSourcesError::Snapshot)?;
-
-    Ok(OwnedBatchGenerationTaskSources { task, snapshot })
+    use LoadOwnedBatchGenerationTaskSourcesError::{Snapshot, Task};
+    let query = task_snapshot_query(db, owned_task_query(batch_id, user_id));
+    match db.query_one(query).await {
+        Ok(Some(row)) => OwnedBatchGenerationTaskSources::from_row(&row),
+        Ok(None) => Err(Task(LoadOwnedBatchGenerationTaskError::TaskNotFound)),
+        Err(error) => {
+            // 仅在联合查询失败时区分任务访问错误与快照表错误，不拼接二次读取的数据。
+            load_owned_task(db, batch_id, user_id).await.map_err(Task)?;
+            Err(Snapshot(error.to_string()))
+        }
+    }
 }
 
 pub(crate) async fn load_owned_batch_generation_task_read_state(
@@ -170,10 +228,14 @@ pub(crate) async fn load_owned_batch_generation_task_read_state(
     batch_id: &str,
     user_id: &str,
 ) -> Result<OwnedBatchGenerationTaskReadState, LoadOwnedBatchGenerationTaskError> {
-    let task = load_owned_task(db, batch_id, user_id).await?;
-    let (state, _) = super::recover_generation_task_if_needed(db, task)
-        .await
-        .map_err(LoadOwnedBatchGenerationTaskError::Internal)?;
+    let (task, snapshot) = load_owned_batch_generation_task_sources(db, batch_id, user_id)
+        .await?
+        .into_parts();
+    let (state, _) = super::task_recovery_owner::recover_generation_task_if_needed_with_snapshot(
+        db, task, snapshot,
+    )
+    .await
+    .map_err(LoadOwnedBatchGenerationTaskError::Internal)?;
     Ok(state)
 }
 

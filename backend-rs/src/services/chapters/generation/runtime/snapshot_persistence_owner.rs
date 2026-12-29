@@ -1,10 +1,5 @@
-use std::collections::HashMap;
-
 use chrono::NaiveDateTime;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    Set,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -95,26 +90,6 @@ pub(crate) async fn load_chapter_generation_snapshot(
         .one(db)
         .await
         .map_err(|error| error.to_string())
-}
-
-pub(crate) async fn load_chapter_generation_snapshot_map(
-    db: &DatabaseConnection,
-    task_ids: &[String],
-) -> Result<HashMap<String, batch_generation_snapshot::Model>, String> {
-    if task_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let snapshots = batch_generation_snapshot::Entity::find()
-        .filter(batch_generation_snapshot::Column::BatchTaskId.is_in(task_ids.iter().cloned()))
-        .all(db)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    Ok(snapshots
-        .into_iter()
-        .map(|snapshot| (snapshot.batch_task_id.clone(), snapshot))
-        .collect())
 }
 
 pub(crate) fn merge_chapter_generation_runtime_state(

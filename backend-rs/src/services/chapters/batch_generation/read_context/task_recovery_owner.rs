@@ -1,16 +1,17 @@
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    IdenStatic, QueryFilter, QueryOrder, QuerySelect, SelectA, TransactionTrait,
 };
 use serde_json::{json, Value};
 
-use super::owned_task_read_state_owner::OwnedBatchGenerationTaskReadState as ReadState;
+use super::owned_task_read_state_owner::{
+    task_snapshot_query, OwnedBatchGenerationTaskReadState as ReadState,
+    OwnedBatchGenerationTaskSources,
+};
 use crate::models::{analysis_task, batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::analysis::runtime::query_owner::recover_analysis_in_transaction;
-use crate::services::chapters::generation::runtime::snapshot_persistence_owner::{
-    load_chapter_generation_snapshot, load_chapter_generation_snapshot_map,
-};
+use crate::services::chapters::generation::runtime::snapshot_persistence_owner::load_chapter_generation_snapshot;
 use crate::services::chapters::task_status::ChapterTaskStatus;
 
 const RUNNING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES: i64 = 15;
@@ -22,10 +23,20 @@ pub(crate) async fn monitor_pending_chapters(db: DatabaseConnection) {
     let mut cursor = None;
     loop {
         match expire_pending_page(&db, cursor.as_deref()).await {
-            Ok((next, expired)) => {
-                cursor = next;
-                if expired > 0 {
-                    tracing::warn!(expired, "chapter tasks expired before execution");
+            Ok(page) => {
+                cursor = page.next;
+                if page.expired > 0 {
+                    tracing::warn!(
+                        expired = page.expired,
+                        "chapter tasks expired before execution"
+                    );
+                }
+                if page.undated > 0 || page.unreadable > 0 {
+                    tracing::warn!(
+                        undated = page.undated,
+                        unreadable = page.unreadable,
+                        "pending chapter task scan skipped records"
+                    );
                 }
             }
             Err(_) => tracing::warn!("pending chapter task scan failed; will retry"),
@@ -34,10 +45,18 @@ pub(crate) async fn monitor_pending_chapters(db: DatabaseConnection) {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PendingScanPage {
+    pub next: Option<String>,
+    pub expired: usize,
+    pub undated: usize,
+    pub unreadable: usize,
+}
+
 pub(super) async fn expire_pending_page(
     db: &DatabaseConnection,
     after: Option<&str>,
-) -> Result<(Option<String>, usize), String> {
+) -> Result<PendingScanPage, String> {
     use batch_generation_task::Column;
     const PAGE_SIZE: u64 = 64;
     let cutoff = Utc::now().naive_utc()
@@ -53,29 +72,37 @@ pub(super) async fn expire_pending_page(
     if let Some(id) = after {
         query = query.filter(Column::Id.gt(id));
     }
-    let tasks = query
-        .order_by_asc(Column::Id)
-        .limit(PAGE_SIZE)
-        .all(db)
+    let query = query.order_by_asc(Column::Id).limit(PAGE_SIZE);
+    let rows = db
+        .query_all(task_snapshot_query(db, query))
         .await
         .map_err(|e| e.to_string())?;
-    let ids: Vec<_> = tasks.iter().map(|task| task.id.clone()).collect();
-    let next = if ids.len() == PAGE_SIZE as usize {
-        ids.last().cloned()
-    } else {
-        None
-    };
-    let mut snapshots = load_chapter_generation_snapshot_map(db, &ids).await?;
-    let mut expired = 0;
-    for (task_id, task) in ids.iter().zip(tasks) {
-        let snapshot = snapshots.remove(task_id);
+    // 游标取自原始页尾。即使最后一条的 JSON 已损坏，也不能阻塞后续页。
+    let mut page = PendingScanPage::default();
+    if let Some(last) = rows.last().filter(|_| rows.len() == PAGE_SIZE as usize) {
+        page.next = Some(
+            last.try_get(SelectA.as_str(), "id")
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    for row in rows {
+        let Ok(sources) = OwnedBatchGenerationTaskSources::from_row(&row) else {
+            page.unreadable += 1;
+            continue;
+        };
+        let (task, snapshot) = sources.into_parts();
+        if pending_queued_at(&task, snapshot.as_ref()).is_none() {
+            page.undated += 1;
+            continue;
+        }
+        let task_id = task.id.clone();
         match recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await {
-            Ok((_, true)) => expired += 1,
+            Ok((_, true)) => page.expired += 1,
             Ok((_, false)) => {}
             Err(_) => tracing::warn!(task_id, "could not reconcile a pending chapter task"),
         }
     }
-    Ok((next, expired))
+    Ok(page)
 }
 
 pub(crate) fn build_batch_generation_task_recovery_owner_contract() -> Value {
@@ -168,15 +195,20 @@ pub(crate) fn resolve_generation_task_auto_recovery_error_with_snapshot(
             .then(|| "任务超时（超过15分钟未完成，已自动恢复）".to_string())
         }
         ChapterTaskStatus::PENDING => {
-            // 恢复沿用原任务 ID 和创建时间，快照记录本轮重新排队的时间。
-            let queued_at = task
-                .created_at
-                .max(snapshot.and_then(|row| row.updated_at))?;
+            let queued_at = pending_queued_at(task, snapshot)?;
             (now - queued_at > ChronoDuration::minutes(PENDING_TASK_AUTO_RECOVERY_TIMEOUT_MINUTES))
                 .then(|| "任务启动超时（超过3分钟未启动，已自动恢复）".to_string())
         }
         _ => None,
     }
+}
+
+fn pending_queued_at(
+    task: &batch_generation_task::Model,
+    snapshot: Option<&batch_generation_snapshot::Model>,
+) -> Option<NaiveDateTime> {
+    // 恢复沿用原任务 ID 和创建时间，快照记录本轮重新排队的时间。
+    task.created_at.max(snapshot.and_then(|row| row.updated_at))
 }
 
 fn resolve_running_task_last_activity_at(
@@ -290,29 +322,11 @@ pub(crate) async fn recover_generation_task_if_needed_with_snapshot(
     Ok((ReadState::from_parts(updated, latest), true))
 }
 
+#[cfg(test)]
 pub(crate) async fn recover_generation_task_if_needed(
     db: &DatabaseConnection,
     task: batch_generation_task::Model,
 ) -> Result<(ReadState, bool), String> {
     let snapshot = load_chapter_generation_snapshot(db, &task.id).await?;
     recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await
-}
-
-// 单章和批量查询保持调用方的任务顺序，只对疑似超时的任务单独加锁复核。
-pub(crate) async fn load_active_generation_task_states(
-    db: &DatabaseConnection,
-    tasks: Vec<batch_generation_task::Model>,
-) -> Result<Vec<ReadState>, String> {
-    let ids: Vec<_> = tasks.iter().map(|task| task.id.clone()).collect();
-    let mut snapshots = load_chapter_generation_snapshot_map(db, &ids).await?;
-    let mut active = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let snapshot = snapshots.remove(&task.id);
-        let (state, _) =
-            recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await?;
-        if ChapterTaskStatus::ACTIVE.contains(&state.task().status.as_str()) {
-            active.push(state);
-        }
-    }
-    Ok(active)
 }

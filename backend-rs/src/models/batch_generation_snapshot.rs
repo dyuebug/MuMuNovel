@@ -8,6 +8,7 @@ use serde_json::Value;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
+    #[sea_orm(unique)]
     pub batch_task_id: String,
     pub latest_quality_metrics: Option<Value>,
     pub quality_metrics_history: Option<Value>,

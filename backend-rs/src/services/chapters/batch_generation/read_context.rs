@@ -8,16 +8,14 @@ pub(crate) mod stream_progress_owner;
 pub(crate) mod stream_state_owner;
 pub(crate) mod task_recovery_owner;
 
+#[cfg(test)]
+use self::active_query_owner::BatchGenerationReadContext;
 pub(crate) use self::active_query_owner::{
     build_batch_generation_active_query_owner_contract,
-    load_active_batch_generation_view_from_route_project,
+    load_active_batch_generation_view_from_route_project, load_active_generation_task_states,
     load_active_user_batch_generation_task_list_view_from_route_query,
     ActiveBatchGenerationTaskListQueryRequestError, ActiveBatchGenerationTaskListRouteQuery,
     ActiveBatchGenerationTaskListRouteQueryError, ActiveProjectBatchGenerationRouteError,
-};
-#[cfg(test)]
-use self::active_query_owner::{
-    build_batch_generation_read_contexts_from_snapshot_owner_map, BatchGenerationReadContext,
 };
 pub(crate) use self::owned_task_read_state_owner::{
     build_batch_generation_owned_task_read_state_owner_contract,
@@ -48,13 +46,12 @@ pub(crate) use self::stream_state_owner::{
     build_batch_generation_stream_state_owner_contract, load_owned_batch_generation_status_stream,
     BatchGenerationStreamState,
 };
-#[cfg(test)]
-pub(crate) use self::task_recovery_owner::recover_generation_task_if_needed_with_snapshot;
+pub(crate) use self::task_recovery_owner::build_batch_generation_task_recovery_owner_contract;
 #[cfg(test)]
 use self::task_recovery_owner::resolve_generation_task_auto_recovery_error;
+#[cfg(test)]
 pub(crate) use self::task_recovery_owner::{
-    build_batch_generation_task_recovery_owner_contract, load_active_generation_task_states,
-    recover_generation_task_if_needed,
+    recover_generation_task_if_needed, recover_generation_task_if_needed_with_snapshot,
 };
 
 use crate::models::batch_generation_task;
@@ -202,7 +199,7 @@ fn is_active_batch_generation_task_status(status: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use super::task_recovery_owner::{expire_pending_page, PendingScanPage};
 
     use chrono::{Duration as ChronoDuration, Utc};
     use serde_json::json;
@@ -627,6 +624,199 @@ mod tests {
         assert_pending_scan(db).await;
     }
 
+    #[tokio::test]
+    async fn ordinary_reads_distinguish_missing_and_corrupt_snapshots() {
+        use super::{
+            load_owned_batch_generation_task_read_state, load_owned_batch_generation_task_sources,
+            LoadOwnedBatchGenerationTaskSourcesError,
+        };
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait};
+
+        let db = crate::services::chapters::test_support::task_db().await;
+        let task = batch_generation_task::ActiveModel::from(build_task("running"))
+            .insert(&db)
+            .await
+            .unwrap();
+        let read = || load_owned_batch_generation_task_read_state(&db, "task-1", "user-1");
+        assert_eq!(read().await.unwrap().into_parts(), (task, None));
+        batch_generation_snapshot::ActiveModel::from(build_snapshot())
+            .insert(&db)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "UPDATE batch_generation_snapshots SET workflow_runtime_state = '{broken'",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read().await,
+            Err(LoadOwnedBatchGenerationTaskError::Internal(_))
+        ));
+        assert!(matches!(
+            load_owned_batch_generation_task_sources(&db, "task-1", "user-1").await,
+            Err(LoadOwnedBatchGenerationTaskSourcesError::Snapshot(_))
+        ));
+        assert_eq!(
+            load_owned_batch_generation_task_read_state(&db, "task-1", "other")
+                .await
+                .unwrap_err(),
+            LoadOwnedBatchGenerationTaskError::TaskNotFound
+        );
+        // 排在损坏记录之前的任务也不能因本次列表解码失败而被提前写入。
+        let mut pending = build_task("pending");
+        pending.id = "first".into();
+        pending.created_at = Some(Utc::now().naive_utc() - ChronoDuration::minutes(5));
+        batch_generation_task::ActiveModel::from(pending)
+            .insert(&db)
+            .await
+            .unwrap();
+        assert!(
+            super::load_active_user_batch_generation_task_list_view_from_route_query(
+                &db,
+                "user-1",
+                Default::default(),
+            )
+            .await
+            .is_err()
+        );
+        let first = batch_generation_task::Entity::find_by_id("first")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.status, "pending");
+        assert_eq!(first.completed_at, None);
+    }
+
+    #[tokio::test]
+    async fn missing_snapshot_table_preserves_owned_task_error_classification() {
+        use super::{
+            load_owned_batch_generation_task_sources,
+            LoadOwnedBatchGenerationTaskSourcesError as Error,
+        };
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, Schema};
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let backend = db.get_database_backend();
+        let table = Schema::new(backend).create_table_from_entity(batch_generation_task::Entity);
+        db.execute(backend.build(&table)).await.unwrap();
+        batch_generation_task::ActiveModel::from(build_task("failed"))
+            .insert(&db)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            load_owned_batch_generation_task_sources(&db, "task-1", "user-1").await,
+            Err(Error::Snapshot(_))
+        ));
+        assert_eq!(
+            load_owned_batch_generation_task_sources(&db, "task-1", "other")
+                .await
+                .unwrap_err(),
+            Error::Task(LoadOwnedBatchGenerationTaskError::TaskNotFound)
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated PostgreSQL database"]
+    async fn postgres_normal_reads_keep_task_and_checkpoint_together() {
+        use sea_orm::{
+            ActiveModelTrait, ConnectionTrait, DatabaseBackend, Set, Statement, TransactionTrait,
+        };
+        use tokio::time::{timeout, Duration};
+
+        let db = sea_orm::Database::connect(std::env::var("MUMU_R3_POSTGRES_URL").unwrap())
+            .await
+            .unwrap();
+        crate::services::chapters::test_support::create_task_tables(&db).await;
+        let mut pending = build_task("pending");
+        pending.created_at = Some(Utc::now().naive_utc());
+        let mut task: batch_generation_task::ActiveModel =
+            batch_generation_task::ActiveModel::from(pending)
+                .insert(&db)
+                .await
+                .unwrap()
+                .into();
+        let mut snapshot: batch_generation_snapshot::ActiveModel =
+            batch_generation_snapshot::ActiveModel::from(build_snapshot())
+                .insert(&db)
+                .await
+                .unwrap()
+                .into();
+
+        // 只阻塞快照读取。分步查询会先读到 pending，等提交后再读到新进度。
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared("LOCK TABLE batch_generation_snapshots IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let writer = async {
+            loop {
+                let row = tx
+                    .query_one(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*) AS readers FROM pg_locks
+                         WHERE NOT granted AND mode = 'AccessShareLock'
+                         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND relation = 'batch_generation_snapshots'::regclass",
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if row.try_get::<i64>("", "readers").unwrap() == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            task.status = Set("running".into());
+            task.started_at = Set(Some(Utc::now().naive_utc()));
+            task.update(&tx).await.unwrap();
+            snapshot.workflow_runtime_state = Set(Some(json!({"progress": 0})));
+            snapshot.update(&tx).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        let ((), detail, sources, list) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                writer,
+                super::load_owned_batch_generation_task_read_state(&db, "task-1", "user-1"),
+                super::load_owned_batch_generation_task_sources(&db, "task-1", "user-1"),
+                super::load_active_user_batch_generation_task_list_view_from_route_query(
+                    &db,
+                    "user-1",
+                    Default::default()
+                )
+            )
+        })
+        .await
+        .unwrap();
+        for (task, snapshot) in [detail.unwrap().into_parts(), sources.unwrap().into_parts()] {
+            let state = snapshot.unwrap().workflow_runtime_state.unwrap();
+            assert!(
+                matches!(
+                    (task.status.as_str(), state["progress"].as_i64()),
+                    ("pending", Some(60)) | ("running", Some(0))
+                ),
+                "status={}, progress={}",
+                task.status,
+                state["progress"]
+            );
+        }
+        let list = list.unwrap();
+        assert_eq!(list["total"], 1);
+        let item = &list["items"][0];
+        assert!(
+            matches!(
+                (
+                    item["status"].as_str(),
+                    item["checkpoint"]["progress"].as_i64()
+                ),
+                (Some("pending"), Some(60)) | (Some("running"), Some(0))
+            ),
+            "status={}, progress={}",
+            item["status"],
+            item["checkpoint"]["progress"]
+        );
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
     #[ignore = "requires a fresh isolated PostgreSQL database"]
@@ -665,10 +855,7 @@ mod tests {
 
         let detail = super::load_owned_batch_generation_task_read_state(&db, "task-1", "user-1");
         let active =
-            super::active_query_owner::load_active_batch_generation_read_contexts_for_tasks(
-                &db,
-                vec![pending],
-            );
+            super::load_active_generation_task_states(&db, "user-1", Some("project-1"), None);
         tokio::pin!(detail, active);
         let wait = Duration::from_millis(250);
         let (detail_wait, active_wait) =
@@ -686,11 +873,8 @@ mod tests {
         assert_eq!(snapshot.as_ref(), Some(&latest));
         let active = active.unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].task, claimed);
-        assert_eq!(
-            active[0].workflow_runtime_state,
-            latest.workflow_runtime_state
-        );
+        assert_eq!(active[0].task(), &claimed);
+        assert_eq!(active[0].snapshot(), Some(&latest));
     }
 
     #[cfg(feature = "postgres")]
@@ -705,7 +889,6 @@ mod tests {
     }
 
     async fn assert_pending_scan(db: sea_orm::DatabaseConnection) {
-        use super::task_recovery_owner::expire_pending_page;
         use sea_orm::{ActiveModelTrait, EntityTrait};
         let now = Utc::now().naive_utc();
         for (id, status) in [
@@ -741,12 +924,23 @@ mod tests {
             .await
             .unwrap();
 
+        let undated = PendingScanPage {
+            undated: 1,
+            ..Default::default()
+        };
         assert_eq!(
             expire_pending_page(&db, Some("lost")).await.unwrap(),
-            (None, 0)
+            undated
         );
-        assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 2));
-        assert_eq!(expire_pending_page(&db, None).await.unwrap(), (None, 0));
+        assert_eq!(
+            expire_pending_page(&db, None).await.unwrap(),
+            PendingScanPage {
+                expired: 2,
+                undated: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(expire_pending_page(&db, None).await.unwrap(), undated);
         for (id, expected) in [
             ("lost", "failed"),
             ("legacy", "failed"),
@@ -766,8 +960,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_scan_isolates_corrupt_snapshot_at_page_boundary() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait};
+
+        let db = crate::services::chapters::test_support::task_db().await;
+        let stale = Utc::now().naive_utc() - ChronoDuration::minutes(5);
+        for n in 0..=64 {
+            let mut task = build_task("pending");
+            task.id = format!("queued-{n:02}");
+            task.created_at = Some(stale);
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        let mut snapshot = build_snapshot();
+        snapshot.batch_task_id = "queued-63".into();
+        batch_generation_snapshot::ActiveModel::from(snapshot)
+            .insert(&db)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "UPDATE batch_generation_snapshots SET workflow_runtime_state = '{broken'",
+        )
+        .await
+        .unwrap();
+
+        let first = expire_pending_page(&db, None).await.unwrap();
+        assert_eq!(
+            first,
+            PendingScanPage {
+                next: Some("queued-63".into()),
+                expired: 63,
+                unreadable: 1,
+                undated: 0
+            }
+        );
+        assert_eq!(
+            expire_pending_page(&db, first.next.as_deref())
+                .await
+                .unwrap(),
+            PendingScanPage {
+                expired: 1,
+                ..Default::default()
+            }
+        );
+        let skipped = batch_generation_task::Entity::find_by_id("queued-63")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.status, "pending");
+        assert_eq!(skipped.completed_at, None);
+    }
+
+    #[tokio::test]
     async fn pending_scan_advances_past_an_undated_page() {
-        use super::task_recovery_owner::expire_pending_page;
         use sea_orm::ActiveModelTrait;
         let db = crate::services::chapters::test_support::task_db().await;
         for n in 0..=64 {
@@ -781,12 +1029,23 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (cursor, expired) = expire_pending_page(&db, None).await.unwrap();
-        assert_eq!(expired, 0);
-        assert_eq!(cursor.as_deref(), Some("queued-63"));
+        let first = expire_pending_page(&db, None).await.unwrap();
         assert_eq!(
-            expire_pending_page(&db, cursor.as_deref()).await.unwrap(),
-            (None, 1)
+            first,
+            PendingScanPage {
+                next: Some("queued-63".into()),
+                undated: 64,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            expire_pending_page(&db, first.next.as_deref())
+                .await
+                .unwrap(),
+            PendingScanPage {
+                expired: 1,
+                ..Default::default()
+            }
         );
     }
 
@@ -1010,36 +1269,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn should_build_batch_generation_read_contexts_from_snapshot_owner_map() {
-        let mut first_task = build_task("running");
-        first_task.id = "task-1".to_string();
-        let mut second_task = build_task("pending");
-        second_task.id = "task-2".to_string();
+    #[tokio::test]
+    async fn active_reads_keep_order_and_only_attach_the_matching_snapshot() {
+        use sea_orm::ActiveModelTrait;
+        let db = crate::services::chapters::test_support::task_db().await;
+        let now = Utc::now().naive_utc();
+        let mut first = build_task("running");
+        first.created_at = Some(now);
+        let mut second = build_task("pending");
+        second.id = "task-2".into();
+        second.created_at = Some(now - ChronoDuration::seconds(1));
+        for task in [second.clone(), first.clone()] {
+            batch_generation_task::ActiveModel::from(task)
+                .insert(&db)
+                .await
+                .unwrap();
+        }
+        let mut snapshot = build_snapshot();
+        snapshot.batch_task_id = second.id.clone();
+        snapshot.workflow_runtime_state = Some(json!({"progress": 25, "last_message": "等待中"}));
+        batch_generation_snapshot::ActiveModel::from(snapshot.clone())
+            .insert(&db)
+            .await
+            .unwrap();
 
-        let mut second_snapshot = build_snapshot();
-        second_snapshot.batch_task_id = "task-2".to_string();
-        second_snapshot.workflow_runtime_state = Some(json!({
-            "progress": 25,
-            "last_message": "等待中"
-        }));
-
-        let contexts = super::build_batch_generation_read_contexts_from_snapshot_owner_map(
-            vec![first_task, second_task],
-            HashMap::from([(String::from("task-2"), second_snapshot)]),
-        );
-
-        assert_eq!(contexts.len(), 2);
-        assert_eq!(contexts[0].task.id, "task-1");
-        assert_eq!(contexts[0].workflow_runtime_state, None);
-        assert_eq!(contexts[1].task.id, "task-2");
-        assert_eq!(
-            contexts[1].workflow_runtime_state,
-            Some(json!({
-                "progress": 25,
-                "last_message": "等待中"
-            }))
-        );
+        let states = super::load_active_generation_task_states(&db, "user-1", None, None)
+            .await
+            .unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].task(), &first);
+        assert_eq!(states[0].snapshot(), None);
+        assert_eq!(states[1].task(), &second);
+        assert_eq!(states[1].snapshot(), Some(&snapshot));
     }
 
     #[test]

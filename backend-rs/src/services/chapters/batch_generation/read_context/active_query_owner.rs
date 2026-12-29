@@ -1,11 +1,15 @@
-#[cfg(test)]
-use std::collections::HashMap;
-
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::active_batch_generation_statuses;
+use super::owned_task_read_state_owner::{
+    task_snapshot_query, OwnedBatchGenerationTaskReadState, OwnedBatchGenerationTaskSources,
+};
+use super::task_recovery_owner::recover_generation_task_if_needed_with_snapshot;
 use crate::models::{batch_generation_snapshot, batch_generation_task};
 use crate::services::chapters::batch_generation::task_payload_base::{
     build_batch_generation_task_view_payload_with_quality_context,
@@ -150,12 +154,12 @@ pub(crate) fn build_active_batch_generation_task_list_query_request_from_route_q
     ActiveBatchGenerationTaskListQueryRequest::from_route_query(route_query)
 }
 
-async fn load_active_batch_generation_tasks(
+pub(crate) async fn load_active_generation_task_states(
     db: &DatabaseConnection,
     user_id: &str,
     project_id: Option<&str>,
     limit: Option<u64>,
-) -> Result<Vec<batch_generation_task::Model>, String> {
+) -> Result<Vec<OwnedBatchGenerationTaskReadState>, String> {
     let mut query = batch_generation_task::Entity::find()
         .filter(batch_generation_task::Column::UserId.eq(user_id))
         .filter(batch_generation_task::Column::Status.is_in(active_batch_generation_statuses()))
@@ -168,7 +172,26 @@ async fn load_active_batch_generation_tasks(
         query = query.limit(limit);
     }
 
-    query.all(db).await.map_err(|error| error.to_string())
+    let rows = db
+        .query_all(task_snapshot_query(db, query))
+        .await
+        .map_err(|e| e.to_string())?;
+    // 列表读取必须先完整解码，避免后续行损坏时前面的任务已经执行了超时迁移。
+    let sources = rows
+        .into_iter()
+        .map(|row| OwnedBatchGenerationTaskSources::from_row(&row))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.into_message())?;
+    let mut active = Vec::with_capacity(sources.len());
+    for source in sources {
+        let (task, snapshot) = source.into_parts();
+        let (state, _) =
+            recover_generation_task_if_needed_with_snapshot(db, task, snapshot).await?;
+        if active_batch_generation_statuses().contains(&state.task().status.as_str()) {
+            active.push(state);
+        }
+    }
+    Ok(active)
 }
 
 #[derive(Debug, Clone)]
@@ -238,10 +261,8 @@ impl BatchGenerationReadContext {
     }
 }
 
-fn build_batch_generation_read_context_for_task_and_snapshot(
-    task: batch_generation_task::Model,
-    snapshot: Option<batch_generation_snapshot::Model>,
-) -> BatchGenerationReadContext {
+fn active_read_context(state: OwnedBatchGenerationTaskReadState) -> BatchGenerationReadContext {
+    let (task, snapshot) = state.into_parts();
     let workflow_runtime_state = snapshot
         .as_ref()
         .and_then(|item| item.workflow_runtime_state.clone());
@@ -250,60 +271,6 @@ fn build_batch_generation_read_context_for_task_and_snapshot(
         task,
         snapshot.as_ref(),
         workflow_runtime_state,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn build_batch_generation_read_contexts_from_snapshot_owner_map(
-    tasks: Vec<batch_generation_task::Model>,
-    mut snapshots_by_task_id: HashMap<String, batch_generation_snapshot::Model>,
-) -> Vec<BatchGenerationReadContext> {
-    tasks
-        .into_iter()
-        .map(|task| {
-            let snapshot = snapshots_by_task_id.remove(&task.id);
-            build_batch_generation_read_context_for_task_and_snapshot(task, snapshot)
-        })
-        .collect()
-}
-
-pub(crate) async fn load_active_batch_generation_read_contexts_for_tasks(
-    db: &DatabaseConnection,
-    tasks: Vec<batch_generation_task::Model>,
-) -> Result<Vec<BatchGenerationReadContext>, String> {
-    let active = super::load_active_generation_task_states(db, tasks).await?;
-    Ok(active
-        .into_iter()
-        .map(|state| {
-            let (task, snapshot) = state.into_parts();
-            build_batch_generation_read_context_for_task_and_snapshot(task, snapshot)
-        })
-        .collect())
-}
-
-pub(crate) async fn load_active_batch_generation_task_list_item_payloads_for_tasks(
-    db: &DatabaseConnection,
-    tasks: Vec<batch_generation_task::Model>,
-) -> Result<Vec<Value>, String> {
-    Ok(
-        load_active_batch_generation_read_contexts_for_tasks(db, tasks)
-            .await?
-            .into_iter()
-            .map(BatchGenerationReadContext::into_active_task_list_item_payload)
-            .collect(),
-    )
-}
-
-pub(crate) async fn load_active_project_batch_generation_task_payload_for_tasks(
-    db: &DatabaseConnection,
-    tasks: Vec<batch_generation_task::Model>,
-) -> Result<Option<Value>, String> {
-    Ok(
-        load_active_batch_generation_read_contexts_for_tasks(db, tasks)
-            .await?
-            .into_iter()
-            .next()
-            .map(BatchGenerationReadContext::into_active_project_task_payload),
     )
 }
 
@@ -330,9 +297,12 @@ pub(crate) async fn load_active_user_batch_generation_task_list_view(
     user_id: &str,
     request: ActiveBatchGenerationTaskListQueryRequest,
 ) -> Result<Value, String> {
-    let tasks =
-        load_active_batch_generation_tasks(db, user_id, None, Some(request.limit())).await?;
-    let items = load_active_batch_generation_task_list_item_payloads_for_tasks(db, tasks).await?;
+    let items = load_active_generation_task_states(db, user_id, None, Some(request.limit()))
+        .await?
+        .into_iter()
+        .map(active_read_context)
+        .map(BatchGenerationReadContext::into_active_task_list_item_payload)
+        .collect();
 
     Ok(build_active_batch_generation_task_list_view_payload(items))
 }
@@ -358,12 +328,13 @@ pub(crate) async fn load_active_batch_generation_query(
 ) -> Result<Value, ProjectAccessQueryError> {
     ProjectService::ensure_owned_access(db, project_id, user_id).await?;
 
-    let tasks = load_active_batch_generation_tasks(db, user_id, Some(project_id), None)
+    let task_payload = load_active_generation_task_states(db, user_id, Some(project_id), None)
         .await
-        .map_err(ProjectAccessQueryError::Internal)?;
-    let task_payload = load_active_project_batch_generation_task_payload_for_tasks(db, tasks)
-        .await
-        .map_err(ProjectAccessQueryError::Internal)?;
+        .map_err(ProjectAccessQueryError::Internal)?
+        .into_iter()
+        .next()
+        .map(active_read_context)
+        .map(BatchGenerationReadContext::into_active_project_task_payload);
 
     Ok(build_active_project_batch_generation_view_payload(
         task_payload,

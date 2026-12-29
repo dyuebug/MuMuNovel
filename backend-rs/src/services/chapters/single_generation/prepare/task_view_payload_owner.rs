@@ -1,6 +1,7 @@
 use crate::services::chapters::batch_generation::task_payload_base::{
     batch_generation_stage_code, checkpoint_with_runtime_metadata, task_execution_mode, to_iso,
 };
+#[cfg(test)]
 use crate::services::chapters::task_status::ChapterTaskStatus;
 use chrono::NaiveDateTime;
 use serde_json::{json, Map, Value};
@@ -84,10 +85,6 @@ pub(crate) fn estimated_single_generation_task_minutes(
 #[cfg(test)]
 pub(crate) fn single_generation_pending_stage_code() -> &'static str {
     batch_generation_stage_code(ChapterTaskStatus::PENDING)
-}
-
-pub(crate) fn single_generation_active_task_statuses() -> [&'static str; 2] {
-    ChapterTaskStatus::ACTIVE
 }
 
 fn single_generation_runtime_candidate_gateway_metadata(
